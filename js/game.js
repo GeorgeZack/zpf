@@ -355,7 +355,7 @@ const mctx = minimapCanvas.getContext('2d');
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at anything purple</b> grab &amp; climb — walls, stalls, poles, ropes (zip line) · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at purple walls, stalls &amp; poles</b> grab &amp; climb · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>Tightropes</b> walk onto a rope from either roof endpoint to balance across · hit it mid-span to hang slowly beneath</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
 }
 
 let toastTimer = null;
@@ -400,13 +400,23 @@ const wallRun = { active: false, nx: 0, nz: 0, cool: 0, dustT: 0, rollTarget: 0 
 let wallRunRoll = 0;
 let hang = null, hangCooldownT = 0, hangCooldownRect = null;
 let climbArmed = false; // only a jump action arms ledge-grabbing — never plain running/falling
-// Traversal routes from the map prefabs (ziplines + swingable flags).
-const ziplines = world.ziplines || [];
+// Traversal routes from the map prefabs (tightropes + swingable flags).
+const ropes = world.ropes || [];
 const flags = world.flags || [];
-let zipRide = null;                          // { line, s, v }
+let ropeWalk = null;                         // tightrope walking: { rope, s }
+let ropeHang = null;                         // slow hang under mid-rope: { rope, s }
+let ropeCooldownT = 0, ropeCooldownObj = null;
 let flagSwing = null;                        // { flag, anchor, L }
 let flagCooldownT = 0, flagCooldownObj = null;
-const ZIP_OFFSET = 1.45, ZIP_CATCH = 1.2, FLAG_CATCH = 1.1;
+const ROPE_WALK_SPEED = 1.35;                // measured tightrope stroll (m/s)
+const ROPE_HANG_SPEED = 0.32;                // very slow hand-over-hand hang drift
+const ROPE_WALK_OFFSET = 0.04;               // feet rest on top of the rope
+const ROPE_HANG_DROP = 1.55;                 // feet hang below the rope
+const ROPE_ENTER_RADIUS = 0.95;              // walk on only near origin/end points
+const ROPE_ENTER_VERT = 0.85;
+const ROPE_MID_MARGIN = 0.9;                 // mid-span hang excludes rope ends
+const ROPE_BODY_RADIUS = 0.48;               // body-vs-rope collision for mid-span catch
+const FLAG_CATCH = 1.1;
 let grappleKey = false;
 const grapple = {
   active: false, held: false, anchor: new THREE.Vector3(), visualPoint: new THREE.Vector3(),
@@ -872,29 +882,186 @@ function updateHang(dt) {
 
 }
 
-// ---------------------------------------------------------------- zipline + flag traversal
-// Jump near a purple rope (or its roof post) to catch and zip downhill; jump
-// again to let go. Catching only happens after a jump action (climbArmed).
-function tryCatchTraversal() {
-  if (!climbArmed || onGround || wallRun.active || hang || climb || zipRide || flagSwing) return false;
-  const hx = player.pos.x, hy = player.pos.y + 1.85, hz = player.pos.z;
+// ---------------------------------------------------------------- tightropes + flags
+function ropePoint(rope, s) {
+  return { x: rope.a.x + rope.u.x * s, y: rope.a.y + rope.u.y * s, z: rope.a.z + rope.u.z * s };
+}
+function ropeUnitH(rope) {
+  const l = Math.hypot(rope.u.x, rope.u.z) || 1;
+  return { x: rope.u.x / l, z: rope.u.z / l };
+}
+function setRopeCooldown(rope, t = 0.55) { ropeCooldownObj = rope; ropeCooldownT = t; }
 
-  for (const line of ziplines) {
-    const { a, u, length } = line;
-    const s = THREE.MathUtils.clamp((hx - a.x) * u.x + (hy - a.y) * u.y + (hz - a.z) * u.z, 0, length);
-    const px = a.x + u.x * s, py = a.y + u.y * s, pz = a.z + u.z * s;
-    if (Math.hypot(hx - px, hy - py, hz - pz) > ZIP_CATCH) continue;
-    const v0 = Math.max(4.2, Math.abs(player.vel.x * u.x + player.vel.z * u.z));
-    zipRide = { line, s, v: v0 };
-    player.pos.set(px, py - ZIP_OFFSET, pz);
-    player.vel.set(u.x * v0, u.y * v0, u.z * v0);
+// Tightrope walking can only begin at a rope's origin/end point, on foot,
+// while moving along the rope's direction. You cannot hop onto the middle.
+function tryEnterTightrope() {
+  if (!onGround || jumpBufT > 0 || wallRun.active || hang || climb || ropeWalk || ropeHang) return false;
+  const wx = parkour.wishX, wz = parkour.wishZ;
+  if (wx * wx + wz * wz < 0.0025) return false;
+  for (const rope of ropes) {
+    if (ropeCooldownT > 0 && ropeCooldownObj === rope) continue;
+    const h = ropeUnitH(rope);
+    const along = wx * h.x + wz * h.z;
+    if (Math.abs(along) < 0.25) continue;
+    const atA = along > 0.25
+      && Math.hypot(player.pos.x - rope.a.x, player.pos.z - rope.a.z) <= ROPE_ENTER_RADIUS
+      && Math.abs(player.pos.y - rope.a.y) <= ROPE_ENTER_VERT;
+    const atB = along < -0.25
+      && Math.hypot(player.pos.x - rope.b.x, player.pos.z - rope.b.z) <= ROPE_ENTER_RADIUS
+      && Math.abs(player.pos.y - rope.b.y) <= ROPE_ENTER_VERT;
+    if (!atA && !atB) continue;
+    ropeWalk = { rope, s: atA ? 0 : rope.length };
+    ropeHang = null;
     if (grapple.active) releaseGrapple(false);
-    climbArmed = false; onGround = false; wallRun.active = false;
-    sfx.grappleHit();
-    burst(px, py, pz, 5, [0x9a4dff, 0xd8c8ff], 1.2, 0.35, 3, 0.6);
+    climbArmed = false; onGround = true; wallRun.active = false;
+    player.vel.set(0, 0, 0);
+    const pt = ropePoint(rope, ropeWalk.s);
+    player.pos.set(pt.x, pt.y + ROPE_WALK_OFFSET, pt.z);
+    sfx.footstep(false);
     return true;
   }
+  return false;
+}
 
+// Step off an endpoint back onto the roof edge (or fall, if the end floats).
+function leaveRopeAtEndpoint(rope, end) {
+  const E = end === 'a' ? rope.a : rope.b;
+  ropeWalk = null;
+  setRopeCooldown(rope, 0.35);
+  const support = groundHeightAt(E.x, E.z, Infinity);
+  if (Math.abs(support - E.y) <= 2.4) {
+    player.pos.set(E.x, support, E.z);
+    player.vel.set(0, 0, 0);
+    onGround = true; coyoteT = 0.1; climbArmed = false;
+    sfx.land(false);
+  } else {
+    player.pos.set(E.x, E.y, E.z);
+    player.vel.set(0, 0, 0);
+    onGround = false; climbArmed = false;
+  }
+}
+
+// Balance-walk along the top of the rope. Movement input is projected onto the
+// rope axis: W along, S back, A/D lean toward the side. Space hops off.
+function updateRopeWalk(dt) {
+  jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; hangCooldownT -= dt; ropeCooldownT -= dt; flagCooldownT -= dt;
+  const rw = ropeWalk;
+  if (!rw) return;
+  const rope = rw.rope, h = ropeUnitH(rope);
+  const { wx, wz } = readWish();
+  parkour.wishX = wx; parkour.wishZ = wz;
+  if (jumpBufT > 0) {
+    jumpBufT = 0;
+    const f = fwdVec(player.yaw);
+    const along = wx * h.x + wz * h.z;
+    player.vel.set(f.x * 1.4 + h.x * along * 2.2, 5.0, f.z * 1.4 + h.z * along * 2.2);
+    ropeWalk = null; setRopeCooldown(rope, 0.55);
+    onGround = false; climbArmed = true;
+    sfx.jump();
+    burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 4, [0xa8c8ff, 0xffffff], 0.7, 0.3, 2, 0.4);
+    return;
+  }
+  const along = wx * h.x + wz * h.z;
+  const speed = along * ROPE_WALK_SPEED;
+  rw.s += speed * dt;
+  if (rw.s <= 0) {
+    if (along < -0.15) { leaveRopeAtEndpoint(rope, 'a'); return; }
+    rw.s = 0;
+  } else if (rw.s >= rope.length) {
+    if (along > 0.15) { leaveRopeAtEndpoint(rope, 'b'); return; }
+    rw.s = rope.length;
+  }
+  const pt = ropePoint(rope, rw.s);
+  player.pos.set(pt.x, pt.y + ROPE_WALK_OFFSET, pt.z);
+  player.vel.set(h.x * speed, 0, h.z * speed);
+  onGround = true; climbArmed = false;
+}
+
+// Body-vs-rope collision while airborne away from the ends: catch the rope
+// and drop into a slow hang beneath it, with the rope above the character.
+function tryCatchRopeMid() {
+  if (onGround || wallRun.active || hang || climb || ropeWalk || ropeHang || flagSwing) return false;
+  const heights = [0.25, 0.78, 1.3, 1.62];
+  for (const rope of ropes) {
+    if (ropeCooldownT > 0 && ropeCooldownObj === rope) continue;
+    const { a, u, length } = rope;
+    let best = null;
+    for (const hy of heights) {
+      const hx = player.pos.x, hz = player.pos.z, yy = player.pos.y + hy;
+      const s = THREE.MathUtils.clamp((hx - a.x) * u.x + (yy - a.y) * u.y + (hz - a.z) * u.z, 0, length);
+      if (s <= ROPE_MID_MARGIN || s >= length - ROPE_MID_MARGIN) continue; // ends are for walking only
+      const pt = ropePoint(rope, s);
+      const d = Math.hypot(hx - pt.x, yy - pt.y, hz - pt.z);
+      if (d <= ROPE_BODY_RADIUS && (!best || d < best.d)) best = { s, d };
+    }
+    if (!best) continue;
+    ropeHang = { rope, s: best.s };
+    const pt = ropePoint(rope, best.s);
+    player.pos.set(pt.x, pt.y - ROPE_HANG_DROP, pt.z);
+    player.vel.set(0, 0, 0);
+    if (grapple.active) releaseGrapple(false);
+    climbArmed = false; onGround = false; wallRun.active = false;
+    sfx.mantle();
+    burst(pt.x, pt.y, pt.z, 5, [0x9a4dff, 0xd8c8ff], 0.8, 0.3, 2, 0.5);
+    return true;
+  }
+  return false;
+}
+
+// Hanging beneath the rope: input along the rope axis inches you along at
+// ROPE_HANG_SPEED (very slowly). Reaching an endpoint pulls you up onto its
+// roof edge; Space lets go with a hop.
+function updateRopeHang(dt) {
+  jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; hangCooldownT -= dt; ropeCooldownT -= dt; flagCooldownT -= dt;
+  const rh = ropeHang;
+  if (!rh) return;
+  const rope = rh.rope, h = ropeUnitH(rope);
+  const { wx, wz } = readWish();
+  parkour.wishX = wx; parkour.wishZ = wz;
+  const along = wx * h.x + wz * h.z;
+  if (jumpBufT > 0) {
+    jumpBufT = 0;
+    const f = fwdVec(player.yaw);
+    player.vel.set(f.x * 1.6 + h.x * along * 1.4, 4.6, f.z * 1.6 + h.z * along * 1.4);
+    ropeHang = null; setRopeCooldown(rope, 0.55);
+    onGround = false; climbArmed = true;
+    sfx.jump();
+    burst(player.pos.x, player.pos.y + 1.6, player.pos.z, 5, [0x9a4dff, 0xd8c8ff], 0.8, 0.3, 2, 0.5);
+    return;
+  }
+  const velS = along * ROPE_HANG_SPEED;
+  rh.s += velS * dt;
+  if (rh.s <= 0.05 || rh.s >= rope.length - 0.05) {
+    const atA = rh.s <= 0.05;
+    const E = atA ? rope.a : rope.b;
+    const support = groundHeightAt(E.x, E.z, Infinity);
+    ropeHang = null; setRopeCooldown(rope, 0.4);
+    if (Math.abs(support - E.y) <= 2.4) {
+      // pull up onto the roof at the endpoint
+      player.pos.set(E.x, support, E.z);
+      player.vel.set(0, 0, 0);
+      onGround = true; coyoteT = 0.1; climbArmed = false;
+      sfx.land(false);
+      burst(E.x, support + 0.05, E.z, 4, [0x9a8a72], 0.8, 0.3, 3, 0.5);
+    } else {
+      player.pos.set(E.x, E.y - ROPE_HANG_DROP, E.z);
+      player.vel.set(rope.u.x * (atA ? -1 : 1), 0, rope.u.z * (atA ? -1 : 1));
+      onGround = false; climbArmed = false;
+    }
+    return;
+  }
+  rh.s = THREE.MathUtils.clamp(rh.s, 0, rope.length);
+  const pt = ropePoint(rope, rh.s);
+  player.pos.set(pt.x, pt.y - ROPE_HANG_DROP, pt.z);
+  player.vel.set(h.x * velS, 0, h.z * velS);
+  onGround = false; climbArmed = false;
+}
+
+// Flag grab: jump at the banner cloth (climbArmed), then the cloth wraps
+// around the pole toward you and becomes a spherical-pendulum swing.
+function tryCatchFlag() {
+  if (!climbArmed || onGround || wallRun.active || hang || climb || flagSwing) return false;
+  const hx = player.pos.x, hy = player.pos.y + 1.85, hz = player.pos.z;
   for (const flag of flags) {
     if (flagCooldownT > 0 && flagCooldownObj === flag) continue;
     flag.clothPivot.updateWorldMatrix(true, false);
@@ -919,40 +1086,6 @@ function tryCatchTraversal() {
     return true;
   }
   return false;
-}
-
-function updateZipRide(dt) {
-  jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; hangCooldownT -= dt; flagCooldownT -= dt;
-  const zr = zipRide;
-  if (!zr) return;
-  const line = zr.line, u = line.u;
-  if (jumpBufT > 0) {
-    // Jump off mid-line.
-    jumpBufT = 0;
-    const sp = Math.max(2.6, zr.v * 0.7);
-    player.vel.set(u.x * sp, 4.8, u.z * sp);
-    zipRide = null; onGround = false; climbArmed = true;
-    sfx.jump();
-    burst(player.pos.x, player.pos.y + 1.6, player.pos.z, 4, [0x9a4dff, 0xd8c8ff], 0.9, 0.3, 2, 0.5);
-    return;
-  }
-  const slope = Math.max(0, -u.y);
-  zr.v = Math.min(10.5, zr.v + (3.4 + 9.0 * slope) * dt);
-  zr.s += zr.v * dt;
-  if (zr.s >= line.length - 0.05) {
-    // Arrive at the lower post and drop onto the roof below.
-    const b = line.b;
-    player.pos.set(b.x + u.x * 0.45, b.y - ZIP_OFFSET, b.z + u.z * 0.45);
-    player.vel.set(u.x * zr.v * 0.55, 2.8, u.z * zr.v * 0.55);
-    zipRide = null; onGround = false; climbArmed = false;
-    sfx.jump();
-    burst(b.x, b.y, b.z, 6, [0x9a4dff, 0xd8c8ff], 1.0, 0.35, 2, 0.6);
-    return;
-  }
-  const s = zr.s;
-  player.pos.set(line.a.x + u.x * s, line.a.y + u.y * s - ZIP_OFFSET, line.a.z + u.z * s);
-  player.vel.set(u.x * zr.v, u.y * zr.v, u.z * zr.v);
-  onGround = false; climbArmed = false; parkour.wishX = 0; parkour.wishZ = 0;
 }
 
 // Grabbing a flag wraps the cloth around the pole toward you and turns it
@@ -1446,7 +1579,7 @@ function updateFists(dt, speedFactor) {
     if (punchSide < 0) extR = ext * 0.25; else extL = ext * 0.25;
   }
   if (grapple.active || grapple.visualT > 0) extR = Math.max(extR, 0.55);
-  if (hang || zipRide || flagSwing) { extL = Math.max(extL, 0.65); extR = Math.max(extR, 0.65); }
+  if (hang || ropeHang || flagSwing) { extL = Math.max(extL, 0.65); extR = Math.max(extR, 0.65); }
   const bobA = Math.sin(bobPhase) * 0.014 * speedFactor;
   const bobB = Math.sin(bobPhase + Math.PI) * 0.014 * speedFactor;
   const bobYA = -Math.abs(Math.sin(bobPhase)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4) * 0.0035;
@@ -1489,8 +1622,10 @@ function updatePlayer(dt) {
       if (!z.dead && Math.hypot(z.x - player.pos.x, z.z - player.pos.z) < 1.9) { near = true; break; }
     }
     if (near) tryPunch();
-  } else if (zipRide) {
-    updateZipRide(dt);
+  } else if (ropeWalk) {
+    updateRopeWalk(dt);
+  } else if (ropeHang) {
+    updateRopeHang(dt);
   } else if (flagSwing) {
     updateFlagSwing(dt);
   } else if (hang) {
@@ -1514,11 +1649,14 @@ function updatePlayer(dt) {
       sfx.land(false);
     }
   } else {
-    coyoteT -= dt; jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; wallRun.cool -= dt; hangCooldownT -= dt; flagCooldownT -= dt;
+    coyoteT -= dt; jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; wallRun.cool -= dt; hangCooldownT -= dt; ropeCooldownT -= dt; flagCooldownT -= dt;
     wallRun.dustT -= dt;
 
     const { wx, wz, fIn, wl } = readWish();
     parkour.wishX = wx; parkour.wishZ = wz;
+
+    // Tightrope walking begins only on foot at an origin/end point.
+    if (onGround && jumpBufT <= 0 && tryEnterTightrope()) return;
 
     const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight') || (touchUI && touch.mag > 0.92);
     const maxSpeed = sprint ? 5.8 : 3.7;
@@ -1558,7 +1696,7 @@ function updatePlayer(dt) {
       }
     }
     // after a jump action: ropes/flags first, then ledge grabs
-    if (!wallRun.active && climbArmed && tryCatchTraversal()) return;
+    if (!wallRun.active && climbArmed && tryCatchFlag()) return;
     if (!wallRun.active) tryGrabLedge();
     if (hang) return; // just grabbed — hang branch takes over next frame
 
@@ -1599,6 +1737,8 @@ function updatePlayer(dt) {
     }
 
     detectWallRun(dt);
+    // Mid-span rope collision: hang beneath and drift slowly along.
+    if (!onGround && !wallRun.active && tryCatchRopeMid()) return;
 
     // sprint / grapple-speed FOV kick
     const speedNow = Math.hypot(player.vel.x, player.vel.z);
@@ -1733,7 +1873,8 @@ function resetGame() {
   onGround = true; coyoteT = 0; jumpBufT = 0;
   climb = null; climbCooldown = 0;
   hang = null; hangCooldownT = 0; hangCooldownRect = null; climbArmed = false;
-  zipRide = null; flagSwing = null; flagCooldownT = 0; flagCooldownObj = null;
+  ropeWalk = null; ropeHang = null; ropeCooldownT = 0; ropeCooldownObj = null;
+  flagSwing = null; flagCooldownT = 0; flagCooldownObj = null;
   for (const f of flags) f.clothPivot.rotation.y = 0;
   wallRun.active = false; wallRunRoll = 0;
   grapple.active = false; grapple.visualT = 0; grapple.held = false;
@@ -2024,14 +2165,15 @@ window.__zpf = {
   setMode: (m) => { mode = m; },
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, tryFireGrapple, releaseGrapple,
   jump: () => { jumpBufT = 0.12; },
-  catalog: world.catalog || {}, instances: world.instances || [], ziplines, flags,
+  catalog: world.catalog || {}, instances: world.instances || [], ropes, flags,
   setCollisionDebug, toggleCollisionDebug: () => setCollisionDebug(!debugBoxes),
   setThirdPerson, setThirdPersonDistance: (d) => { thirdPersonDist = THREE.MathUtils.clamp(d, 2.2, 9); },
   debugState: () => ({ boxes: debugBoxes, thirdPerson, thirdPersonDist }),
   physics: () => ({
     y: player.pos.y, vy: player.vel.y, onGround,
     climbing: !!climb, hanging: !!hang, wallRunning: wallRun.active,
-    zipRiding: !!zipRide, flagSwinging: !!flagSwing,
+    ropeWalking: !!ropeWalk, ropeHanging: !!ropeHang, flagSwinging: !!flagSwing,
+    ropeInfo: ropeWalk ? { s: +ropeWalk.s.toFixed(2), len: +ropeWalk.rope.length.toFixed(2) } : ropeHang ? { s: +ropeHang.s.toFixed(2), len: +ropeHang.rope.length.toFixed(2) } : null,
     hangInfo: hang ? { kind: hang.rect.kind || 'rect', s: +hang.s.toFixed(2), topY: hang.rect.topY, ...(hang.rect.kind === 'circle' ? { cx: hang.rect.cx, cz: hang.rect.cz, r: hang.rect.r } : { minX: hang.rect.minX, maxX: hang.rect.maxX, minZ: hang.rect.minZ, maxZ: hang.rect.maxZ }) } : null,
     grapple: { active: grapple.active, ropeLen: grapple.ropeLen, anchor: grapple.anchor.toArray() },
   }),

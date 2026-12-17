@@ -5,7 +5,7 @@
 //   buildings   houses / church / tavern
 //   structures  fortifications / market / yard / poles
 //   props       barrel / crate / sack / hayBale
-//   traversal   zipline / flag        (player-usable routes)
+//   traversal   tightrope / flag      (player-usable routes)
 //   pickups     herb
 //
 // Each leaf is { id, label, defaults, build(opts, group) }. The world builder
@@ -295,33 +295,32 @@ export function createCatalog(ctx) {
   }
 
   // ============================================================ TRAVERSAL
-  function buildZipline(o, g) {
-    let A = V3(o.from[0], o.from[1], o.from[2]);
-    let B = V3(o.to[0], o.to[1], o.to[2]);
-    if (A.y < B.y) { const t = A; A = B; B = t; } // A is always the high end
+  // A taut purple tightrope between two roof edges. Endpoints are roof-level
+  // (just above the surface) so you can step onto the rope from either end;
+  // catching it mid-span drops you into a slow hand-over-hand hang below.
+  function buildTightrope(o, g) {
+    const A = V3(o.from[0], o.from[1], o.from[2]);
+    const B = V3(o.to[0], o.to[1], o.to[2]);
     const len = A.distanceTo(B);
     if (len < 0.5) return;
     const dir = B.clone().sub(A).divideScalar(len);
-    ctx.addZipline(A, B, len, dir);
+    ctx.addRope(A, B, len, dir);
 
-    // Rope: a taut purple line between the two roof posts.
     const mid = A.clone().add(B).multiplyScalar(0.5);
     const rope = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, len, 8), ropeMat);
     rope.position.copy(mid);
     rope.quaternion.setFromUnitVectors(V3(0, 1, 0), dir);
     rope.castShadow = true;
     g.add(rope);
-    // Knots + glowing grips at both ends.
-    const knotMat = climbGuideMat;
     [A, B].forEach(P => {
-      const knot = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8), knotMat);
+      const knot = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), climbGuideMat);
       knot.position.copy(P); g.add(knot);
     });
-    // Support posts from the roof/ground below up to each anchor.
+    // tiny anchor pegs from the roof surface up to each endpoint
     [A, B].forEach(P => {
       const base = ctx.surfaceHeightAt(P.x, P.z);
-      const ph = Math.max(0.2, P.y - base);
-      addCyl(g, 0.07, 0.1, ph, poleWoodMat, P.x, base + ph / 2, P.z, 7);
+      const ph = Math.max(0.14, P.y - base);
+      addCyl(g, 0.06, 0.08, ph, poleWoodMat, P.x, base + ph / 2, P.z, 7);
     });
     // Small purple marker at the rope midpoint on the minimap.
     ctx.minimapRects.push({ x: (A.x + B.x) / 2, z: (A.z + B.z) / 2, w: 0.5, d: 0.5, color: '#8b3dff' });
@@ -434,7 +433,7 @@ export function createCatalog(ctx) {
     traversal: {
       label: 'Traversal',
       children: {
-        zipline: leaf('traversal.zipline', 'Zip line rope between two roofs', { from: [0, 6, 0], to: [0, 5, 8] }, buildZipline),
+        tightrope: leaf('traversal.tightrope', 'Tightrope between two roof edges (walk from ends, slow-hang from middle)', { from: [0, 3.2, 0], to: [0, 3.0, 4] }, buildTightrope),
         flag: leaf('traversal.flag', 'Flag pole + swingable banner', { poleH: 4.8, color: 0xc23b32 }, buildFlag),
       },
     },

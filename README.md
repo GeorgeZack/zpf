@@ -43,9 +43,15 @@ toward it to catch it; running or falling past never snags you.
   hand-over-hand, push away to drop, `Space` to leap to the next ledge.
 - **Market stalls / lamp posts / flag poles:** same jump-grab; each is a
   climbable target (stall awnings top out at 2.45 m, lamp posts at 3.0 m).
-- **Zip line ropes (purple, strung between roof posts):** jump near a rope to
-  catch it and slide downhill; `Space` lets go mid-line. Arriving at the lower
-  post drops you onto the roof below.
+- **Tightropes (purple ropes strung between roof edges across alley gaps):**
+  - **Walk onto a rope only at its origin/end points** — stand on either roof
+    near the endpoint and move along the rope's direction; you step onto it
+    and balance-walk across at a careful pace (`W/S` along, `Space` hops off).
+    You cannot climb onto the middle of the rope to start walking.
+  - **Collide with the rope mid-span** while jumping/falling (away from the
+    ends) and you catch it, hanging beneath with the rope above you, then inch
+    along very slowly. Reaching an endpoint pulls you up onto its roof edge;
+    `Space` lets go with a hop.
 - **Flags (colored banner + purple update rungs):** jump at the flag *cloth* to
   catch it — the cloth wraps around the pole toward you and you swing as a
   pendulum. Steer with WASD, `Space` to fly off with a boost. The pole itself
@@ -58,8 +64,9 @@ toward it to catch it; running or falling past never snags you.
 anywhere else to look, `JUMP` / `HOOK` / `PUNCH` buttons and a pause button.
 Climbing is initiated by `JUMP`: stick into a purple surface and tap `JUMP` to
 grab. On a ledge, a neutral stick climbs, sideways shimmies, down drops and
-`JUMP` leaps. Zip lines and flags work the same — tap `JUMP` to catch, tap
-again to let go.
+`JUMP` leaps. Tightropes: push onto a rope from a roof endpoint to walk it;
+hit the middle to hang beneath and drift slowly along; `JUMP` lets go. Flags
+work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
 
 ## Debug tools
 
@@ -76,7 +83,7 @@ again to let go.
 - **From the console** (`window.__zpf`):
   - `setCollisionDebug(true)`, `toggleCollisionDebug()`
   - `setThirdPerson(true)`, `setThirdPersonDistance(6)`
-  - `debugState()`, `physics()`, `catalog`, `instances`, `ziplines`, `flags`
+  - `debugState()`, `physics()`, `catalog`, `instances`, `ropes`, `flags`
   - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
 
 ## Catalog & hand-authored map
@@ -119,7 +126,7 @@ props
   sack            props.sack
   hayBale         props.hayBale                options: ry
 traversal
-  zipline         traversal.zipline            options: from [x,y,z], to [x,y,z]
+  tightrope       traversal.tightrope          options: from [x,y,z], to [x,y,z]
   flag            traversal.flag               options: poleH, color, baseY?, ry
 pickups
   herb            pickups.herb                 options: x, z
@@ -132,7 +139,7 @@ pickups
   - Buildings are axis-aligned boxes; `w/d` are x/z footprint and `ry` is only
     meaningful for circular props/stalls/flags (their collider is a circle).
   - Objects build in category order (buildings → structures → props → traversal
-    → pickups), so flags/ziplines placed on roofs find the roof height
+    → pickups), so flags/tightropes placed on roofs find the roof height
     automatically even if listed later. A flag's `baseY` can be omitted to rest
     on whatever is underneath it (roof/tower/ground).
   - Each placed object becomes an instance group in the scene graph under
@@ -146,7 +153,7 @@ Everything in the world is interactive now: buildings and the church tower are
 climbable with purple handholds and walkable roofs, city walls and gate posts
 can be climbed, stalls/lamp posts/flag poles are climb-grab targets, crates,
 barrels, sacks, hay, tables, gravestones, cart, well and fences are solid
-standable props, zip lines are rideable, flags swing, and herbs on roofs heal
+standable props, tightropes are walkable from their endpoints and slow-hangable from mid-span, flags swing, and herbs on roofs heal
 +30 HP (respawn each wave). There are no purely decorative windows, doors,
 chimneys, torches, trees or scenery left in the test area.
 
@@ -156,7 +163,7 @@ chimneys, torches, trees or scenery left in the test area.
   head-bob, strafe lean, look-lag fist sway, sprint FOV kick.
 - **Parkour** — gravity, buffered jumps with coyote-time, wall-running and
   wall-jumps, ledge hanging/shimmying/climbing, a grapple hook with pendulums
-  and reel-in, zip lines and swingable flags.
+  and reel-in, walkable tightropes with mid-span hanging, swingable flags.
 - **Sprite zombies** — billboarded procedural canvas sprites with shambling,
   pain flash and squash death; passive for now (punch/kick targets, ambient
   groans) until the AI returns.

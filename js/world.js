@@ -36,7 +36,7 @@ export function buildVillage(scene) {
   const circles = [];          // {x,z,r,topY}
   const buildingProfiles = []; // {x,z,w,d,wallH,roofH} — roof slopes are walkable
   const minimapRects = [];
-  const ziplines = [];         // {a,b,length,u}
+  const ropes = [];            // tightropes {a,b,length,u}
   const flags = [];            // {x,z,baseY,poleH,anchor,clothPivot,clothMesh,...}
   const pickupsXZ = [];
   const instances = [];        // {prefab, group, options}
@@ -66,7 +66,7 @@ export function buildVillage(scene) {
   };
 
   // Highest standable surface at (x,z) using everything registered so far.
-  // Used by roofs-aware prefabs (flags / zipline posts) to find their base.
+  // Used by roof-aware prefabs (flags / tightrope anchors) to find their base.
   function surfaceHeightAt(x, z) {
     let g = 0;
     for (const pr of buildingProfiles) {
@@ -90,16 +90,16 @@ export function buildVillage(scene) {
 
   const ctx = {
     scene, rand, roots,
-    colliders, circles, buildingProfiles, minimapRects, ziplines, flags, pickupsXZ, instances,
+    colliders, circles, buildingProfiles, minimapRects, ropes, flags, pickupsXZ, instances,
     addCollider, addCircle, surfaceHeightAt,
-    addZipline(a, b, length, dir) {
+    addRope(a, b, length, dir) {
       const line = {
         a: { x: a.x, y: a.y, z: a.z },
         b: { x: b.x, y: b.y, z: b.z },
         length,
         u: { x: dir.x, y: dir.y, z: dir.z },
       };
-      ziplines.push(line);
+      ropes.push(line);
       return line;
     },
     addFlag(flag) { flags.push(flag); return flag; },
@@ -182,7 +182,7 @@ export function buildVillage(scene) {
     buildingProfiles,
     solids3d,
     pickupsXZ,
-    ziplines,
+    ropes,
     flags,
     instances,
     roots,

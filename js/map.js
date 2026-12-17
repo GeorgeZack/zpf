@@ -8,7 +8,7 @@
 // y=0 is ground level.
 //
 // Objects are built in category order (buildings -> structures -> props ->
-// traversal -> pickups), so a flag or zipline placed on a roof automatically
+// traversal -> pickups), so a flag or tightrope placed on a roof automatically
 // finds that roof's height even if it sits further down this list.
 
 export const MAP = {
@@ -93,10 +93,12 @@ export const MAP = {
     { prefab: 'props.crate', x: 3.8, z: 11.2, s: 0.78, ry: 0.25 },
 
     // ============================================================ TRAVERSAL
-    // -- zip lines: taut purple ropes strung between two roof posts. Jump near
-    //    one (Space / JUMP) to catch it and zip downhill; jump again to let go.
-    { prefab: 'traversal.zipline', from: [-9.15, 7.3, -8.0], to: [-11.8, 6.05, 1.5] },
-    { prefab: 'traversal.zipline', from: [9.2, 6.7, -8.0], to: [9.7, 7.6, 0.5] },
+    // -- tightropes: taut purple ropes strung across alley gaps between roof
+    //    edges. Walk onto one from either endpoint to balance across it.
+    //    Jump into it mid-span to hang beneath and inch along slowly.
+    //    from/to are anchor points just above each roof surface (endpoints).
+    { prefab: 'traversal.tightrope', from: [-9.6, 4.004, -4.5], to: [-11.6, 3.201, -1.5] },
+    { prefab: 'traversal.tightrope', from: [9.2, 3.601, -4.5], to: [16.6, 4.205, -3.0] },
 
     // -- flags: a climbable pole with a banner. Jump at the banner cloth to
     //    catch it, wrap around the pole and swing; jump again to fly off.
