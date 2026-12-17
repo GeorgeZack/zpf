@@ -47,9 +47,9 @@ export function createCatalog(ctx) {
   const stoneDarkMat = std({ color: 0x4c463e, roughness: 1 });
   const capMat = std({ color: 0x241a12, roughness: 1 });
 
-  const WALL_COLORS = { timber: 0xd9c69c, stone: 0x9a958c, stone2: 0x8f8a82, wood: 0x8a6a45, church: 0xb5ad9d, tavern: 0xcfb689 };
+  const WALL_COLORS = { timber: 0xc4b493, stone: 0x8d8b84, stone2: 0x7d807c, wood: 0x766149, church: 0xa19d90, tavern: 0xb9a787 };
   const MINIMAP_COLORS = { timber: '#c8a86a', stone: '#9a958c', stone2: '#8f8a82', wood: '#9a7450', church: '#b0a696', tavern: '#c8a86a' };
-  const ROOF_TINTS = [0x7a4a3a, 0x6b5a52, 0x5d6a7a, 0x8a5a44, 0x71584a];
+  const ROOF_TINTS = [0x5e4c45, 0x554f4c, 0x4d5760, 0x64524a, 0x58504a];
   const ROOF_OVERHANG = 0.55; // eave/gable overhang included in the roof collision profile
 
   function styleWall(style) {
@@ -59,6 +59,11 @@ export function createCatalog(ctx) {
   }
   function roofMat() {
     return std({ color: ROOF_TINTS[(rand() * ROOF_TINTS.length) | 0], roughness: 0.95 });
+  }
+  function grimeMat(style) {
+    const c = new THREE.Color(WALL_COLORS[style] ?? 0x999999).multiplyScalar(0.58);
+    c.offsetHSL(0, -0.05, 0);
+    return std({ color: c, roughness: 1 });
   }
 
   function addBox(parent, w, h, d, mat, x, y, z, opts = {}) {
@@ -133,6 +138,8 @@ export function createCatalog(ctx) {
     body.position.y = h / 2;
     body.castShadow = true; body.receiveShadow = true;
     g.add(body);
+    // damp/grime plinth band around the base — cheap grounding + material mood
+    addBox(g, w + 0.04, 0.5, d + 0.04, grimeMat(style), 0, 0.25, 0, { cast: false });
     addRoofLocal(g, w, d, roofH, h, wallM, roofMat());
     addClimbGuidesLocal(g, w, d, h);
     ctx.addCollider(o.x, o.z, w, d, h);
@@ -151,6 +158,7 @@ export function createCatalog(ctx) {
     body.position.y = h / 2;
     body.castShadow = true; body.receiveShadow = true;
     g.add(body);
+    addBox(g, w + 0.04, 0.6, d + 0.04, grimeMat('church'), 0, 0.3, 0, { cast: false });
     addClimbGuidesLocal(g, w, d, h, 0);
     // flat roof cap (no decorative spire: the top is the playable platform)
     addBox(g, w, 0.12, d, roofMat(), 0, h + 0.03, 0);
@@ -209,8 +217,9 @@ export function createCatalog(ctx) {
     [[-1.3, -0.7], [1.3, -0.7], [-1.3, 1.05], [1.3, 1.05]].forEach(([px, pz]) => {
       addCyl(g, 0.055, 0.065, 2.45, darkWoodMat, px, 1.22, pz, 7);
     });
-    const awning = addBox(g, 3.1, 0.07, 2.3, std({ color: o.tone === 'green' ? 0x4d6a44 : 0xa04030, roughness: 0.95 }), 0, 2.42, 0.15);
-    awning.rotation.x = 0.16;
+    // Flat awning top: visually matches the flat 2.45m rectangular collider
+    // top exactly, so standing/walking on the booth top has no float/sink.
+    addBox(g, 3.1, 0.07, 2.3, std({ color: o.tone === 'green' ? 0x4d6a44 : 0xa04030, roughness: 0.95 }), 0, 2.415, 0.15);
     // Purple handholds on the front corner posts + a purple grip line along the awning front.
     [[-1.3, 1.05], [1.3, 1.05]].forEach(([px, pz]) => {
       [0.65, 1.15, 1.65, 2.1].forEach((y, i) => {
@@ -220,9 +229,11 @@ export function createCatalog(ctx) {
     addBox(g, 3.0, 0.07, 0.12, climbGuideMat, 0, 2.3, 1.28, { cast: false });
     // Rectangular booth collider matching the awning/counter footprint:
     // local footprint 3.10 wide (X) x 2.30 deep (Z), centred at local z=0.16.
-    // Use quarter-turn ry values (0, ±PI/2, PI) so this axis-aligned box matches
-    // the rotated booth exactly; ±PI/2 swaps width/depth in world axes.
-    const ry = o.ry || 0;
+    // Stalls snap to the nearest quarter turn (0, ±PI/2, PI) for BOTH the
+    // visual group and the collider, so an arbitrary map ry can never leave
+    // the booth rotated away from its axis-aligned collision box.
+    const ry = Math.round((o.ry || 0) / (Math.PI / 2)) * (Math.PI / 2);
+    g.rotation.y = ry;
     const sin = Math.sin(ry), cos = Math.cos(ry);
     const cx = o.x + 0.16 * sin, cz = o.z + 0.16 * cos;
     const alongX = Math.abs(sin) < 0.5;

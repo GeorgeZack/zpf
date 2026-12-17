@@ -29,61 +29,125 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.12;
+renderer.toneMappingExposure = 1.04;
 container.appendChild(renderer.domElement);
 const canvas = renderer.domElement;
+// Subtle Source-style color correction: muted saturation, slightly firmer contrast.
+canvas.style.filter = 'saturate(0.84) contrast(1.015)';
 
+const FOG_COLOR = 0xbdb8aa;
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x87b5e0);
-scene.fog = new THREE.Fog(0xbdd8f0, 30, 95);
+scene.background = new THREE.Color(FOG_COLOR);
+scene.fog = new THREE.Fog(FOG_COLOR, 16, 112);
 
-const camera = new THREE.PerspectiveCamera(innerWidth < innerHeight ? 84 : 72, innerWidth / innerHeight, 0.05, 160);
+const camera = new THREE.PerspectiveCamera(innerWidth < innerHeight ? 84 : 68, innerWidth / innerHeight, 0.05, 340);
+const BASE_FOV = () => (camera.aspect < 1 ? 84 : 68);
 camera.rotation.order = 'YXZ';
 scene.add(camera);
 
-// ---------------------------------------------------------------- sky (daytime test area)
-{
-  // Gradient sky dome via vertex colors (zenith -> horizon), no texture needed.
-  const skyGeo = new THREE.SphereGeometry(110, 24, 16);
-  const pos = skyGeo.attributes.position;
-  const cols = new Float32Array(pos.count * 3);
-  const zen = new THREE.Color(0x2f6fd0), mid = new THREE.Color(0x6fa8e8), hor = new THREE.Color(0xd8ecff);
-  const tmp = new THREE.Color();
-  for (let i = 0; i < pos.count; i++) {
-    const t = Math.max(0, pos.getY(i) / 110);
-    if (t < 0.45) tmp.copy(hor).lerp(mid, t / 0.45);
-    else tmp.copy(mid).lerp(zen, (t - 0.45) / 0.55);
-    cols[i * 3] = tmp.r; cols[i * 3 + 1] = tmp.g; cols[i * 3 + 2] = tmp.b;
-  }
-  skyGeo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
-  const sky = new THREE.Mesh(skyGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false }));
-  scene.add(sky);
-  // sun glow sprite in the direction of the key light
-  const sunSpr = new THREE.Sprite(glowMaterial('rgba(255,244,200,0.9)'));
-  sunSpr.position.set(-52, 62, -33);
-  sunSpr.scale.set(22, 22, 1);
-  scene.add(sunSpr);
-}
-
-// ---------------------------------------------------------------- lights
-scene.add(new THREE.HemisphereLight(0xbdd8ff, 0x8a7a5f, 0.95));
-const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
-sun.position.set(-22, 26, -14);
+// ---------------------------------------------------------------- lights (overcast late-afternoon mood)
+scene.add(new THREE.HemisphereLight(0xa9bccb, 0x62594b, 1.2));
+const sun = new THREE.DirectionalLight(0xffd9b0, 2.15);
+sun.position.set(-30, 24, -18);
 sun.castShadow = true;
 sun.shadow.mapSize.setScalar(touchUI ? 1024 : 2048);
-sun.shadow.camera.left = -28; sun.shadow.camera.right = 28;
-sun.shadow.camera.top = 28; sun.shadow.camera.bottom = -28;
-sun.shadow.camera.near = 1; sun.shadow.camera.far = 80;
+sun.shadow.camera.left = -30; sun.shadow.camera.right = 30;
+sun.shadow.camera.top = 30; sun.shadow.camera.bottom = -30;
+sun.shadow.camera.near = 1; sun.shadow.camera.far = 95;
 sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.03;
 scene.add(sun);
-const moonFill = new THREE.DirectionalLight(0xbcd4ff, 0.25);
-moonFill.position.set(18, 30, 20);
-scene.add(moonFill);
+scene.add(sun.target);
+const coolFill = new THREE.DirectionalLight(0x93afd0, 0.42);
+coolFill.position.set(24, 20, 22);
+scene.add(coolFill);
 
 // ---------------------------------------------------------------- world
 const world = buildVillage(scene);
 const sfx = new Sfx();
+
+// ---------------------------------------------------------------- sky dome + distant silhouettes
+// A gradient overcast-dusk dome, a hazy low sun glow, and a ring of distant
+// hills/towers/treeline outside the playable bounds for Source-like depth.
+const skyAnchor = new THREE.Group();
+skyAnchor.name = 'Sky';
+scene.add(skyAnchor);
+let skyRadius = 160;
+{
+  const b = world.bounds;
+  const cx = (b.minX + b.maxX) / 2, cz = (b.minZ + b.maxZ) / 2;
+  const halfW = (b.maxX - b.minX) / 2, halfD = (b.maxZ - b.minZ) / 2;
+  const maxHalf = Math.max(halfW, halfD);
+  skyRadius = Math.max(150, maxHalf + 95);
+  camera.far = skyRadius + 120;
+  camera.updateProjectionMatrix();
+
+  const skyGeo = new THREE.SphereGeometry(skyRadius, 32, 20);
+  const pos = skyGeo.attributes.position;
+  const cols = new Float32Array(pos.count * 3);
+  const zen = new THREE.Color(0x46566b), mid = new THREE.Color(0x82929e), hor = new THREE.Color(0xd6cbb7);
+  const tmp = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const t = Math.max(0, pos.getY(i) / skyRadius);
+    if (t < 0.42) tmp.copy(hor).lerp(mid, Math.pow(t / 0.42, 0.8));
+    else tmp.copy(mid).lerp(zen, (t - 0.42) / 0.58);
+    cols[i * 3] = tmp.r; cols[i * 3 + 1] = tmp.g; cols[i * 3 + 2] = tmp.b;
+  }
+  skyGeo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  const sky = new THREE.Mesh(skyGeo, new THREE.MeshBasicMaterial({
+    vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false,
+  }));
+  sky.renderOrder = -10;
+  skyAnchor.add(sky);
+
+  // hazy low sun glow, matched to the directional key light direction
+  const sunDir = new THREE.Vector3(-30, 24, -18).normalize();
+  const sunSpr = new THREE.Sprite(glowMaterial('rgba(255,220,175,0.55)'));
+  sunSpr.position.copy(sunDir).multiplyScalar(skyRadius * 0.86);
+  sunSpr.scale.set(skyRadius * 0.34, skyRadius * 0.34, 1);
+  skyAnchor.add(sunSpr);
+
+  // Distant skyline ring: hill silhouettes, dead treeline spikes, and a couple
+  // of far tower silhouettes — flat hazy colors, unaffected by fog.
+  const sil = new THREE.Group();
+  sil.name = 'DistantSilhouettes';
+  sil.position.set(cx, 0, cz);
+  scene.add(sil);
+  const srand = mulberry32(9173);
+  const silR = maxHalf + 30;
+  const farMat = new THREE.MeshBasicMaterial({ color: 0xa7ada8, fog: false });
+  const nearMat = new THREE.MeshBasicMaterial({ color: 0x979f9c, fog: false });
+  const hillCount = 26;
+  for (let i = 0; i < hillCount; i++) {
+    const a = (i / hillCount) * Math.PI * 2 + (srand() - 0.5) * 0.14;
+    const rr = silR + srand() * 26;
+    const h = 6 + srand() * 9 + maxHalf * 0.06;
+    const rad = Math.max(10, maxHalf * (0.16 + srand() * 0.14));
+    const hill = new THREE.Mesh(new THREE.ConeGeometry(rad, h, 6), farMat);
+    hill.position.set(Math.cos(a) * rr, h / 2 - 1, Math.sin(a) * rr);
+    hill.rotation.y = srand() * 3;
+    sil.add(hill);
+  }
+  // ragged distant treeline / pines around the ring
+  for (let i = 0; i < 42; i++) {
+    const a = srand() * Math.PI * 2;
+    const rr = silR + 2 + srand() * 18;
+    const h = 3.5 + srand() * 4.5;
+    const tree = new THREE.Mesh(new THREE.ConeGeometry(1.4 + srand() * 1.5, h, 5), nearMat);
+    tree.position.set(Math.cos(a) * rr, h / 2 + 1.5, Math.sin(a) * rr);
+    sil.add(tree);
+  }
+  // a pair of distant towers / abbey silhouette on the horizon
+  const towerSpots = [[0.55, silR + 10], [3.6, silR + 16]];
+  for (const [a, rr] of towerSpots) {
+    const tx = Math.cos(a) * rr, tz = Math.sin(a) * rr;
+    const bodyH = 14 + srand() * 6;
+    const body = new THREE.Mesh(new THREE.BoxGeometry(4.5, bodyH, 4.5), nearMat);
+    body.position.set(tx, bodyH / 2, tz); sil.add(body);
+    const spire = new THREE.Mesh(new THREE.ConeGeometry(3.4, 8, 4), nearMat);
+    spire.position.set(tx, bodyH + 4, tz); spire.rotation.y = Math.PI / 4; sil.add(spire);
+  }
+}
 
 // ---------------------------------------------------------------- debug tools
 // Collision wireframes: green = rect colliders, magenta = circular colliders,
@@ -356,7 +420,7 @@ if (touchUI) {
 let mode = DEMO ? 'playing' : 'menu'; // menu | playing | paused | dead
 let locked = false;
 let hp = 100, lastHurtT = 99, kills = 0, wave = 1;
-let bobPhase = 0, bobBlend = 0, shakeAmt = 0, hitT = 0, damageFlashAmt = 0;
+let bobPhase = 0, bobBlend = 0, shakeAmt = 0, hitT = 0, damageFlashAmt = 0, landDip = 0;
 let waveClearT = 0, waveAnnounced = false;
 let stepAlt = false, elapsed = 0;
 let minimapOn = true;
@@ -1560,14 +1624,14 @@ function updatePunch(dt) {
 }
 
 // fist viewmodel animation --------------------------------------------------
-const fistBaseX = () => (camera.aspect < 1 ? 0.15 : 0.315);
+const fistBaseX = () => (camera.aspect < 1 ? 0.15 : 0.325);
 function applyFist(fist, side, ext, bobOffX, bobOffY) {
   const bx = side * fistBaseX();
   const g = fist.group;
-  const punchX = side * 0.05, punchY = -0.17, punchZ = -0.82;
+  const punchX = side * 0.05, punchY = -0.18, punchZ = -0.82;
   g.position.set(
     bx + (punchX - bx) * ext + bobOffX - sway.x * 0.55,
-    -0.305 + (punchY + 0.305) * ext + bobOffY + sway.y * 0.4,
+    -0.325 + (punchY + 0.325) * ext + bobOffY + sway.y * 0.4,
     -0.55 + (punchZ + 0.55) * ext,
   );
   const s = (1 + ext * 0.5) * (camera.aspect < 1 ? 0.8 : 1);
@@ -1591,7 +1655,7 @@ function applyFoot(ext, side) {
 
 function updateFists(dt, speedFactor) {
   // sway spring (look lag)
-  const k = 110, damp = 13;
+  const k = 88, damp = 11.5;
   sway.vx += (-k * sway.x - damp * sway.vx) * dt;
   sway.vy += (-k * sway.y - damp * sway.vy) * dt;
   sway.x += sway.vx * dt;
@@ -1612,10 +1676,10 @@ function updateFists(dt, speedFactor) {
   }
   if (grapple.active || grapple.visualT > 0) extR = Math.max(extR, 0.55);
   if (hang || ropeHang || flagSwing) { extL = Math.max(extL, 0.65); extR = Math.max(extR, 0.65); }
-  const bobA = Math.sin(bobPhase) * 0.014 * speedFactor;
-  const bobB = Math.sin(bobPhase + Math.PI) * 0.014 * speedFactor;
-  const bobYA = -Math.abs(Math.sin(bobPhase)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4) * 0.0035;
-  const bobYB = -Math.abs(Math.sin(bobPhase + Math.PI)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4 + 0.6) * 0.0035;
+  const bobA = Math.sin(bobPhase) * 0.017 * speedFactor;
+  const bobB = Math.sin(bobPhase + Math.PI) * 0.017 * speedFactor;
+  const bobYA = -Math.abs(Math.sin(bobPhase)) * 0.019 * speedFactor + Math.sin(elapsed * 1.4) * 0.0035;
+  const bobYB = -Math.abs(Math.sin(bobPhase + Math.PI)) * 0.019 * speedFactor + Math.sin(elapsed * 1.4 + 0.6) * 0.0035;
   applyFist(fistL, -1, extL, bobB * 0.6, bobYB);
   applyFist(fistR, 1, extR, bobA * 0.6, bobYA);
   const showFoot = punchKick && punchT > 0 && !thirdPerson;
@@ -1761,6 +1825,7 @@ function updatePlayer(dt) {
       }
       // Fall damage: hard landings from height hurt, scaled by impact speed.
       const impact = wasGround ? 0 : -player.vel.y;
+      if (!wasGround) landDip = Math.min(0.17, 0.025 + Math.max(0, impact) * 0.007);
       if (impact > FALL_SAFE_SPEED) {
         const dmg = Math.max(1, Math.round((impact - FALL_SAFE_SPEED) * FALL_DAMAGE_PER_SPEED));
         damagePlayer(dmg, player.pos.x, player.pos.z);
@@ -1782,8 +1847,8 @@ function updatePlayer(dt) {
 
     // sprint / grapple-speed FOV kick
     const speedNow = Math.hypot(player.vel.x, player.vel.z);
-    const baseFov = camera.aspect < 1 ? 84 : 72;
-    const targetFov = ((sprint && speedNow > 4.5 && fIn > 0) || speedNow > 8.5) ? baseFov + 7 : baseFov;
+    const baseFov = BASE_FOV();
+    const targetFov = ((sprint && speedNow > 4.5 && fIn > 0) || speedNow > 8.5) ? baseFov + 8 : baseFov;
     if (Math.abs(camera.fov - targetFov) > 0.05) {
       camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 7);
       camera.updateProjectionMatrix();
@@ -1800,13 +1865,17 @@ function updatePlayer(dt) {
     const prevSin = Math.sin(bobPhase * 2);
     bobPhase += speed * dt * 1.55;
     const curSin = Math.sin(bobPhase * 2);
-    if (prevSin > 0 && curSin <= 0 && speed > 1) { stepAlt = !stepAlt; sfx.footstep(stepAlt); }
+    if (prevSin > 0 && curSin <= 0 && speed > 1) {
+      stepAlt = !stepAlt;
+      sfx.footstep(stepAlt, player.pos.y > 0.35 ? 'wood' : 'stone');
+    }
   }
 
   shakeAmt *= Math.exp(-5.5 * dt);
+  landDip *= Math.exp(-6.5 * dt);
   const shX = (rand() - 0.5) * shakeAmt * 0.03;
   const shY = (rand() - 0.5) * shakeAmt * 0.045;
-  const bobY = Math.sin(bobPhase * 2) * 0.038 * bobBlend + Math.sin(elapsed * 1.3) * 0.004;
+  const bobY = Math.sin(bobPhase * 2) * 0.045 * bobBlend + Math.sin(elapsed * 1.3) * 0.004;
   // strafe lean + wall-run tilt
   const r2 = { x: Math.cos(player.yaw), z: -Math.sin(player.yaw) };
   const strafeVel = player.vel.x * r2.x + player.vel.z * r2.z;
@@ -1817,7 +1886,7 @@ function updatePlayer(dt) {
   if (thirdPerson) {
     updateThirdPersonCamera(dt);
   } else {
-    camera.position.set(player.pos.x, player.pos.y + 1.62 + bobY + shY, player.pos.z);
+    camera.position.set(player.pos.x, player.pos.y + 1.62 + bobY + shY - landDip, player.pos.z);
     camera.rotation.set(player.pitch + shX * 0.4 + climbDip, player.yaw, roll);
   }
 
@@ -1876,13 +1945,18 @@ function updateHUD(force = false) {
 function drawMinimap() {
   if (!minimapOn) return;
   const w = minimapCanvas.width, h = minimapCanvas.height;
-  const mx = (x) => ((x + 20.5) / 41) * (w - 8) + 4;
-  const mz = (z) => ((z + 13.8) / 27.6) * (h - 8) + 4;
+  const b = world.bounds;
+  const bw = b.maxX - b.minX, bd = b.maxZ - b.minZ;
+  const pad = 6;
+  const s = Math.min((w - pad * 2) / bw, (h - pad * 2) / bd);
+  const ox = (w - bw * s) / 2, oz = (h - bd * s) / 2;
+  const mx = (x) => ox + (x - b.minX) * s;
+  const mz = (z) => oz + (z - b.minZ) * s;
   mctx.clearRect(0, 0, w, h);
   mctx.fillStyle = 'rgba(18,14,10,0.82)';
   mctx.fillRect(0, 0, w, h);
   mctx.fillStyle = '#241d18';
-  mctx.fillRect(mx(-20), mz(-13.5), mx(20) - mx(-20), mz(13.5) - mz(-13.5));
+  mctx.fillRect(mx(b.minX), mz(b.minZ), bw * s, bd * s);
   for (const r of world.minimapRects) {
     mctx.fillStyle = r.color;
     mctx.fillRect(mx(r.x - r.w / 2), mz(r.z - r.d / 2), Math.max(2, mx(r.x + r.w / 2) - mx(r.x - r.w / 2)), Math.max(2, mz(r.z + r.d / 2) - mz(r.z - r.d / 2)));
@@ -1920,7 +1994,7 @@ function resetGame() {
   grapple.active = false; grapple.visualT = 0; grapple.held = false;
   player.yaw = world.playerSpawn.yaw;
   player.pitch = -0.02;
-  punchT = 0; punchCooldown = 0; punchKick = false; shakeAmt = 0; damageFlashAmt = 0;
+  punchT = 0; punchCooldown = 0; punchKick = false; shakeAmt = 0; damageFlashAmt = 0; landDip = 0;
   waveClearT = 0;
   for (let i = 0; i < PMAX; i++) { particles[i].life = 0; pPos[i * 3 + 1] = -999; }
   spawnWave(1, false);
@@ -2037,7 +2111,7 @@ addEventListener('wheel', (e) => {
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
-  camera.fov = camera.aspect < 1 ? 84 : 72;
+  camera.fov = BASE_FOV();
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
 });
@@ -2172,6 +2246,11 @@ function animate() {
   updateFlagsVisual(dt);
   updatePlayerRig();
   updateParticles(dt);
+
+  // Sky dome follows the camera; key light + shadow frustum follow the player.
+  skyAnchor.position.set(camera.position.x, 0, camera.position.z);
+  sun.target.position.set(player.pos.x, 0, player.pos.z);
+  sun.position.set(player.pos.x - 30, 24, player.pos.z - 18);
 
   // hitmarker + damage flash decay
   if (hitT > 0) { hitT -= dt; hitmarker.style.opacity = String(Math.max(0, hitT / 0.14)); }

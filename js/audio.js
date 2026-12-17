@@ -5,6 +5,7 @@ export class Sfx {
     this.master = null;
     this.noiseBuf = null;
     this.lastGroan = 0;
+    this.ambience = null;
   }
 
   ensure() {
@@ -17,13 +18,96 @@ export class Sfx {
       if (!AC) return;
       this.ctx = new AC();
       this.master = this.ctx.createGain();
-      this.master.gain.value = 0.45;
+      this.master.gain.value = 0.42;
       this.master.connect(this.ctx.destination);
       const len = this.ctx.sampleRate * 1.2;
       this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
       const data = this.noiseBuf.getChannelData(0);
       for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      this.startAmbience();
     } catch { /* audio is optional */ }
+  }
+
+  // Layered Source-style soundscape: a looping wind bed + low drone, plus
+  // randomized distant one-shots (bell, crows, creaks, far groans, gusts).
+  startAmbience() {
+    if (!this.ctx || this.ambience) return;
+    const ctx = this.ctx;
+    try {
+      // Wind bed: looped noise through a slowly wandering lowpass, with a
+      // slow amplitude LFO so the wind breathes.
+      const wind = ctx.createBufferSource();
+      wind.buffer = this.noiseBuf; wind.loop = true; wind.playbackRate.value = 0.42;
+      const windFilter = ctx.createBiquadFilter();
+      windFilter.type = 'lowpass'; windFilter.frequency.value = 250; windFilter.Q.value = 0.55;
+      const windGain = ctx.createGain();
+      windGain.gain.value = 0.05;
+      const lfo = ctx.createOscillator(); lfo.frequency.value = 0.065;
+      const lfoGain = ctx.createGain(); lfoGain.gain.value = 0.024;
+      lfo.connect(lfoGain); lfoGain.connect(windGain.gain);
+      const flfo = ctx.createOscillator(); flfo.frequency.value = 0.043;
+      const flfoGain = ctx.createGain(); flfoGain.gain.value = 70;
+      flfo.connect(flfoGain); flfoGain.connect(windFilter.frequency);
+      wind.connect(windFilter); windFilter.connect(windGain); windGain.connect(this.master);
+      wind.start(); lfo.start(); flfo.start();
+
+      // Low distant drone (detuned sines, very quiet).
+      const droneGain = ctx.createGain(); droneGain.gain.value = 0.026;
+      const droneFilter = ctx.createBiquadFilter();
+      droneFilter.type = 'lowpass'; droneFilter.frequency.value = 180;
+      [49, 73.4, 98.2].forEach((f, i) => {
+        const o = ctx.createOscillator();
+        o.type = i === 0 ? 'sine' : 'triangle';
+        o.frequency.value = f;
+        const g = ctx.createGain(); g.gain.value = i === 0 ? 0.55 : 0.22;
+        o.connect(g); g.connect(droneFilter); o.start();
+      });
+      droneFilter.connect(droneGain); droneGain.connect(this.master);
+
+      this.ambience = { nextEvent: 1600 + Math.random() * 3000 };
+      this.ambienceTimer = setInterval(() => this.ambienceEvent(), 3200);
+    } catch { /* ambience is optional */ }
+  }
+
+  ambienceEvent() {
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    const r = Math.random();
+    if (r < 0.17) this.distantBell();
+    else if (r < 0.38) this.crow();
+    else if (r < 0.56) this.creak();
+    else if (r < 0.72) this.distantGroan();
+    else if (r < 0.86) this.gust();
+  }
+
+  distantBell() {
+    // lonely off-screen church bell: a few inharmonic decaying partials
+    const base = 392 + Math.floor(Math.random() * 3) * 16;
+    this.tone('sine', base, base, 2.6, 0.032);
+    this.tone('sine', base * 2.01, base * 2.01, 1.5, 0.018, 0.01);
+    this.tone('triangle', base * 2.72, base * 2.72, 0.9, 0.01, 0.02);
+  }
+
+  crow() {
+    const n = Math.random() < 0.4 ? 3 : 2;
+    for (let i = 0; i < n; i++) {
+      const f = 760 + Math.random() * 220;
+      this.tone('sawtooth', f, f * 0.62, 0.16, 0.018, i * 0.24);
+      this.noise(0.1, 0.012, 'bandpass', 1500, 1100, 2.2, i * 0.24);
+    }
+  }
+
+  creak() {
+    const f = 120 + Math.random() * 60;
+    this.tone('sawtooth', f, f * 0.58, 0.7 + Math.random() * 0.5, 0.022);
+    this.noise(0.5, 0.022, 'bandpass', 520, 200, 3.4);
+  }
+
+  distantGroan() {
+    this.tone('sawtooth', 72 + Math.random() * 26, 44 + Math.random() * 16, 0.9 + Math.random() * 0.5, 0.03);
+  }
+
+  gust() {
+    this.noise(1.2 + Math.random() * 0.8, 0.06, 'bandpass', 180, 520, 0.8);
   }
 
   tone(type, f0, f1, dur, vol, delay = 0) {
@@ -114,8 +198,16 @@ export class Sfx {
     this.noise(0.4, 0.3, 'lowpass', 900, 180, 0.8, 0.05);
   }
 
-  footstep(alt) {
-    this.noise(0.07, 0.05, 'lowpass', alt ? 420 : 340, 160, 0.7);
+  footstep(alt, surface = 'stone') {
+    if (surface === 'wood') {
+      this.tone('sine', alt ? 135 : 118, 62, 0.07, 0.12);
+      this.noise(0.07, 0.09, 'lowpass', 420, 190, 0.8);
+    } else if (surface === 'grass') {
+      this.noise(0.1, 0.055, 'lowpass', 300, 130, 0.6);
+    } else {
+      this.noise(0.055, 0.07, 'bandpass', alt ? 1050 : 860, alt ? 620 : 480, 1.3);
+      this.noise(0.04, 0.04, 'lowpass', 280, 150, 0.7);
+    }
   }
 
   waveHorn() {
