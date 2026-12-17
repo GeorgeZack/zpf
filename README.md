@@ -37,6 +37,12 @@ anything, or for screenshots.
 | `R`              | reset                               |
 | `Esc`            | pause / release mouse               |
 
+**Touch devices** (auto-detected, no pointer lock needed): left virtual
+stick to move (push it fully to sprint), drag anywhere else to look,
+on-screen `JUMP` / `HOOK` / `PUNCH` buttons, and a pause button top-left.
+Tap the menu to start. Portrait screens get a wider FOV and smaller
+fists; render scale/shadows are reduced to keep phones smooth.
+
 ## What's in the demo
 
 - **Smooth movement** — acceleration/friction velocity model with per-axis
