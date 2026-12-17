@@ -30,7 +30,7 @@ anything, or for screenshots.
 | Mouse            | look around                         |
 | `Space`          | jump / wall-jump (buffered, coyote-time) |
 | Hold right-click / `G` | grapple: latch to a building, swing & reel in, release to fly |
-| Jump + hold toward a ledge | climb/mantle onto roofs, walls, awnings |
+| Jump at a purple wall (heading into it) | grab holds & climb — the only way to start climbing |
 | Click / `F`      | punch (hold click to keep swinging) |
 | `E`              | kick — less damage, big knockback   |
 | `Shift`          | sprint (with a little FOV kick)     |
@@ -43,8 +43,9 @@ stick to move (push it fully to sprint), drag anywhere else to look,
 on-screen `JUMP` / `HOOK` / `PUNCH` buttons, and a pause button top-left.
 Tap the menu to start. Portrait screens get a wider FOV and smaller
 fists; render scale/shadows are reduced to keep phones smooth. Climbing
-on touch is hands-off: press into a purple-marked wall to grab the
-holds, then a neutral stick climbs the face hand-over-hand (sideways
+is initiated by the jump button: stick into a purple-marked wall and
+tap `JUMP` to grab the holds (walking into a wall never snags you).
+Once hanging, a neutral stick climbs the face hand-over-hand (sideways
 stick shimmies, stick down drops, `JUMP` leaps).
 
 ## What's in the demo
@@ -62,10 +63,12 @@ stick shimmies, stick down drops, `JUMP` leaps).
 - **Ledge hanging (Black-Masses-style)** — jump at a ledge and you *grab*
   it and hang: shimmy sideways along the wall (around corners) at a
   deliberate pace, push toward the wall to climb up, push away to drop,
-  or leap to the next ledge. Movement overall is tuned slower and more
-  methodical than a pure arcade parkour game. Every building is climbable
-  this way — grapple a facade, hang, shimmy, climb — including the church
-  tower (roof → tower face → top). Purple handhold trails and ledge
+  or leap to the next ledge. Grabbing is only ever initiated by a jump
+  action (Space / JUMP) — walking, running or falling past a wall never
+  starts a climb. Movement overall is tuned slower and more methodical
+  than a pure arcade parkour game. Every building is climbable this way
+  — jump-grab a facade, hang, shimmy, climb (or grapple up, then jump at
+  the holds) — including the church tower (roof → tower face → top). Purple handhold trails and ledge
   strips mark the routes; buildings are plain untextured volumes in a
   daytime skybox test area focused on movement.
 - **Sprite zombies** — billboarded 2D canvas sprites with idle/shamble,

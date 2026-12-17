@@ -203,7 +203,7 @@ const mctx = minimapCanvas.getContext('2d');
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>On a ledge</b> stick sideways to shimmy · let go to climb up · stick down to drop · JUMP to leap</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at a purple wall</b> grab &amp; climb · on a ledge: neutral stick climbs, sideways shimmies, down drops, JUMP leaps</span>';
 }
 
 let toastTimer = null;
@@ -247,6 +247,7 @@ const parkour = { wishX: 0, wishZ: 0 };
 const wallRun = { active: false, nx: 0, nz: 0, cool: 0, dustT: 0, rollTarget: 0 };
 let wallRunRoll = 0;
 let hang = null, hangCooldownT = 0, hangCooldownRect = null;
+let climbArmed = false; // only a jump action arms ledge-grabbing — never plain running/falling
 let grappleKey = false;
 const grapple = {
   active: false, held: false, anchor: new THREE.Vector3(), visualPoint: new THREE.Vector3(),
@@ -558,7 +559,7 @@ function perimeterS(rect, px, pz) {
 // Grab a ledge: airborne near a wall top, moving/pressing toward it (or
 // reeled in by the grapple). You hang there — methodical, not a teleport up.
 function tryGrabLedge() {
-  if (hang || climb || climbCooldown > 0 || hangCooldownT > 0) return false;
+  if (!climbArmed || hang || climb || climbCooldown > 0 || hangCooldownT > 0) return false;
   let best = null;
   for (const c of climbRects) {
     if (c === hangCooldownRect) continue;
@@ -571,9 +572,9 @@ function tryGrabLedge() {
     const ix = (cx - player.pos.x) / dist, iz = (cz - player.pos.z) / dist;
     const wishIn = parkour.wishX * ix + parkour.wishZ * iz;
     const velToward = player.vel.x * ix + player.vel.z * iz;
-    // Grounded: only a deliberate push into the wall grabs (no accidental
-    // snags while walking past). Airborne: momentum or grapple also counts.
-    if (onGround ? wishIn < 0.6 : (wishIn < 0.25 && velToward < 1.2 && !grapple.active)) continue;
+    // Only after a jump, and only when heading into the wall — so sprinting
+    // past a corner never snags you onto the holds.
+    if (wishIn < 0.25 && velToward < 1.2) continue;
     if (player.vel.y > 4.5) continue;
     if (!best || dist < best.dist) best = { c, cx, cz, dist, ix, iz, wishIn };
   }
@@ -588,6 +589,7 @@ function tryGrabLedge() {
   };
   player.pos.set(P.x + P.nx * 0.34, hang.feetY, P.z + P.nz * 0.34);
   player.vel.set(0, 0, 0);
+  climbArmed = false;
   wallRun.active = false;
   if (grapple.active) releaseGrapple(false);
   sfx.mantle();
@@ -596,6 +598,7 @@ function tryGrabLedge() {
 }
 
 function startClimbFromHang(P) {
+  climbArmed = false;
   hangCooldownRect = hang.rect; hangCooldownT = 0.35; // don't instantly re-grab after mantling
   const tx = P.x - P.nx * 0.55, tz = P.z - P.nz * 0.55;
   climb = {
@@ -609,6 +612,7 @@ function startClimbFromHang(P) {
 }
 
 function dropFromHang(P) {
+  climbArmed = false;
   player.vel.set(P.nx * 1.4 + P.tx * hang.shim * 1.2, 0, P.nz * 1.4 + P.tz * hang.shim * 1.2);
   hangCooldownRect = hang.rect; hangCooldownT = 0.45;
   hang = null;
@@ -616,6 +620,7 @@ function dropFromHang(P) {
 }
 
 function leapFromHang(P) {
+  climbArmed = true; // the leap is a jump action — it can catch the next ledge
   const f = fwdVec(player.yaw);
   player.vel.set(
     f.x * 3.0 + P.nx * 0.9 + P.tx * hang.shim * 2.0,
@@ -1152,6 +1157,7 @@ function updatePlayer(dt) {
       player.pos.y = climb.ty;
       climb = null;
       climbCooldown = 0.4;
+      climbArmed = false;
       onGround = true;
       coyoteT = 0.1;
       sfx.land(false);
@@ -1189,15 +1195,18 @@ function updatePlayer(dt) {
 
     // buffered jump: wall-jump beats ledge-climb beats plain jump
     if (jumpBufT > 0) {
-      if (wallRun.active) { doWallJump(); jumpBufT = 0; }
+      if (wallRun.active) { doWallJump(); jumpBufT = 0; climbArmed = true; }
       else if (onGround || coyoteT > 0) {
         player.vel.y = JUMP_VEL;
         onGround = false; coyoteT = 0; jumpBufT = 0;
+        climbArmed = true;
         sfx.jump();
         burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 4, [0x9a8a72], 0.8, 0.35, 3, 0.5);
+      } else {
+        climbArmed = true; // Space pressed mid-air also commits to a grab attempt
       }
     }
-    // mantling onto ledges while airborne (jump arcs and grapple reels both feed this)
+    // ledge grab: only after a jump action, never from plain walking/falling
     if (!wallRun.active) tryGrabLedge();
     if (hang) return; // just grabbed — hang branch takes over next frame
 
@@ -1228,10 +1237,10 @@ function updatePlayer(dt) {
       }
       player.pos.y = gY;
       if (player.vel.y < 0) player.vel.y = 0;
-      onGround = true; coyoteT = 0.1;
+      onGround = true; coyoteT = 0.1; climbArmed = false;
     } else if (wasGround && player.vel.y <= 0.01 && gY >= player.pos.y - 0.6) {
       player.pos.y = gY;
-      onGround = true; coyoteT = 0.1;
+      onGround = true; coyoteT = 0.1; climbArmed = false;
       if (player.vel.y < 0) player.vel.y = 0;
     } else {
       onGround = false;
@@ -1367,7 +1376,7 @@ function resetGame() {
   player.vel.set(0, 0, 0);
   onGround = true; coyoteT = 0; jumpBufT = 0;
   climb = null; climbCooldown = 0;
-  hang = null; hangCooldownT = 0; hangCooldownRect = null;
+  hang = null; hangCooldownT = 0; hangCooldownRect = null; climbArmed = false;
   wallRun.active = false; wallRunRoll = 0;
   grapple.active = false; grapple.visualT = 0; grapple.held = false;
   player.yaw = world.playerSpawn.yaw;
