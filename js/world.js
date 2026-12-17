@@ -21,9 +21,11 @@ export function buildVillage(scene) {
   const circles = [];     // {x,z,r}
   const torches = [];     // {flame, glow, light, x,y,z, seed}
   const minimapRects = [];
+  const buildingProfiles = []; // {x,z,w,d,wallH,roofH} — roofs are walkable slopes
 
-  const addCollider = (x, z, w, d) => colliders.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2 });
-  const addCircle = (x, z, r) => circles.push({ x, z, r });
+  // topY = height of the standable top (Infinity = blocks at any height)
+  const addCollider = (x, z, w, d, topY = Infinity) => colliders.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2, topY });
+  const addCircle = (x, z, r, topY = Infinity) => circles.push({ x, z, r, topY });
 
   // ---------- shared textures / materials ----------
   const texTimber = timberTexture();
@@ -208,7 +210,8 @@ export function buildVillage(scene) {
       box(0.55, 1.5, 0.55, wallMaterial('stone', 1, 1), chx, b.h + b.roofH * 0.72, b.z + (rand() - 0.5) * 0.6);
       box(0.75, 0.16, 0.75, stoneDarkMat, chx, b.h + b.roofH * 0.72 + 0.8, b.z);
     }
-    addCollider(b.x, b.z, b.w, b.d);
+    buildingProfiles.push({ x: b.x, z: b.z, w: b.w, d: b.d, wallH: b.h, roofH: b.roofH });
+    addCollider(b.x, b.z, b.w, b.d, b.h);
     const colors = { timber: '#c8a86a', stone: '#9a958c', stone2: '#8f8a82', wood: '#9a7450', church: '#b0a696', tavern: '#c8a86a' };
     minimapRects.push({ x: b.x, z: b.z, w: b.w, d: b.d, color: colors[b.type] || '#aa9' });
   }
@@ -229,7 +232,7 @@ export function buildVillage(scene) {
     box(0.9, 1.1, 0.08, std({ color: 0x120e0a, roughness: 1 }), tx, 7.2, tz + 0.96, { cast: false });
     const bell = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.3, 0.42, 10), std({ color: 0x8a6f35, metalness: 0.75, roughness: 0.4 }));
     bell.position.set(tx, 7.15, tz + 1.02); scene.add(bell);
-    addCollider(tx, tz, 1.9, 1.9);
+    addCollider(tx, tz, 1.9, 1.9, 8.2);
     minimapRects.push({ x: tx, z: tz, w: 1.9, d: 1.9, color: '#b0a696' });
     // stained glass above the church door
     const stained = new THREE.MeshStandardMaterial({
@@ -267,7 +270,7 @@ export function buildVillage(scene) {
       ? box(len, 0.22, 1.0, stoneDarkMat, cx, 2.4, cz)
       : box(1.0, 0.22, len, stoneDarkMat, cx, 2.4, cz);
     cap.castShadow = false;
-    addCollider(cx, cz, alongX ? len : 0.7, alongX ? 0.7 : len);
+    addCollider(cx, cz, alongX ? len : 0.7, alongX ? 0.7 : len, 2.5);
     minimapRects.push({ x: cx, z: cz, w: alongX ? len : 0.7, d: alongX ? 0.7 : len, color: '#6e6a64' });
   }
   wallSegment(0, -13, 40, true);
@@ -280,9 +283,10 @@ export function buildVillage(scene) {
     const p = box(0.9, 3.3, 0.9, wallMaterial('stone', 1, 3), gx, 1.65, 13);
     void p;
     box(1.2, 0.3, 1.2, stoneDarkMat, gx, 3.4, 13);
-    addCollider(gx, 13, 0.9, 0.9);
+    addCollider(gx, 13, 0.9, 0.9, 3.55);
   });
   box(5.6, 0.55, 0.8, darkWoodMat, 0, 3.35, 13);
+  addCollider(0, 13, 5.6, 0.8, 3.62); // gate lintel — run across it
 
   // ---------- ground ----------
   const outer = new THREE.Mesh(new THREE.CircleGeometry(80, 48), std({ map: grassTexture(), roughness: 1 }));
@@ -323,7 +327,7 @@ export function buildVillage(scene) {
     const bucket = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.13, 0.26, 10), wallMaterial('wood', 2, 1));
     bucket.position.set(wx, 1.05, wz); bucket.castShadow = true; scene.add(bucket);
     addRoof(wx, 2.55, wz, 2.4, 2.5, 0.75, 'wood', true);
-    addCircle(wx, wz, 1.45);
+    addCircle(wx, wz, 1.45, 1.05);
     minimapRects.push({ x: wx, z: wz, w: 2.4, d: 2.4, color: '#8f8a82' });
   }
 
@@ -343,7 +347,7 @@ export function buildVillage(scene) {
     });
     const top = new THREE.Mesh(new THREE.CircleGeometry(0.29, 12), woodPropMat);
     top.rotation.x = -Math.PI / 2; top.position.y = 0.825; g.add(top);
-    addCircle(x, z, 0.42 * s);
+    addCircle(x, z, 0.42 * s, 0.82 * s);
     return g;
   }
 
@@ -352,7 +356,7 @@ export function buildVillage(scene) {
     // corner battens
     const bat = box(s * 1.02, s * 0.14, s * 1.02, darkWoodMat, x, (y === null ? s / 2 : y) + s * 0.32, z, { ry, cast: false });
     void bat; void m;
-    if (y === null) addCircle(x, z, s * 0.62);
+    if (y === null) addCircle(x, z, s * 0.62, s);
     return m;
   }
 
@@ -362,14 +366,14 @@ export function buildVillage(scene) {
     scene.add(m);
     const tie = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.1, 0.18, 7), std({ color: 0x8a7350, roughness: 1 }));
     tie.position.set(x, 0.55, z); scene.add(tie);
-    addCircle(x, z, 0.4);
+    addCircle(x, z, 0.4, 0.55);
   }
 
   function hayBale(x, z, ry) {
     const m = new THREE.Mesh(new THREE.CylinderGeometry(0.52, 0.52, 0.85, 14), std({ color: 0xa8904e, roughness: 1 }));
     m.rotation.x = Math.PI / 2; m.rotation.y = ry;
     m.position.set(x, 0.52, z); m.castShadow = true; m.receiveShadow = true; scene.add(m);
-    addCircle(x, z, 0.6);
+    addCircle(x, z, 0.6, 1.04);
   }
 
   function lampPost(x, z, withLight) {
@@ -439,7 +443,7 @@ export function buildVillage(scene) {
       const leg = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.78, 0.09), darkWoodMat);
       leg.position.set(px, 0.39, pz); g.add(leg);
     });
-    addCircle(x, z, 1.75);
+    addCircle(x, z, 1.75, 2.45); // stall awning is a standable platform
   }
   stall(-5.2, -1.8, Math.PI * 0.78, awningTexA);
   stall(5.2, -1.8, -Math.PI * 0.78, awningTexB);
@@ -467,7 +471,7 @@ export function buildVillage(scene) {
     });
     const sackM = new THREE.Mesh(new THREE.SphereGeometry(0.42, 10, 8), std({ color: 0xa88f63, roughness: 1 }));
     sackM.scale.set(1.15, 0.7, 0.9); sackM.position.set(-0.4, 1.28, 0); sackM.castShadow = true; g.add(sackM);
-    addCircle(8.2, 4.6, 1.7);
+    addCircle(8.2, 4.6, 1.7, 1.0);
   }
 
   // scattered barrels / crates / sacks / hay (visual clutter in believable spots)
@@ -495,7 +499,7 @@ export function buildVillage(scene) {
       box(0.09, 0.78, 0.09, darkWoodMat, tx2 + ox, 0.39, tz2 + oz, { cast: false }));
     const mug = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.045, 0.13, 8), std({ color: 0x8a8578, roughness: 0.4, metalness: 0.6 }));
     mug.position.set(tx2 + 0.3, 0.89, tz2); scene.add(mug);
-    addCircle(tx2, tz2, 0.85);
+    addCircle(tx2, tz2, 0.85, 0.82);
   });
 
   // lampposts around the square + gate torches + church door lanterns
@@ -519,7 +523,7 @@ export function buildVillage(scene) {
         const r = box(len, 0.07, 0.05, darkWoodMat, (x1 + x2) / 2, hy, (z1 + z2) / 2, { ry: -ang, cast: false });
         void r;
       });
-      addCollider((x1 + x2) / 2, (z1 + z2) / 2, Math.abs(x2 - x1) || 0.2, Math.abs(z2 - z1) || 0.2);
+      addCollider((x1 + x2) / 2, (z1 + z2) / 2, Math.abs(x2 - x1) || 0.2, Math.abs(z2 - z1) || 0.2, 0.95);
     };
     for (let x = fx0; x <= fx1 + 0.01; x += 1.0) { post(x, fz0); post(x, fz1); }
     for (let z = fz0 + 1; z < fz1; z += 1.0) { post(fx0, z); post(fx1, z); }
@@ -543,7 +547,7 @@ export function buildVillage(scene) {
       m.rotation.set(-0.12 + (rand() - 0.5) * 0.1, (rand() - 0.5) * 0.5, tilt * 0.25);
       m.castShadow = true;
       scene.add(m);
-      addCircle(gx, gz, 0.4);
+      addCircle(gx, gz, 0.4, 0.5);
     }
   }
 
@@ -558,7 +562,7 @@ export function buildVillage(scene) {
       const p = new THREE.Mesh(geo, treeMat);
       p.position.y = 1.48; p.rotation.y = ry; p.castShadow = true; g.add(p);
     });
-    addCircle(x, z, 0.4 * s);
+    addCircle(x, z, 0.4 * s, 0.9 * s);
   }
   deadTree(-17.5, -11.5, 1.15);
   deadTree(17.8, -11.8, 1.0);
@@ -613,9 +617,36 @@ export function buildVillage(scene) {
     trunk.position.set(x, 0.5, z); scene.add(trunk);
   }
 
+  // Grapple targets: every collidable box with a standable top becomes a solid
+  // (walls/fences at their topY, buildings at eaves height), plus thin ridge
+  // beams along each roof peak and the well roof — the fun stuff to latch onto.
+  const solids3d = colliders
+    .filter(c => Number.isFinite(c.topY))
+    .map(c => ({ minX: c.minX, minY: 0, maxX: c.maxX, maxY: c.topY, minZ: c.minZ, maxZ: c.maxZ }));
+  for (const pr of buildingProfiles) {
+    solids3d.push({
+      minX: pr.x - pr.w / 2 - 0.55, maxX: pr.x + pr.w / 2 + 0.55,
+      minY: pr.wallH, maxY: pr.wallH + pr.roofH, minZ: pr.z - 0.35, maxZ: pr.z + 0.35,
+    });
+  }
+  solids3d.push({ minX: -1.35, maxX: 1.35, minY: 2.35, maxY: 3.35, minZ: 1 - 1.45, maxZ: 1 + 1.45 }); // well roof
+
+  // Herb pickups up high — the parkour reward routes (y resolved in game.js)
+  const pickupsXZ = [
+    { x: -13, z: -6.6 },   // NW timber roof slope
+    { x: -0.5, z: -8.1 },  // church roof slope
+    { x: 13.5, z: 1.9 },   // tavern roof slope
+    { x: -5.5, z: -2.9 },  // shed roof slope
+    { x: 0, z: 13 },       // gate lintel / wall top
+    { x: 2.3, z: -7.4 },   // church tower top
+  ];
+
   return {
     colliders,
     circles,
+    buildingProfiles,
+    solids3d,
+    pickupsXZ,
     torches,
     flameMats,
     minimapRects,

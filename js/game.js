@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { buildVillage } from './world.js';
-import { makeZombieMaterials, fistTexture } from './sprites.js';
+import { makeZombieMaterials, fistTexture, glowMaterial } from './sprites.js';
 import { moonTexture, mulberry32 } from './textures.js';
 import { Sfx } from './audio.js';
 
@@ -207,19 +207,32 @@ let stepAlt = false, elapsed = 0;
 let minimapOn = true;
 
 const player = {
-  pos: new THREE.Vector3(world.playerSpawn.x, 1.62, world.playerSpawn.z),
+  pos: new THREE.Vector3(world.playerSpawn.x, 0, world.playerSpawn.z), // pos.y = feet height
   vel: new THREE.Vector3(),
   yaw: world.playerSpawn.yaw,
   pitch: -0.02,
 };
 const keys = new Set();
-const mouse = { down: false };
+const mouse = { down: false, right: false };
 const sway = { x: 0, y: 0, vx: 0, vy: 0 };
 
 // punch state
 let punchSide = 1;
 let punchT = 0, punchCooldown = 0, punchHitDone = true;
 const PUNCH_DUR = 0.24;
+
+// parkour state
+let onGround = true, coyoteT = 0, jumpBufT = 0;
+let climb = null, climbCooldown = 0;
+const parkour = { wishX: 0, wishZ: 0 };
+const wallRun = { active: false, nx: 0, nz: 0, cool: 0, dustT: 0, rollTarget: 0 };
+let wallRunRoll = 0;
+let grappleKey = false;
+const grapple = {
+  active: false, held: false, anchor: new THREE.Vector3(), visualPoint: new THREE.Vector3(),
+  ropeLen: 0, cool: 0, visualT: 0, visualDur: 0.22,
+};
+const GRAV = 22, JUMP_VEL = 8.4;
 
 // ---------------------------------------------------------------- collision helpers
 const { colliders, circles, bounds } = world;
@@ -248,6 +261,77 @@ function collideMove(pos, radius, dx, dz) {
     if (d2 < rr * rr && d2 > 1e-6) {
       const d = Math.sqrt(d2), push = (rr - d) / d;
       pos.x += ddx * push; pos.z += ddz * push;
+    }
+  }
+  pos.x = Math.max(bounds.minX, Math.min(bounds.maxX, pos.x));
+  pos.z = Math.max(bounds.minZ, Math.min(bounds.maxZ, pos.z));
+}
+
+// Walkable height at a point: roof slopes (ridge along X), wall tops, fences,
+// crates, stall awnings, well rim — whatever you can land on.
+function groundHeightAt(x, z, feetY = Infinity) {
+  let g = 0;
+  const consider = (h) => { if (h <= feetY + 0.6 && h > g) g = h; };
+  // Roof slopes count only over the actual wall footprint — the visual
+  // overhang beyond it must not suck a jumping player onto the eave.
+  for (const pr of world.buildingProfiles) {
+    const hw = pr.w / 2, hd = pr.d / 2;
+    if (Math.abs(x - pr.x) < hw && Math.abs(z - pr.z) < hd) {
+      const t = Math.max(0, 1 - Math.abs(z - pr.z) / hd);
+      consider(pr.wallH + pr.roofH * t);
+    }
+  }
+  for (const c of colliders) {
+    if (Number.isFinite(c.topY) && x >= c.minX && x <= c.maxX && z >= c.minZ && z <= c.maxZ) consider(c.topY);
+  }
+  for (const c of circles) {
+    if (Number.isFinite(c.topY)) {
+      const dx = x - c.x, dz = z - c.z;
+      if (dx * dx + dz * dz < c.r * c.r) consider(c.topY);
+    }
+  }
+  return g;
+}
+
+// Ledges tall enough to mantle (building eaves, perimeter walls, gate) — not fences/crates
+const climbRects = colliders.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6);
+
+// Player horizontal move with vertical awareness: obstacles block you only if
+// their top is above a step-up allowance; stepping onto crates/fences and
+// walking up roof slopes just works, walls and houses still stop you cold.
+function collideMove3(pos, radius, dx, dz) {
+  const feet = pos.y;
+  const stepUp = onGround ? 1.05 : 0.55;
+  if (dx !== 0) {
+    pos.x += dx;
+    const candG = groundHeightAt(pos.x, pos.z, feet);
+    for (const c of colliders) {
+      if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
+        const barrier = Math.max(Number.isFinite(c.topY) ? c.topY : Infinity, candG);
+        if (feet + stepUp < barrier) pos.x = dx > 0 ? c.minX - radius : c.maxX + radius;
+      }
+    }
+  }
+  if (dz !== 0) {
+    pos.z += dz;
+    const candG = groundHeightAt(pos.x, pos.z, feet);
+    for (const c of colliders) {
+      if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
+        const barrier = Math.max(Number.isFinite(c.topY) ? c.topY : Infinity, candG);
+        if (feet + stepUp < barrier) pos.z = dz > 0 ? c.minZ - radius : c.maxZ + radius;
+      }
+    }
+  }
+  for (const c of circles) {
+    const ddx = pos.x - c.x, ddz = pos.z - c.z;
+    const rr = radius + c.r;
+    const d2 = ddx * ddx + ddz * ddz;
+    if (d2 < rr * rr && d2 > 1e-6) {
+      const barrier = Number.isFinite(c.topY) ? c.topY : Infinity;
+      if (feet + stepUp < barrier) {
+        const d = Math.sqrt(d2), push = (rr - d) / d;
+        pos.x += ddx * push; pos.z += ddz * push;
+      }
     }
   }
   pos.x = Math.max(bounds.minX, Math.min(bounds.maxX, pos.x));
@@ -299,6 +383,249 @@ const angleDiff = (a, b) => {
   return d;
 };
 
+// ---------------------------------------------------------------- grapple + climb + wall-run
+const solids3d = world.solids3d || [];
+const _eye = new THREE.Vector3(), _dir = new THREE.Vector3(), _body = new THREE.Vector3();
+const _to = new THREE.Vector3(), _hv = new THREE.Vector3(), _upv = new THREE.Vector3(0, 1, 0);
+
+function eyeDir() {
+  const cp = Math.cos(player.pitch);
+  return _dir.set(-Math.sin(player.yaw) * cp, Math.sin(player.pitch), -Math.cos(player.yaw) * cp).normalize();
+}
+
+function rayAABB3(o, d, b, maxT) {
+  let t0 = 0, t1 = maxT;
+  const axes = ['x', 'y', 'z'];
+  for (const ax of axes) {
+    const lo = b['min' + ax.toUpperCase()], hi = b['max' + ax.toUpperCase()];
+    if (Math.abs(d[ax]) < 1e-9) { if (o[ax] < lo || o[ax] > hi) return null; }
+    else {
+      let ta = (lo - o[ax]) / d[ax], tb = (hi - o[ax]) / d[ax];
+      if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+      t0 = Math.max(t0, ta); t1 = Math.min(t1, tb);
+      if (t0 > t1) return null;
+    }
+  }
+  return t0;
+}
+
+function tryFireGrapple() {
+  if (mode !== 'playing' || DEMO || grapple.active || grapple.cool > 0 || climb) return;
+  const o = _eye.set(player.pos.x, player.pos.y + 1.62, player.pos.z);
+  const d = eyeDir();
+  let bestT = 36, hit = false;
+  for (const b of solids3d) {
+    const t = rayAABB3(o, d, b, 36);
+    if (t !== null && t < bestT) { bestT = t; hit = true; }
+  }
+  grapple.held = true;
+  sfx.grappleFire();
+  if (hit) {
+    grapple.anchor.copy(o).addScaledVector(d, bestT);
+    grapple.ropeLen = THREE.MathUtils.clamp(bestT, 2.3, 32);
+    grapple.active = true;
+    grapple.visualT = 0;
+    sfx.grappleHit();
+    burst(grapple.anchor.x, grapple.anchor.y, grapple.anchor.z, 8, [0xffc46b, 0x9a8a72], 1.4, 0.35, 4, 0.8);
+  } else {
+    // whiffed into the sky — brief retract animation, no anchor
+    grapple.visualPoint.copy(o).addScaledVector(d, 14);
+    grapple.anchor.copy(grapple.visualPoint);
+    grapple.active = false;
+    grapple.visualT = grapple.visualDur = 0.22;
+  }
+}
+
+function releaseGrapple(withVisual = true) {
+  if (grapple.active && withVisual) {
+    grapple.visualPoint.copy(grapple.anchor);
+    grapple.visualT = grapple.visualDur = 0.16;
+  }
+  grapple.active = false;
+  grapple.held = false;
+  grapple.cool = 0.18;
+}
+
+function applyGrappleConstraint() {
+  _body.set(player.pos.x, player.pos.y + 1.3, player.pos.z);
+  _to.copy(_body).sub(grapple.anchor);
+  const d = _to.length();
+  if (d <= grapple.ropeLen || d < 1e-4) return;
+  _to.divideScalar(d);
+  player.pos.x += (grapple.anchor.x + _to.x * grapple.ropeLen) - _body.x;
+  player.pos.y += (grapple.anchor.y + _to.y * grapple.ropeLen) - _body.y;
+  player.pos.z += (grapple.anchor.z + _to.z * grapple.ropeLen) - _body.z;
+  const vr = player.vel.x * _to.x + player.vel.y * _to.y + player.vel.z * _to.z;
+  if (vr > 0) { player.vel.x -= vr * _to.x; player.vel.y -= vr * _to.y; player.vel.z -= vr * _to.z; }
+}
+
+// rope + grapple head visuals
+const grappleGroup = new THREE.Group();
+grappleGroup.visible = false;
+scene.add(grappleGroup);
+const ropeMesh = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.018, 0.018, 1, 6).translate(0, 0.5, 0),
+  new THREE.MeshStandardMaterial({ color: 0xb09a72, roughness: 0.9 }),
+);
+const ropeHead = new THREE.Mesh(
+  new THREE.ConeGeometry(0.07, 0.24, 8),
+  new THREE.MeshStandardMaterial({ color: 0x8f8f98, metalness: 0.7, roughness: 0.35 }),
+);
+ropeMesh.castShadow = false; ropeHead.castShadow = false;
+grappleGroup.add(ropeMesh, ropeHead);
+
+function updateGrappleVisual(dt) {
+  if (grapple.visualT > 0) grapple.visualT -= dt;
+  const show = grapple.active || grapple.visualT > 0;
+  grappleGroup.visible = show;
+  if (!show) return;
+  camera.updateMatrixWorld();
+  _hv.set(0.26, -0.2, -0.55);
+  camera.localToWorld(_hv);
+  let tx, ty, tz;
+  if (grapple.active) { tx = grapple.anchor.x; ty = grapple.anchor.y; tz = grapple.anchor.z; }
+  else {
+    const k = Math.max(0, grapple.visualT / grapple.visualDur);
+    tx = _hv.x + (grapple.visualPoint.x - _hv.x) * k;
+    ty = _hv.y + (grapple.visualPoint.y - _hv.y) * k;
+    tz = _hv.z + (grapple.visualPoint.z - _hv.z) * k;
+  }
+  _to.set(tx - _hv.x, ty - _hv.y, tz - _hv.z);
+  const len = _to.length() || 0.001;
+  _to.divideScalar(len);
+  ropeMesh.position.copy(_hv);
+  ropeMesh.scale.set(1, len, 1);
+  ropeMesh.quaternion.setFromUnitVectors(_upv, _to);
+  ropeHead.position.set(tx, ty, tz);
+  ropeHead.quaternion.setFromUnitVectors(_upv, _to);
+}
+
+// Ledge mantle: airborne near a wall top, pressing toward it (or reeled in by
+// the grapple) -> scramble up onto the roof/wall.
+function tryStartClimb() {
+  if (climb || climbCooldown > 0 || onGround) return false;
+  let best = null;
+  for (const c of climbRects) {
+    const cx = THREE.MathUtils.clamp(player.pos.x, c.minX, c.maxX);
+    const cz = THREE.MathUtils.clamp(player.pos.z, c.minZ, c.maxZ);
+    const dx = player.pos.x - cx, dz = player.pos.z - cz;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.05 || dist > 0.62) continue;
+    if (player.pos.y < c.topY - 1.7 || player.pos.y > c.topY + 0.35) continue;
+    const ix = (cx - player.pos.x) / dist, iz = (cz - player.pos.z) / dist;
+    const wishIn = parkour.wishX * ix + parkour.wishZ * iz;
+    if (wishIn < 0.25 && !grapple.active) continue;
+    if (player.vel.y > 4.5) continue;
+    if (!best || dist < best.dist) best = { c, cx, cz, dist, ix, iz };
+  }
+  if (!best) return false;
+  const tx = best.cx + best.ix * 0.85, tz = best.cz + best.iz * 0.85;
+  const ty = groundHeightAt(tx, tz);
+  if (ty <= player.pos.y + 0.1) return false;
+  climb = {
+    t: 0,
+    dur: THREE.MathUtils.clamp(Math.hypot(tx - player.pos.x, tz - player.pos.z) / 2.2, 0.28, 0.5),
+    fx: player.pos.x, fz: player.pos.z, fy: player.pos.y, tx, tz, ty,
+  };
+  player.vel.set(0, 0, 0);
+  wallRun.active = false;
+  if (grapple.active) releaseGrapple(false);
+  sfx.mantle();
+  burst(best.cx, player.pos.y + 0.4, best.cz, 4, [0x9a8a72], 0.8, 0.3, 3, 0.4);
+  return true;
+}
+
+function detectWallRun(dt) {
+  wallRun.rollTarget = 0;
+  if (onGround || climb || wallRun.cool > 0) { wallRun.active = false; return; }
+  const feet = player.pos.y;
+  let best = null;
+  for (const pr of world.buildingProfiles) {
+    if (feet < 0.4 || feet > pr.wallH - 0.15) continue;
+    const minX = pr.x - pr.w / 2, maxX = pr.x + pr.w / 2, minZ = pr.z - pr.d / 2, maxZ = pr.z + pr.d / 2;
+    if (player.pos.x > minX && player.pos.x < maxX && player.pos.z > minZ && player.pos.z < maxZ) continue;
+    const cx = THREE.MathUtils.clamp(player.pos.x, minX, maxX);
+    const cz = THREE.MathUtils.clamp(player.pos.z, minZ, maxZ);
+    const dx = player.pos.x - cx, dz = player.pos.z - cz;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.05 || dist > 0.55) continue;
+    const nx = dx / dist, nz = dz / dist;
+    const tx = -nz, tz = nx;
+    const par = player.vel.x * tx + player.vel.z * tz;
+    if (Math.abs(par) < 2.4) continue;
+    const towardWall = -(player.vel.x * nx + player.vel.z * nz);
+    const wishIn = -(parkour.wishX * nx + parkour.wishZ * nz);
+    if (towardWall < -1.2 && wishIn < 0.3) continue;
+    if (!best || dist < best.dist) best = { nx, nz, dist };
+  }
+  if (!best) { wallRun.active = false; return; }
+  wallRun.active = true;
+  wallRun.nx = best.nx; wallRun.nz = best.nz;
+  const rx = Math.cos(player.yaw), rz = -Math.sin(player.yaw);
+  const side = Math.sign(best.nx * rx + best.nz * rz) || 1;
+  wallRun.rollTarget = side * 0.34;
+  if (wallRun.dustT <= 0) {
+    wallRun.dustT = 0.06;
+    burst(player.pos.x + best.nx * 0.3, player.pos.y + 0.15, player.pos.z + best.nz * 0.3, 1, [0x9a8a72], 0.4, 0.3, 2, 0.3);
+    sfx.wallScrape();
+  }
+}
+
+function doWallJump() {
+  const tx = -wallRun.nz, tz = wallRun.nx;
+  const par = player.vel.x * tx + player.vel.z * tz;
+  player.vel.y = 8.6;
+  player.vel.x += wallRun.nx * 4.4 + tx * par * 0.25;
+  player.vel.z += wallRun.nz * 4.4 + tz * par * 0.25;
+  onGround = false; coyoteT = 0;
+  wallRun.active = false; wallRun.cool = 0.3;
+  sfx.jump();
+  burst(player.pos.x + wallRun.nx * 0.3, player.pos.y + 0.2, player.pos.z + wallRun.nz * 0.3, 6, [0x9a8a72, 0x7d6c56], 1.2, 0.4, 3, 0.6);
+}
+
+// Herb pickups: glowing bundles stashed on roofs and wall tops
+const pickups = [];
+{
+  const coreGeo = new THREE.SphereGeometry(0.13, 10, 8);
+  const coreMat = new THREE.MeshStandardMaterial({ color: 0x7dd87d, emissive: 0x2e8f2e, emissiveIntensity: 1.4, roughness: 0.4 });
+  const glowMat = glowMaterial('rgba(140,255,140,0.55)');
+  for (const xz of world.pickupsXZ) {
+    const y = groundHeightAt(xz.x, xz.z) + 0.55;
+    const grp = new THREE.Group();
+    grp.position.set(xz.x, y, xz.z);
+    scene.add(grp);
+    const core = new THREE.Mesh(coreGeo, coreMat);
+    grp.add(core);
+    const glow = new THREE.Sprite(glowMat);
+    glow.scale.set(1.5, 1.5, 1);
+    grp.add(glow);
+    pickups.push({ grp, core, x: xz.x, z: xz.z, y, taken: false, seed: rand() * 10 });
+  }
+}
+
+function respawnPickups() {
+  for (const pk of pickups) { pk.taken = false; pk.grp.visible = true; }
+}
+
+function updatePickups(dt) {
+  for (const pk of pickups) {
+    if (pk.taken) continue;
+    pk.grp.position.y = pk.y + Math.sin(elapsed * 2 + pk.seed) * 0.09;
+    pk.core.rotation.y += dt * 2;
+    if (mode !== 'playing') continue;
+    const dx = player.pos.x - pk.x, dz = player.pos.z - pk.z;
+    if (dx * dx + dz * dz < 1.21 && Math.abs((player.pos.y + 1) - pk.y) < 1.5) {
+      pk.taken = true;
+      pk.grp.visible = false;
+      hp = Math.min(100, hp + 30);
+      burst(pk.x, pk.y, pk.z, 12, [0x7dd87d, 0xd8e88a, 0x4da84d], 1.6, 0.6, 2, 1.4);
+      sfx.pickup();
+      showToast('+30 HP', 'Wild herbs — rooftops beat street level', 1500);
+      updateHUD(true);
+    }
+  }
+}
+
 // ---------------------------------------------------------------- zombies
 const zombieMats = makeZombieMaterials();
 const ZOMBIE_W = 0.95, ZOMBIE_H = 1.42;
@@ -322,7 +649,7 @@ function createZombie(x, z, hpVal) {
     x, z, homeX: x, homeZ: z,
     vx: 0, vz: 0, kvx: 0, kvz: 0,
     hp: hpVal, maxHp: hpVal,
-    animT: rand() * 10, speed: 1.45 + rand() * 0.4 + (wave - 1) * 0.06,
+    animT: rand() * 10, speed: 1.7 + rand() * 0.45 + (wave - 1) * 0.06,
     attackTimer: 0, attackCd: 0.4 + rand() * 0.8, attackHitDone: false,
     painT: 0, flashT: 0, groanT: 2 + rand() * 6,
     wanderT: rand() * 2, tx: null, tz: null, idlePause: 0,
@@ -371,6 +698,7 @@ function spawnWave(n, announce = true) {
     sfx.waveHorn();
   }
   waveAnnounced = announce;
+  respawnPickups();
   updateHUD(true);
 }
 
@@ -470,7 +798,7 @@ function updateZombie(z, dt) {
     z.attackTimer -= dt;
     if (!z.attackHitDone && z.attackTimer < 0.19) {
       z.attackHitDone = true;
-      if (distP < 1.75) damagePlayer(8 + rand() * 7, z.x, z.z);
+      if (distP < 1.75 && player.pos.y < 1.7) damagePlayer(8 + rand() * 7, z.x, z.z); // zombies can't reach rooftops
     }
     if (z.attackTimer <= 0) z.attackTimer = 0;
   } else if (z.painT > 0) {
@@ -644,6 +972,7 @@ function updateFists(dt, speedFactor) {
     if (punchSide < 0) extL = ext; else extR = ext;
     if (punchSide < 0) extR = ext * 0.25; else extL = ext * 0.25;
   }
+  if (grapple.active || grapple.visualT > 0) extR = Math.max(extR, 0.55);
   const bobA = Math.sin(bobPhase) * 0.014 * speedFactor;
   const bobB = Math.sin(bobPhase + Math.PI) * 0.014 * speedFactor;
   const bobYA = -Math.abs(Math.sin(bobPhase)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4) * 0.0035;
@@ -658,8 +987,7 @@ function updatePlayer(dt) {
     player.yaw = Math.sin(elapsed * 0.32) * 0.5;
     player.pitch = Math.sin(elapsed * 0.5) * 0.035 - 0.02;
     player.vel.set(0, 0, 0);
-    player.pos.x = world.playerSpawn.x;
-    player.pos.z = world.playerSpawn.z;
+    player.pos.set(world.playerSpawn.x, 0, world.playerSpawn.z);
     bobBlend += (0.12 - bobBlend) * Math.min(1, dt * 3);
     bobPhase += dt * 1.2;
     // the demo throws hands on its own
@@ -668,7 +996,26 @@ function updatePlayer(dt) {
       if (!z.dead && Math.hypot(z.x - player.pos.x, z.z - player.pos.z) < 1.9) { near = true; break; }
     }
     if (near) tryPunch();
+  } else if (climb) {
+    climb.t += dt / climb.dur;
+    const t = Math.min(1, climb.t);
+    const e = t * t * (3 - 2 * t);
+    player.pos.x = climb.fx + (climb.tx - climb.fx) * e;
+    player.pos.z = climb.fz + (climb.tz - climb.fz) * e;
+    player.pos.y = climb.fy + (climb.ty - climb.fy) * e + Math.sin(e * Math.PI) * 0.1;
+    player.vel.set(0, 0, 0);
+    if (t >= 1) {
+      player.pos.y = climb.ty;
+      climb = null;
+      climbCooldown = 0.4;
+      onGround = true;
+      coyoteT = 0.1;
+      sfx.land(false);
+    }
   } else {
+    coyoteT -= dt; jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; wallRun.cool -= dt;
+    wallRun.dustT -= dt;
+
     const f = fwdVec(player.yaw);
     const r = { x: Math.cos(player.yaw), z: -Math.sin(player.yaw) };
     let fIn = 0, sIn = 0;
@@ -679,23 +1026,83 @@ function updatePlayer(dt) {
     let wx = f.x * fIn + r.x * sIn;
     let wz = f.z * fIn + r.z * sIn;
     const wl = Math.hypot(wx, wz);
-    if (wl > 0.001) { wx /= wl; wz /= wl; }
+    if (wl > 0.001) { wx /= wl; wz /= wl; } else { wx = 0; wz = 0; }
+    parkour.wishX = wx; parkour.wishZ = wz;
+
     const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
-    const maxSpeed = sprint ? 6.6 : 4.3;
-    const tvx = wx * maxSpeed, tvz = wz * maxSpeed;
-    const rate = wl > 0.001 ? 11 : 9;
+    const maxSpeed = sprint ? 6.8 : 4.4;
+
+    // grapple pull + reel-in
+    if (grapple.active) {
+      _body.set(player.pos.x, player.pos.y + 1.3, player.pos.z);
+      _to.copy(grapple.anchor).sub(_body);
+      const d = _to.length() || 1;
+      _to.divideScalar(d);
+      const pull = 7 + 30 * THREE.MathUtils.clamp((d - 1.6) / 3, 0, 1);
+      player.vel.addScaledVector(_to, pull * dt);
+      if (d > 2.3) grapple.ropeLen = Math.max(2.3, grapple.ropeLen - 2.6 * dt);
+    }
+
+    // horizontal acceleration (snappy on ground, floaty in air — keep your momentum)
+    const rate = onGround ? (wl > 0.001 ? 11 : 9) : 2.8;
     const blend = 1 - Math.exp(-rate * dt);
-    player.vel.x += (tvx - player.vel.x) * blend;
-    player.vel.z += (tvz - player.vel.z) * blend;
+    player.vel.x += (wx * maxSpeed - player.vel.x) * blend;
+    player.vel.z += (wz * maxSpeed - player.vel.z) * blend;
 
-    const holder = { x: player.pos.x, z: player.pos.z };
-    collideMove(holder, 0.34, player.vel.x * dt, 0);
-    collideMove(holder, 0.34, 0, player.vel.z * dt);
-    player.pos.x = holder.x; player.pos.z = holder.z;
+    // buffered jump: wall-jump beats ledge-climb beats plain jump
+    if (jumpBufT > 0) {
+      if (wallRun.active) { doWallJump(); jumpBufT = 0; }
+      else if (onGround || coyoteT > 0) {
+        player.vel.y = JUMP_VEL;
+        onGround = false; coyoteT = 0; jumpBufT = 0;
+        sfx.jump();
+        burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 4, [0x9a8a72], 0.8, 0.35, 3, 0.5);
+      }
+    }
+    // mantling onto ledges while airborne (jump arcs and grapple reels both feed this)
+    if (!onGround && !wallRun.active) tryStartClimb();
 
-    // sprint FOV kick
+    // gravity (wall-running mostly ignores it)
+    const wasGround = onGround;
+    if (!onGround) {
+      player.vel.y -= GRAV * (wallRun.active ? 0.22 : 1) * dt;
+      if (wallRun.active && player.vel.y < -1.4) player.vel.y = -1.4;
+    }
+
+    // integrate: horizontal (vertical-aware collision), vertical, grapple constraint
+    collideMove3(player.pos, 0.34, player.vel.x * dt, 0);
+    collideMove3(player.pos, 0.34, 0, player.vel.z * dt);
+    const prevY = player.pos.y;
+    player.pos.y += player.vel.y * dt;
+    if (grapple.active) applyGrappleConstraint();
+
+    // land / stick to slopes (never snap UP through a surface from below)
+    const gY = groundHeightAt(player.pos.x, player.pos.z, prevY);
+    if (player.pos.y <= gY) {
+      if (!wasGround && player.vel.y < -7) {
+        shakeAmt = Math.min(1, shakeAmt + 0.25);
+        sfx.land(true);
+        burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 10, [0x9a8a72, 0x7d6c56], 1.6, 0.5, 3, 0.8);
+      } else if (!wasGround && player.vel.y < -3) {
+        sfx.land(false);
+        burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 5, [0x9a8a72], 1.1, 0.4, 3, 0.6);
+      }
+      player.pos.y = gY;
+      if (player.vel.y < 0) player.vel.y = 0;
+      onGround = true; coyoteT = 0.1;
+    } else if (wasGround && player.vel.y <= 0.01 && gY >= player.pos.y - 0.6) {
+      player.pos.y = gY;
+      onGround = true; coyoteT = 0.1;
+      if (player.vel.y < 0) player.vel.y = 0;
+    } else {
+      onGround = false;
+    }
+
+    detectWallRun(dt);
+
+    // sprint / grapple-speed FOV kick
     const speedNow = Math.hypot(player.vel.x, player.vel.z);
-    const targetFov = sprint && speedNow > 4.5 && fIn > 0 ? 79 : 72;
+    const targetFov = (sprint && speedNow > 4.5 && fIn > 0) || speedNow > 8.5 ? 79 : 72;
     if (Math.abs(camera.fov - targetFov) > 0.05) {
       camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 7);
       camera.updateProjectionMatrix();
@@ -707,8 +1114,8 @@ function updatePlayer(dt) {
 
   const speed = Math.hypot(player.vel.x, player.vel.z);
   const speedFactor = Math.min(1, speed / 4.3);
-  bobBlend += ((speed > 0.4 ? 1 : 0) - bobBlend) * Math.min(1, dt * 6);
-  if (!DEMO) {
+  bobBlend += ((speed > 0.4 && (onGround || DEMO) ? 1 : 0) - bobBlend) * Math.min(1, dt * 6);
+  if (!DEMO && onGround) {
     const prevSin = Math.sin(bobPhase * 2);
     bobPhase += speed * dt * 1.55;
     const curSin = Math.sin(bobPhase * 2);
@@ -719,15 +1126,19 @@ function updatePlayer(dt) {
   const shX = (rand() - 0.5) * shakeAmt * 0.03;
   const shY = (rand() - 0.5) * shakeAmt * 0.045;
   const bobY = Math.sin(bobPhase * 2) * 0.038 * bobBlend + Math.sin(elapsed * 1.3) * 0.004;
-  camera.position.set(player.pos.x, 1.62 + bobY + shY, player.pos.z);
-  // strafe lean into movement
+  camera.position.set(player.pos.x, player.pos.y + 1.62 + bobY + shY, player.pos.z);
+  // strafe lean + wall-run tilt
   const r2 = { x: Math.cos(player.yaw), z: -Math.sin(player.yaw) };
   const strafeVel = player.vel.x * r2.x + player.vel.z * r2.z;
+  wallRunRoll += ((wallRun.active ? wallRun.rollTarget : 0) - wallRunRoll) * Math.min(1, dt * 10);
   const roll = THREE.MathUtils.clamp(-strafeVel * 0.008, -0.04, 0.04)
-    + Math.sin(bobPhase) * 0.005 * bobBlend + shX * 0.6;
-  camera.rotation.set(player.pitch + shX * 0.4, player.yaw, roll);
+    + Math.sin(bobPhase) * 0.005 * bobBlend + shX * 0.6 + wallRunRoll;
+  const climbDip = climb ? Math.sin(Math.min(1, climb.t) * Math.PI) * -0.06 : 0;
+  camera.rotation.set(player.pitch + shX * 0.4 + climbDip, player.yaw, roll);
 
   updateFists(dt, speedFactor);
+  updateGrappleVisual(dt);
+  updatePickups(dt);
   return speedFactor;
 }
 
@@ -812,8 +1223,12 @@ function drawMinimap() {
 function resetGame() {
   removeZombieSprites();
   hp = 100; lastHurtT = 99; kills = 0; wave = 1;
-  player.pos.set(world.playerSpawn.x, 1.62, world.playerSpawn.z);
+  player.pos.set(world.playerSpawn.x, 0, world.playerSpawn.z);
   player.vel.set(0, 0, 0);
+  onGround = true; coyoteT = 0; jumpBufT = 0;
+  climb = null; climbCooldown = 0;
+  wallRun.active = false; wallRunRoll = 0;
+  grapple.active = false; grapple.visualT = 0; grapple.held = false;
   player.yaw = world.playerSpawn.yaw;
   player.pitch = -0.02;
   punchT = 0; punchCooldown = 0; shakeAmt = 0; damageFlashAmt = 0;
@@ -862,11 +1277,11 @@ document.addEventListener('pointerlockchange', () => {
     if (mode === 'menu' || mode === 'paused') {
       const wasMenu = mode === 'menu';
       mode = 'playing';
-      if (wasMenu) showToast(`Wave ${wave}`, 'Click to punch · WASD to move · Shift to sprint');
+      if (wasMenu) showToast(`Wave ${wave}`, 'Escape upward: Space jump · hold Right-click to grapple · jump at ledges to climb');
     }
   } else if (mode === 'playing') {
     mode = 'paused';
-    mouse.down = false;
+    mouse.down = false; mouse.right = false; grappleKey = false; releaseGrapple(false);
     overlayTitle.textContent = 'Paused';
     overlayText.innerHTML = 'The dead wait for no one.<br>(Well, except now.)';
     overlayBtn.textContent = 'Back to the fight';
@@ -884,10 +1299,16 @@ document.addEventListener('mousemove', (e) => {
 });
 
 canvas.addEventListener('mousedown', (e) => {
-  if (locked && e.button === 0) { mouse.down = true; tryPunch(); }
+  if (!locked) return;
+  if (e.button === 0) { mouse.down = true; tryPunch(); }
+  if (e.button === 2) { mouse.right = true; tryFireGrapple(); }
 });
-addEventListener('mouseup', () => { mouse.down = false; });
+addEventListener('mouseup', (e) => {
+  if (e.button === 0) mouse.down = false;
+  if (e.button === 2) { mouse.right = false; releaseGrapple(); }
+});
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+document.addEventListener('contextmenu', (e) => { if (locked) e.preventDefault(); });
 
 addEventListener('keydown', (e) => {
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
@@ -897,10 +1318,14 @@ addEventListener('keydown', (e) => {
     minimapOn = !minimapOn;
     minimapCanvas.style.display = minimapOn ? 'block' : 'none';
   }
-  if (e.code === 'KeyF' || e.code === 'Space') {
+  if (e.code === 'KeyF') {
     if (mode === 'playing' && locked) tryPunch();
+  }
+  if (e.code === 'Space') {
+    if (mode === 'playing' && locked) jumpBufT = 0.12;
     else if (overlay.style.display !== 'none' && !DEMO) startFromOverlay();
   }
+  if (e.code === 'KeyG' && mode === 'playing' && locked) { grappleKey = true; tryFireGrapple(); }
   if (e.code === 'Enter' && overlay.style.display !== 'none' && !DEMO) startFromOverlay();
   if (e.code === 'KeyR' && (mode === 'playing' || mode === 'dead')) {
     resetGame();
@@ -908,8 +1333,11 @@ addEventListener('keydown', (e) => {
     showToast('Back to square one', '', 1600);
   }
 });
-addEventListener('keyup', (e) => keys.delete(e.code));
-addEventListener('blur', () => { keys.clear(); mouse.down = false; });
+addEventListener('keyup', (e) => {
+  keys.delete(e.code);
+  if (e.code === 'KeyG') { grappleKey = false; releaseGrapple(); }
+});
+addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; releaseGrapple(false); });
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
@@ -978,4 +1406,14 @@ function animate() {
 animate();
 
 window.__zpfReady = true;
-window.__zpf = { scene, camera, player, zombies: () => zombies, damageZombie, tryPunch, resetGame, setMode: (m) => { mode = m; } };
+window.__zpf = {
+  scene, camera, player, zombies: () => zombies, damageZombie, tryPunch, resetGame,
+  setMode: (m) => { mode = m; },
+  keys, groundHeightAt, tryFireGrapple, releaseGrapple,
+  jump: () => { jumpBufT = 0.12; },
+  physics: () => ({
+    y: player.pos.y, vy: player.vel.y, onGround,
+    climbing: !!climb, wallRunning: wallRun.active,
+    grapple: { active: grapple.active, ropeLen: grapple.ropeLen, anchor: grapple.anchor.toArray() },
+  }),
+};

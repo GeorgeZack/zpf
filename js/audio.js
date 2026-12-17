@@ -121,4 +121,37 @@ export class Sfx {
   waveHorn() {
     [98, 147, 196].forEach((f, i) => this.tone('sawtooth', f, f * 0.99, 0.9, 0.1 + i * 0.02, i * 0.04));
   }
+
+  jump() {
+    this.noise(0.13, 0.1, 'bandpass', 520, 180, 1.2);
+  }
+
+  land(hard) {
+    this.tone('sine', hard ? 170 : 120, 48, hard ? 0.16 : 0.1, hard ? 0.5 : 0.22);
+    this.noise(0.1, hard ? 0.35 : 0.15, 'lowpass', 600, 180, 0.8);
+  }
+
+  grappleFire() {
+    this.tone('square', 320, 90, 0.12, 0.14);
+    this.noise(0.09, 0.18, 'bandpass', 1700, 500, 2);
+  }
+
+  grappleHit() {
+    this.tone('triangle', 900, 480, 0.07, 0.2);
+    this.noise(0.05, 0.2, 'highpass', 2600, 3600, 0.7);
+  }
+
+  mantle() {
+    this.noise(0.18, 0.24, 'bandpass', 720, 240, 1.1);
+    this.tone('sine', 145, 70, 0.13, 0.18);
+  }
+
+  wallScrape() {
+    this.noise(0.07, 0.07, 'bandpass', 900, 420, 1.4);
+  }
+
+  pickup() {
+    this.tone('sine', 659, 659, 0.09, 0.14);
+    this.tone('sine', 880, 880, 0.14, 0.14, 0.07);
+  }
 }

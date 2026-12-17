@@ -28,7 +28,10 @@ anything, or for screenshots.
 |------------------|-------------------------------------|
 | `W A S D` / arrows | move (mouse-look with pointer lock) |
 | Mouse            | look around                         |
-| Click / `F` / `Space` | punch (hold click to keep swinging) |
+| `Space`          | jump / wall-jump (buffered, coyote-time) |
+| Hold right-click / `G` | grapple: latch to a building, swing & reel in, release to fly |
+| Jump + hold toward a ledge | climb/mantle onto roofs, walls, awnings |
+| Click / `F`      | punch (hold click to keep swinging) |
 | `Shift`          | sprint (with a little FOV kick)     |
 | `M`              | toggle minimap                      |
 | `R`              | reset                               |
@@ -39,6 +42,14 @@ anything, or for screenshots.
 - **Smooth movement** — acceleration/friction velocity model with per-axis
   collision (circle-vs-AABB plus prop circles), head-bob, strafe lean,
   look-lag fist sway, sprint FOV kick.
+- **Parkour & grappling** — gravity, jumping with coyote-time and input
+  buffering, wall-runs (gravity mostly ignored, camera tilts, `Space`
+  wall-jumps you off), a grappling hook (raycast latch to walls/ridges/
+  rooftops: pendulums, reel-in climbing, release-to-fly momentum), and
+  ledge mantling onto roofs, the perimeter wall and stall awnings. Roof
+  slopes are walkable surfaces. Zombies are ground-bound and can't reach
+  you up high — and healing herbs (+30 HP) grow on rooftops, so escaping
+  upward beats fighting through the street.
 - **Sprite zombies** — billboarded 2D canvas sprites with idle/shamble,
   attack-lunge, pain-flash and squash-then-corpse death animations, three
   palette variants, knockback, separation steering, wander/chase AI with
