@@ -41,6 +41,11 @@ toward it to catch it; running or falling past never snags you.
 - **Walls / buildings / church tower:** jump at the handholds, hang, shimmy
   sideways along walls and around corners, push toward the wall to climb
   hand-over-hand, push away to drop, `Space` to leap to the next ledge.
+- **Roof overhang eave lips:** the purple grip strips along the overhanging
+  south/north eave edges can be grabbed directly from below/outside — jump at
+  the lip and you hang from the overhang, then climb over onto the roof slope.
+  Gable-end sheer sides are not overhang-grabbable (the wall handholds remain
+  the way up those faces).
 - **Market stalls / lamp posts / flag poles:** same jump-grab; each is a
   climbable target (stall awnings top out at 2.45 m, lamp posts at 3.0 m).
 - **Tightropes (purple ropes strung between roof edges across alley gaps):**
@@ -164,6 +169,10 @@ chimneys, torches, trees or scenery left in the test area.
 - **Parkour** — gravity, buffered jumps with coyote-time, wall-running and
   wall-jumps, ledge hanging/shimmying/climbing, a grapple hook with pendulums
   and reel-in, walkable tightropes with mid-span hanging, swingable flags.
+- **Fall damage** — hard landings hurt, scaled by impact speed. Normal jumps
+  and drops under ~2.75 m are safe; falling from a roof costs HP (about 12 HP
+  from 4 m, ~62 HP from 14 m) and can kill you. Health still regenerates after
+  a few seconds out of trouble.
 - **Sprite zombies** — billboarded procedural canvas sprites with shambling,
   pain flash and squash death; passive for now (punch/kick targets, ambient
   groans) until the AI returns.

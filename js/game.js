@@ -355,7 +355,7 @@ const mctx = minimapCanvas.getContext('2d');
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at purple walls, stalls &amp; poles</b> grab &amp; climb · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>Tightropes</b> walk onto a rope from either roof endpoint to balance across · hit it mid-span to hang slowly beneath</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at purple walls, stalls, poles &amp; eave overhang lips</b> grab &amp; climb · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>Tightropes</b> walk onto a rope from either roof endpoint to balance across · hit it mid-span to hang slowly beneath</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
 }
 
 let toastTimer = null;
@@ -423,6 +423,8 @@ const grapple = {
   ropeLen: 0, cool: 0, visualT: 0, visualDur: 0.22,
 };
 const GRAV = 22, JUMP_VEL = 7.4;
+const FALL_SAFE_SPEED = 11.0;      // impact speed below this (~2.75m drop) is safe
+const FALL_DAMAGE_PER_SPEED = 4.5; // HP per m/s above the safe landing speed
 
 // ---------------------------------------------------------------- collision helpers
 const { colliders, circles, bounds } = world;
@@ -493,6 +495,16 @@ const climbTargets = [
     .map(c => ({ kind: 'rect', topY: c.topY, minY: c.minY || 0, minX: c.minX, maxX: c.maxX, minZ: c.minZ, maxZ: c.maxZ })),
   ...circles.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6)
     .map(c => ({ kind: 'circle', topY: c.topY, cx: c.x, cz: c.z, r: c.r })),
+  // Overhanging roof EAVE lips (south/north sloping-roof edges only). The
+  // gable ends (east/west) are sheer sides and deliberately get no lip target.
+  ...world.buildingProfiles.flatMap(pr => {
+    const rw = pr.roofW ?? pr.w, rd = pr.roofD ?? pr.d;
+    if (rd <= pr.d + 0.05) return [];
+    return [
+      { kind: 'eave', topY: pr.wallH, minX: pr.x - rw / 2, maxX: pr.x + rw / 2, z: pr.z + rd / 2, nz: 1 },
+      { kind: 'eave', topY: pr.wallH, minX: pr.x - rw / 2, maxX: pr.x + rw / 2, z: pr.z - rd / 2, nz: -1 },
+    ];
+  }),
 ];
 
 // Player horizontal move with vertical awareness: obstacles block you only if
@@ -714,6 +726,11 @@ function updateGrappleVisual(dt) {
 // the grapple) -> scramble up onto the roof/wall.
 // Perimeter parameterization so you can hang and shimmy around corners.
 function perimeterPoint(rect, s) {
+  if (rect.kind === 'eave') {
+    const width = rect.maxX - rect.minX;
+    const ux = THREE.MathUtils.clamp(s, 0, width);
+    return { x: rect.minX + ux, z: rect.z, nx: 0, nz: rect.nz, tx: 1, tz: 0 };
+  }
   if (rect.kind === 'circle') {
     const r = rect.r, P = 2 * Math.PI * r;
     const theta = ((s % P) + P) % P / r;
@@ -728,6 +745,7 @@ function perimeterPoint(rect, s) {
   u -= W; return { x: rect.minX, z: rect.maxZ - u, nx: -1, nz: 0, tx: 0, tz: -1 };
 }
 function perimeterS(rect, px, pz) {
+  if (rect.kind === 'eave') return THREE.MathUtils.clamp(px, rect.minX, rect.maxX) - rect.minX;
   if (rect.kind === 'circle') {
     let theta = Math.atan2(pz - rect.cz, px - rect.cx);
     if (theta < 0) theta += Math.PI * 2;
@@ -752,7 +770,18 @@ function tryGrabLedge() {
   for (const c of climbTargets) {
     if (c === hangCooldownRect) continue;
     let bx, bz, dist, ix, iz;
-    if (c.kind === 'circle') {
+    if (c.kind === 'eave') {
+      // Grab the overhanging eave lip from below/outside when it's within reach.
+      const px = THREE.MathUtils.clamp(player.pos.x, c.minX, c.maxX);
+      const dz = player.pos.z - c.z;
+      dist = Math.hypot(player.pos.x - px, dz);
+      if (dist > (touchUI ? 0.9 : 0.68)) continue;
+      const outward = dz * c.nz;
+      if (outward < -0.45) continue;               // don't grab from deep under/inside the roof
+      if (player.pos.y > c.topY - 0.2) continue;   // not from on top of the roof / at lip height
+      bx = px; bz = c.z;
+      ix = 0; iz = -c.nz; // inward toward the roof
+    } else if (c.kind === 'circle') {
       const ddx = player.pos.x - c.cx, ddz = player.pos.z - c.cz;
       const dc = Math.hypot(ddx, ddz);
       if (dc < 0.01 || dc <= c.r) continue; // must approach a circle target from outside
@@ -808,7 +837,11 @@ function startClimbFromHang(P) {
   const tgt = hang.rect;
   let tx = P.x - P.nx * 0.55, tz = P.z - P.nz * 0.55;
   if (tgt.kind === 'circle') { tx = tgt.cx; tz = tgt.cz; }
-  else {
+  else if (tgt.kind === 'eave') {
+    // Mantle inward from the overhang lip onto the roof slope.
+    tx = THREE.MathUtils.clamp(tx, tgt.minX + 0.05, tgt.maxX - 0.05);
+    tz = tgt.z - tgt.nz * 0.55;
+  } else {
     tx = THREE.MathUtils.clamp(tx, tgt.minX + 0.05, tgt.maxX - 0.05);
     tz = THREE.MathUtils.clamp(tz, tgt.minZ + 0.05, tgt.maxZ - 0.05);
   }
@@ -855,6 +888,7 @@ function updateHang(dt) {
   const move = wx * P.tx + wz * P.tz;
   const inward = -(wx * P.nx + wz * P.nz);
   hang.s += move * 1.15 * dt;
+  if (hang.rect.kind === 'eave') hang.s = THREE.MathUtils.clamp(hang.s, 0, hang.rect.maxX - hang.rect.minX);
   hang.shim = move;
   P = perimeterPoint(hang.rect, hang.s);
   player.pos.set(P.x + P.nx * 0.34, hang.feetY, P.z + P.nz * 0.34);
@@ -1725,6 +1759,13 @@ function updatePlayer(dt) {
         sfx.land(false);
         burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 5, [0x9a8a72], 1.1, 0.4, 3, 0.6);
       }
+      // Fall damage: hard landings from height hurt, scaled by impact speed.
+      const impact = wasGround ? 0 : -player.vel.y;
+      if (impact > FALL_SAFE_SPEED) {
+        const dmg = Math.max(1, Math.round((impact - FALL_SAFE_SPEED) * FALL_DAMAGE_PER_SPEED));
+        showToast('Fall damage', `-${dmg} HP`, 1300);
+        damagePlayer(dmg, player.pos.x, player.pos.z);
+      }
       player.pos.y = gY;
       if (player.vel.y < 0) player.vel.y = 0;
       onGround = true; coyoteT = 0.1; climbArmed = false;
@@ -2174,7 +2215,10 @@ window.__zpf = {
     climbing: !!climb, hanging: !!hang, wallRunning: wallRun.active,
     ropeWalking: !!ropeWalk, ropeHanging: !!ropeHang, flagSwinging: !!flagSwing,
     ropeInfo: ropeWalk ? { s: +ropeWalk.s.toFixed(2), len: +ropeWalk.rope.length.toFixed(2) } : ropeHang ? { s: +ropeHang.s.toFixed(2), len: +ropeHang.rope.length.toFixed(2) } : null,
-    hangInfo: hang ? { kind: hang.rect.kind || 'rect', s: +hang.s.toFixed(2), topY: hang.rect.topY, ...(hang.rect.kind === 'circle' ? { cx: hang.rect.cx, cz: hang.rect.cz, r: hang.rect.r } : { minX: hang.rect.minX, maxX: hang.rect.maxX, minZ: hang.rect.minZ, maxZ: hang.rect.maxZ }) } : null,
+    hangInfo: hang ? { kind: hang.rect.kind || 'rect', s: +hang.s.toFixed(2), topY: hang.rect.topY,
+      ...(hang.rect.kind === 'circle' ? { cx: hang.rect.cx, cz: hang.rect.cz, r: hang.rect.r }
+        : hang.rect.kind === 'eave' ? { minX: hang.rect.minX, maxX: hang.rect.maxX, z: hang.rect.z, nz: hang.rect.nz }
+        : { minX: hang.rect.minX, maxX: hang.rect.maxX, minZ: hang.rect.minZ, maxZ: hang.rect.maxZ }) } : null,
     grapple: { active: grapple.active, ropeLen: grapple.ropeLen, anchor: grapple.anchor.toArray() },
   }),
 };

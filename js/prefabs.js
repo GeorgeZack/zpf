@@ -99,13 +99,25 @@ export function createCatalog(ctx) {
     ridge.castShadow = false;
   }
 
-  // Purple top ledge strips on all four eaves + zigzag handholds up south/east faces.
-  function addClimbGuidesLocal(g, w, d, h, extraTopY = 0) {
-    const stripY = h + extraTopY - 0.1;
-    addBox(g, w * 0.98, 0.13, 0.1, climbGuideMat, 0, stripY, d / 2 + 0.05, { cast: false });
-    addBox(g, w * 0.98, 0.13, 0.1, climbGuideMat, 0, stripY, -d / 2 - 0.05, { cast: false });
-    addBox(g, 0.1, 0.13, d * 0.98, climbGuideMat, w / 2 + 0.05, stripY, 0, { cast: false });
-    addBox(g, 0.1, 0.13, d * 0.98, climbGuideMat, -w / 2 - 0.05, stripY, 0, { cast: false });
+  // Purple climb markings. When the roof overhangs (overhang > 0) the lip
+  // strips sit along the two eave overhang edges (the grabbable overhangs);
+  // gable-end strips stay on the sheer gable walls and are not overhang grabs.
+  // Purple zigzag handholds stay on the south & east wall faces.
+  function addClimbGuidesLocal(g, w, d, h, overhang = ROOF_OVERHANG) {
+    const rw = w + overhang * 2, rd = d + overhang * 2;
+    if (overhang > 0.01) {
+      // Eave overhang grip lips (south / north)
+      addBox(g, rw * 0.94, 0.08, 0.1, climbGuideMat, 0, h - 0.05, rd / 2 + 0.03, { cast: false });
+      addBox(g, rw * 0.94, 0.08, 0.1, climbGuideMat, 0, h - 0.05, -rd / 2 - 0.03, { cast: false });
+    } else {
+      // No overhang (e.g. flat tower cap): strips sit on the wall faces.
+      addBox(g, w * 0.98, 0.13, 0.1, climbGuideMat, 0, h - 0.1, d / 2 + 0.05, { cast: false });
+      addBox(g, w * 0.98, 0.13, 0.1, climbGuideMat, 0, h - 0.1, -d / 2 - 0.05, { cast: false });
+    }
+    // Gable-wall top strips (sheer sides)
+    addBox(g, 0.1, 0.13, d * 0.98, climbGuideMat, w / 2 + 0.05, h - 0.1, 0, { cast: false });
+    addBox(g, 0.1, 0.13, d * 0.98, climbGuideMat, -w / 2 - 0.05, h - 0.1, 0, { cast: false });
+    // Purple handholds on the south & east wall faces
     const offS = Math.min(w * 0.25, 1.8), offE = Math.min(d * 0.25, 1.8);
     for (let y = 0.75, i = 0; y < h - 0.3; y += 0.55, i++) {
       const zig = (i % 2) ? 0.2 : -0.2;
@@ -139,7 +151,7 @@ export function createCatalog(ctx) {
     body.position.y = h / 2;
     body.castShadow = true; body.receiveShadow = true;
     g.add(body);
-    addClimbGuidesLocal(g, w, d, h);
+    addClimbGuidesLocal(g, w, d, h, 0);
     // flat roof cap (no decorative spire: the top is the playable platform)
     addBox(g, w, 0.12, d, roofMat(), 0, h + 0.03, 0);
     ctx.addCollider(o.x, o.z, w, d, h + 0.09);
