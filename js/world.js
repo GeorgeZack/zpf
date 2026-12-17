@@ -70,8 +70,9 @@ export function buildVillage(scene) {
   function surfaceHeightAt(x, z) {
     let g = 0;
     for (const pr of buildingProfiles) {
-      if (Math.abs(x - pr.x) < pr.w / 2 && Math.abs(z - pr.z) < pr.d / 2) {
-        const t = Math.max(0, 1 - Math.abs(z - pr.z) / (pr.d / 2));
+      const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
+      if (Math.abs(x - pr.x) < hw && Math.abs(z - pr.z) < hd) {
+        const t = Math.max(0, 1 - Math.abs(z - pr.z) / hd);
         g = Math.max(g, pr.wallH + pr.roofH * t);
       }
     }
@@ -167,9 +168,10 @@ export function buildVillage(scene) {
     solids3d.push({ minX: c.x - c.r, maxX: c.x + c.r, minY: 0, maxY: c.topY, minZ: c.z - c.r, maxZ: c.z + c.r });
   }
   for (const pr of buildingProfiles) {
-    // Roof volumes match the visible flush roof footprint exactly.
+    // Roof grapple volume spans the full overhanging roof width.
+    const rw = pr.roofW ?? pr.w;
     solids3d.push({
-      minX: pr.x - pr.w / 2, maxX: pr.x + pr.w / 2,
+      minX: pr.x - rw / 2, maxX: pr.x + rw / 2,
       minY: pr.wallH, maxY: pr.wallH + pr.roofH, minZ: pr.z - 0.35, maxZ: pr.z + 0.35,
     });
   }

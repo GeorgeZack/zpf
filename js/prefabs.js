@@ -50,6 +50,7 @@ export function createCatalog(ctx) {
   const WALL_COLORS = { timber: 0xd9c69c, stone: 0x9a958c, stone2: 0x8f8a82, wood: 0x8a6a45, church: 0xb5ad9d, tavern: 0xcfb689 };
   const MINIMAP_COLORS = { timber: '#c8a86a', stone: '#9a958c', stone2: '#8f8a82', wood: '#9a7450', church: '#b0a696', tavern: '#c8a86a' };
   const ROOF_TINTS = [0x7a4a3a, 0x6b5a52, 0x5d6a7a, 0x8a5a44, 0x71584a];
+  const ROOF_OVERHANG = 0.55; // eave/gable overhang included in the roof collision profile
 
   function styleWall(style) {
     const mat = std({ color: WALL_COLORS[style] ?? 0x999999, roughness: 0.95 });
@@ -80,20 +81,21 @@ export function createCatalog(ctx) {
   }
 
   // ============================================================ BUILDINGS
-  // Roof geometry is flush with the wall footprint (no eave overhang) so the
-  // visible roof, the walkable roof-slope collision, and the debug wireframe
-  // all share exactly the same w x d footprint.
+  // Roof geometry overhangs the walls by ROOF_OVERHANG on every side, and the
+  // collision profile (buildingProfiles roofW/roofD) covers that same full
+  // footprint, so the visible roof, walkable slopes and gold debug outline match.
   function addRoofLocal(g, w, d, roofH, baseY, gableMat, rMat) {
+    const rw = w + ROOF_OVERHANG * 2, rd = d + ROOF_OVERHANG * 2;
     const shape = new THREE.Shape();
-    shape.moveTo(-d / 2, 0); shape.lineTo(d / 2, 0); shape.lineTo(0, roofH); shape.closePath();
-    const geo = new THREE.ExtrudeGeometry(shape, { depth: w, bevelEnabled: false });
-    geo.translate(0, 0, -w / 2);
+    shape.moveTo(-rd / 2, 0); shape.lineTo(rd / 2, 0); shape.lineTo(0, roofH); shape.closePath();
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: rw, bevelEnabled: false });
+    geo.translate(0, 0, -rw / 2);
     const mesh = new THREE.Mesh(geo, [gableMat, rMat]);
     mesh.position.set(0, baseY, 0);
     mesh.rotation.y = Math.PI / 2; // ridge along local/world X
     mesh.castShadow = true; mesh.receiveShadow = true;
     g.add(mesh);
-    const ridge = addBox(g, w, 0.14, 0.16, darkWoodMat, 0, baseY + roofH + 0.02, 0);
+    const ridge = addBox(g, rw, 0.14, 0.16, darkWoodMat, 0, baseY + roofH + 0.02, 0);
     ridge.castShadow = false;
   }
 
@@ -122,7 +124,11 @@ export function createCatalog(ctx) {
     addRoofLocal(g, w, d, roofH, h, wallM, roofMat());
     addClimbGuidesLocal(g, w, d, h);
     ctx.addCollider(o.x, o.z, w, d, h);
-    ctx.buildingProfiles.push({ x: o.x, z: o.z, w, d, wallH: h, roofH });
+    ctx.buildingProfiles.push({
+      x: o.x, z: o.z, w, d,
+      roofW: w + ROOF_OVERHANG * 2, roofD: d + ROOF_OVERHANG * 2,
+      wallH: h, roofH,
+    });
     ctx.minimapRects.push({ x: o.x, z: o.z, w, d, color: MINIMAP_COLORS[style] || '#aa9' });
   }
 

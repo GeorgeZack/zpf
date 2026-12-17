@@ -123,7 +123,8 @@ scene.add(debugGroup);
   // Walkable roof slopes + wall tops from building profiles (gold outlines).
   const rp = [];
   for (const pr of world.buildingProfiles) {
-    const hw = pr.w / 2, hd = pr.d / 2, x = pr.x, z = pr.z;
+    // Roof outlines use the overhanging roof extents, matching the visible roof.
+    const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2, x = pr.x, z = pr.z;
     const e = pr.wallH, r = pr.wallH + pr.roofH;
     const c1 = [x - hw, z - hd], c2 = [x + hw, z - hd], c3 = [x + hw, z + hd], c4 = [x - hw, z + hd];
     const r1 = [x - hw, z], r2 = [x + hw, z];
@@ -181,8 +182,9 @@ function pointBlockedForCamera(x, y, z, pad = 0.18) {
     }
   }
   for (const pr of world.buildingProfiles) {
-    if (Math.abs(x - pr.x) < pr.w / 2 + pad && Math.abs(z - pr.z) < pr.d / 2 + pad) {
-      const t = Math.max(0, 1 - Math.abs(z - pr.z) / (pr.d / 2));
+    const rw = (pr.roofW ?? pr.w) / 2, rd = (pr.roofD ?? pr.d) / 2;
+    if (Math.abs(x - pr.x) < rw + pad && Math.abs(z - pr.z) < rd + pad) {
+      const t = Math.max(0, 1 - Math.abs(z - pr.z) / rd);
       const roofTop = pr.wallH + pr.roofH * t;
       if (y > pr.wallH - pad && y < roofTop + pad) return true;
     }
@@ -452,10 +454,11 @@ function collideMove(pos, radius, dx, dz) {
 function groundHeightAt(x, z, feetY = Infinity) {
   let g = 0;
   const consider = (h) => { if (h <= feetY + 0.6 && h > g) g = h; };
-  // Roof slopes count only over the actual wall footprint — the visual
-  // overhang beyond it must not suck a jumping player onto the eave.
+  // Walkable roof slopes cover the full roof footprint including the overhang;
+  // only surfaces at/below your feet (+ a small step) count, so the eave
+  // overhead never snaps a grounded player up onto the roof.
   for (const pr of world.buildingProfiles) {
-    const hw = pr.w / 2, hd = pr.d / 2;
+    const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
     if (Math.abs(x - pr.x) < hw && Math.abs(z - pr.z) < hd) {
       const t = Math.max(0, 1 - Math.abs(z - pr.z) / hd);
       consider(pr.wallH + pr.roofH * t);
