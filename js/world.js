@@ -24,7 +24,7 @@ export function buildVillage(scene) {
   const buildingProfiles = []; // {x,z,w,d,wallH,roofH} — roofs are walkable slopes
 
   // topY = height of the standable top (Infinity = blocks at any height)
-  const addCollider = (x, z, w, d, topY = Infinity) => colliders.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2, topY });
+  const addCollider = (x, z, w, d, topY = Infinity, minY = 0) => colliders.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2, topY, minY });
   const addCircle = (x, z, r, topY = Infinity) => circles.push({ x, z, r, topY });
 
   // ---------- shared textures / materials ----------
@@ -310,7 +310,7 @@ export function buildVillage(scene) {
     addCollider(gx, 13, 0.9, 0.9, 3.55);
   });
   box(5.6, 0.55, 0.8, darkWoodMat, 0, 3.35, 13);
-  addCollider(0, 13, 5.6, 0.8, 3.62); // gate lintel — run across it
+  addCollider(0, 13, 5.6, 0.8, 3.62, 3.07); // gate lintel — run across it, but walk UNDER it freely
 
   // ---------- ground ----------
   const outer = new THREE.Mesh(new THREE.CircleGeometry(80, 48), std({ map: grassTexture(), roughness: 1 }));
@@ -646,7 +646,7 @@ export function buildVillage(scene) {
   // beams along each roof peak and the well roof — the fun stuff to latch onto.
   const solids3d = colliders
     .filter(c => Number.isFinite(c.topY))
-    .map(c => ({ minX: c.minX, minY: 0, maxX: c.maxX, maxY: c.topY, minZ: c.minZ, maxZ: c.maxZ }));
+    .map(c => ({ minX: c.minX, minY: c.minY || 0, maxX: c.maxX, maxY: c.topY, minZ: c.minZ, maxZ: c.maxZ }));
   for (const pr of buildingProfiles) {
     solids3d.push({
       minX: pr.x - pr.w / 2 - 0.55, maxX: pr.x + pr.w / 2 + 0.55,

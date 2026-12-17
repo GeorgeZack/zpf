@@ -42,7 +42,9 @@ anything, or for screenshots.
 stick to move (push it fully to sprint), drag anywhere else to look,
 on-screen `JUMP` / `HOOK` / `PUNCH` buttons, and a pause button top-left.
 Tap the menu to start. Portrait screens get a wider FOV and smaller
-fists; render scale/shadows are reduced to keep phones smooth.
+fists; render scale/shadows are reduced to keep phones smooth. Hanging a
+ledge on touch tops you out automatically after a moment unless you keep
+the stick sideways to shimmy (stick down drops, `JUMP` leaps).
 
 ## What's in the demo
 

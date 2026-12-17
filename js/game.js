@@ -203,7 +203,7 @@ const mctx = minimapCanvas.getContext('2d');
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>On a ledge</b> stick sideways shimmy · up climb · down drop · JUMP leap</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>On a ledge</b> stick sideways to shimmy · let go to climb up · stick down to drop · JUMP to leap</span>';
 }
 
 let toastTimer = null;
@@ -261,6 +261,7 @@ function collideMove(pos, radius, dx, dz) {
   if (dx !== 0) {
     pos.x += dx;
     for (const c of colliders) {
+      if ((c.minY || 0) > 1.5) continue; // overhead lintel — ground traffic passes under
       if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
         pos.x = dx > 0 ? c.minX - radius : c.maxX + radius;
       }
@@ -269,6 +270,7 @@ function collideMove(pos, radius, dx, dz) {
   if (dz !== 0) {
     pos.z += dz;
     for (const c of colliders) {
+      if ((c.minY || 0) > 1.5) continue;
       if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
         pos.z = dz > 0 ? c.minZ - radius : c.maxZ + radius;
       }
@@ -328,7 +330,7 @@ function collideMove3(pos, radius, dx, dz) {
     for (const c of colliders) {
       if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
         const barrier = Math.max(Number.isFinite(c.topY) ? c.topY : Infinity, candG);
-        if (feet + stepUp < barrier) pos.x = dx > 0 ? c.minX - radius : c.maxX + radius;
+        if (feet + 1.62 > (c.minY || 0) && feet + stepUp < barrier) pos.x = dx > 0 ? c.minX - radius : c.maxX + radius;
       }
     }
   }
@@ -338,7 +340,7 @@ function collideMove3(pos, radius, dx, dz) {
     for (const c of colliders) {
       if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
         const barrier = Math.max(Number.isFinite(c.topY) ? c.topY : Infinity, candG);
-        if (feet + stepUp < barrier) pos.z = dz > 0 ? c.minZ - radius : c.maxZ + radius;
+        if (feet + 1.62 > (c.minY || 0) && feet + stepUp < barrier) pos.z = dz > 0 ? c.minZ - radius : c.maxZ + radius;
       }
     }
   }
@@ -381,6 +383,7 @@ function segmentRectT(x1, z1, x2, z2, r) {
 
 function hasLOS(x1, z1, x2, z2) {
   for (const c of colliders) {
+    if ((c.minY || 0) >= 2) continue; // overhead lintels don't block sight at eye level
     if (segmentRectT(x1, z1, x2, z2, c) !== null) return false;
   }
   return true;
@@ -389,6 +392,7 @@ function hasLOS(x1, z1, x2, z2) {
 function rayWallDist(x, z, dirX, dirZ, maxDist) {
   let best = null;
   for (const c of colliders) {
+    if ((c.minY || 0) >= 2) continue;
     const t = segmentRectT(x, z, x + dirX * maxDist, z + dirZ * maxDist, c);
     if (t !== null && (best === null || t < best)) best = t;
   }
@@ -562,7 +566,7 @@ function tryGrabLedge() {
     const cz = THREE.MathUtils.clamp(player.pos.z, c.minZ, c.maxZ);
     const dx = player.pos.x - cx, dz = player.pos.z - cz;
     const dist = Math.hypot(dx, dz);
-    if (dist < 0.05 || dist > 0.62) continue;
+    if (dist < 0.05 || dist > (touchUI ? 0.85 : 0.62)) continue;
     if (player.pos.y < c.topY - 1.9 || player.pos.y > c.topY + 0.35) continue;
     const ix = (cx - player.pos.x) / dist, iz = (cz - player.pos.z) / dist;
     const wishIn = parkour.wishX * ix + parkour.wishZ * iz;
@@ -642,10 +646,16 @@ function updateHang(dt) {
     if (hang.scrapeT <= 0) { hang.scrapeT = 0.22; sfx.wallScrape(); }
   }
   if (jumpBufT > 0) { leapFromHang(P); jumpBufT = 0; return; }
+  if (inward < -0.55) { dropFromHang(P); return; }
+  if (touchUI) {
+    // Simpler mobile scheme: shimmy with a sideways stick to stay hanging;
+    // otherwise the climb tops you out (sooner if you push toward the wall).
+    const shimmying = Math.abs(move) > 0.3;
+    if ((!shimmying && hang.age > 0.7) || (inward > 0.35 && hang.age > 0.4)) { startClimbFromHang(P); return; }
+  }
   const freshPress = inward > 0.55 && hang.prevInward <= 0.55;
   if (inward > -0.55) hang.prevInward = inward;
-  if ((inward > 0.55 && (freshPress || hang.age > 1.2))) startClimbFromHang(P);
-  else if (inward < -0.55) dropFromHang(P);
+  if (inward > 0.55 && (freshPress || hang.age > 1.2)) startClimbFromHang(P);
 }
 
 function detectWallRun(dt) {
