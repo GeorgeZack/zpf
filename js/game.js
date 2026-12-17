@@ -200,7 +200,7 @@ const mctx = minimapCanvas.getContext('2d');
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>Jump at ledges</b> to climb</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>On a ledge</b> stick sideways shimmy · up climb · down drop · JUMP leap</span>';
 }
 
 let toastTimer = null;
@@ -234,7 +234,7 @@ const touch = { joyId: null, lookId: null, lx: 0, ly: 0, x: 0, y: 0, mag: 0 };
 
 // punch state
 let punchSide = 1;
-let punchT = 0, punchCooldown = 0, punchHitDone = true;
+let punchT = 0, punchCooldown = 0, punchHitDone = true, punchDur = 0.24, punchKick = false;
 const PUNCH_DUR = 0.24;
 
 // parkour state
@@ -243,12 +243,13 @@ let climb = null, climbCooldown = 0;
 const parkour = { wishX: 0, wishZ: 0 };
 const wallRun = { active: false, nx: 0, nz: 0, cool: 0, dustT: 0, rollTarget: 0 };
 let wallRunRoll = 0;
+let hang = null, hangCooldownT = 0, hangCooldownRect = null;
 let grappleKey = false;
 const grapple = {
   active: false, held: false, anchor: new THREE.Vector3(), visualPoint: new THREE.Vector3(),
   ropeLen: 0, cool: 0, visualT: 0, visualDur: 0.22,
 };
-const GRAV = 22, JUMP_VEL = 8.4;
+const GRAV = 22, JUMP_VEL = 7.4;
 
 // ---------------------------------------------------------------- collision helpers
 const { colliders, circles, bounds } = world;
@@ -426,7 +427,7 @@ function rayAABB3(o, d, b, maxT) {
 }
 
 function tryFireGrapple() {
-  if (mode !== 'playing' || DEMO || grapple.active || grapple.cool > 0 || climb) return;
+  if (mode !== 'playing' || DEMO || grapple.active || grapple.cool > 0 || climb || hang) return;
   const o = _eye.set(player.pos.x, player.pos.y + 1.62, player.pos.z);
   const d = eyeDir();
   let bestT = 36, hit = false;
@@ -518,37 +519,120 @@ function updateGrappleVisual(dt) {
 
 // Ledge mantle: airborne near a wall top, pressing toward it (or reeled in by
 // the grapple) -> scramble up onto the roof/wall.
-function tryStartClimb() {
-  if (climb || climbCooldown > 0 || onGround) return false;
+// Perimeter parameterization so you can hang and shimmy around corners.
+function perimeterPoint(rect, s) {
+  const W = rect.maxX - rect.minX, D = rect.maxZ - rect.minZ, P = 2 * (W + D);
+  let u = ((s % P) + P) % P;
+  if (u < W) return { x: rect.minX + u, z: rect.minZ, nx: 0, nz: -1, tx: 1, tz: 0 };
+  u -= W; if (u < D) return { x: rect.maxX, z: rect.minZ + u, nx: 1, nz: 0, tx: 0, tz: 1 };
+  u -= D; if (u < W) return { x: rect.maxX - u, z: rect.maxZ, nx: 0, nz: 1, tx: -1, tz: 0 };
+  u -= W; return { x: rect.minX, z: rect.maxZ - u, nx: -1, nz: 0, tx: 0, tz: -1 };
+}
+function perimeterS(rect, px, pz) {
+  const W = rect.maxX - rect.minX, D = rect.maxZ - rect.minZ;
+  const cands = [
+    { s: px - rect.minX, d: Math.abs(pz - rect.minZ) },
+    { s: W + (pz - rect.minZ), d: Math.abs(px - rect.maxX) },
+    { s: W + D + (rect.maxX - px), d: Math.abs(pz - rect.maxZ) },
+    { s: 2 * W + D + (rect.maxZ - pz), d: Math.abs(px - rect.minX) },
+  ];
+  cands.sort((a, b) => a.d - b.d);
+  return cands[0].s;
+}
+
+// Grab a ledge: airborne near a wall top, moving/pressing toward it (or
+// reeled in by the grapple). You hang there — methodical, not a teleport up.
+function tryGrabLedge() {
+  if (hang || climb || climbCooldown > 0 || onGround || hangCooldownT > 0) return false;
   let best = null;
   for (const c of climbRects) {
+    if (c === hangCooldownRect) continue;
     const cx = THREE.MathUtils.clamp(player.pos.x, c.minX, c.maxX);
     const cz = THREE.MathUtils.clamp(player.pos.z, c.minZ, c.maxZ);
     const dx = player.pos.x - cx, dz = player.pos.z - cz;
     const dist = Math.hypot(dx, dz);
     if (dist < 0.05 || dist > 0.62) continue;
-    if (player.pos.y < c.topY - 1.7 || player.pos.y > c.topY + 0.35) continue;
+    if (player.pos.y < c.topY - 1.9 || player.pos.y > c.topY + 0.35) continue;
     const ix = (cx - player.pos.x) / dist, iz = (cz - player.pos.z) / dist;
     const wishIn = parkour.wishX * ix + parkour.wishZ * iz;
-    if (wishIn < 0.25 && !grapple.active) continue;
+    const velToward = player.vel.x * ix + player.vel.z * iz;
+    if (wishIn < 0.25 && velToward < 1.2 && !grapple.active) continue;
     if (player.vel.y > 4.5) continue;
-    if (!best || dist < best.dist) best = { c, cx, cz, dist, ix, iz };
+    if (!best || dist < best.dist) best = { c, cx, cz, dist, ix, iz, wishIn };
   }
   if (!best) return false;
-  const tx = best.cx + best.ix * 0.85, tz = best.cz + best.iz * 0.85;
-  const ty = groundHeightAt(tx, tz);
-  if (ty <= player.pos.y + 0.1) return false;
-  climb = {
-    t: 0,
-    dur: THREE.MathUtils.clamp(Math.hypot(tx - player.pos.x, tz - player.pos.z) / 2.2, 0.28, 0.5),
-    fx: player.pos.x, fz: player.pos.z, fy: player.pos.y, tx, tz, ty,
+  const s0 = perimeterS(best.c, best.cx, best.cz);
+  const P = perimeterPoint(best.c, s0);
+  hang = {
+    rect: best.c, s: s0,
+    feetY: THREE.MathUtils.clamp(player.pos.y, best.c.topY - 1.55, best.c.topY - 0.95),
+    shim: 0, age: 0, scrapeT: 0, prevInward: Math.max(0, best.wishIn),
   };
+  player.pos.set(P.x + P.nx * 0.34, hang.feetY, P.z + P.nz * 0.34);
   player.vel.set(0, 0, 0);
   wallRun.active = false;
   if (grapple.active) releaseGrapple(false);
   sfx.mantle();
-  burst(best.cx, player.pos.y + 0.4, best.cz, 4, [0x9a8a72], 0.8, 0.3, 3, 0.4);
+  burst(P.x, best.c.topY - 0.15, P.z, 4, [0x9a8a72], 0.8, 0.3, 3, 0.4);
   return true;
+}
+
+function startClimbFromHang(P) {
+  const tx = P.x - P.nx * 0.55, tz = P.z - P.nz * 0.55;
+  climb = {
+    t: 0, dur: 0.55,
+    fx: player.pos.x, fz: player.pos.z, fy: player.pos.y,
+    tx, tz, ty: groundHeightAt(tx, tz),
+  };
+  hang = null;
+  player.vel.set(0, 0, 0);
+  sfx.mantle();
+}
+
+function dropFromHang(P) {
+  player.vel.set(P.nx * 1.4 + P.tx * hang.shim * 1.2, 0, P.nz * 1.4 + P.tz * hang.shim * 1.2);
+  hangCooldownRect = hang.rect; hangCooldownT = 0.45;
+  hang = null;
+  onGround = false;
+}
+
+function leapFromHang(P) {
+  const f = fwdVec(player.yaw);
+  player.vel.set(
+    f.x * 3.0 + P.nx * 0.9 + P.tx * hang.shim * 2.0,
+    6.8,
+    f.z * 3.0 + P.nz * 0.9 + P.tz * hang.shim * 2.0,
+  );
+  hangCooldownRect = hang.rect; hangCooldownT = 0.25;
+  hang = null;
+  onGround = false;
+  sfx.jump();
+  burst(P.x, player.pos.y + 1.2, P.z, 5, [0x9a8a72], 0.9, 0.35, 3, 0.5);
+}
+
+// Hanging on a ledge: shimmy sideways, push in (fresh press, or held a
+// moment) to climb up, push away to drop, Space to leap to the next ledge.
+function updateHang(dt) {
+  jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; hangCooldownT -= dt;
+  hang.age += dt;
+  const { wx, wz } = readWish();
+  let P = perimeterPoint(hang.rect, hang.s);
+  const move = wx * P.tx + wz * P.tz;
+  const inward = -(wx * P.nx + wz * P.nz);
+  hang.s += move * 1.15 * dt;
+  hang.shim = move;
+  P = perimeterPoint(hang.rect, hang.s);
+  player.pos.set(P.x + P.nx * 0.34, hang.feetY, P.z + P.nz * 0.34);
+  player.vel.set(0, 0, 0);
+  if (Math.abs(move) > 0.2) {
+    hang.scrapeT -= dt;
+    if (hang.scrapeT <= 0) { hang.scrapeT = 0.22; sfx.wallScrape(); }
+  }
+  if (jumpBufT > 0) { leapFromHang(P); jumpBufT = 0; return; }
+  const freshPress = inward > 0.55 && hang.prevInward <= 0.55;
+  if (inward > -0.55) hang.prevInward = inward;
+  if ((inward > 0.55 && (freshPress || hang.age > 1.2))) startClimbFromHang(P);
+  else if (inward < -0.55) dropFromHang(P);
 }
 
 function detectWallRun(dt) {
@@ -718,13 +802,13 @@ function spawnWave(n, announce = true) {
   updateHUD(true);
 }
 
-function damageZombie(z, amount, dirX, dirZ) {
+function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
   z.hp -= amount * (0.9 + rand() * 0.3);
   z.flashT = 0.14;
   z.painT = 0.3;
   if (z.attackTimer > 0) z.attackTimer = 0; // pain interrupts the lunge
-  z.kvx += dirX * 3.6;
-  z.kvz += dirZ * 3.6;
+  z.kvx += dirX * knock;
+  z.kvz += dirZ * knock;
   const bloodCols = [0x8f1d12, 0xa82514, 0x6e130c, 0xbf3520];
   burst(z.x + dirX * 0.35, 1.18, z.z + dirZ * 0.35, 18, bloodCols, 2.6, 0.7, 7.5, 1.8);
   burst(z.x, 0.9, z.z, 6, bloodCols, 1.2, 0.5, 7, 0.8);
@@ -803,32 +887,13 @@ function updateZombie(z, dt) {
   z.painT = Math.max(0, z.painT - dt);
   z.attackCd = Math.max(0, z.attackCd - dt);
 
-  const dxP = player.pos.x - z.x, dzP = player.pos.z - z.z;
-  const distP = Math.hypot(dxP, dzP);
-  const seesPlayer = distP < 13 && (distP < 4 || hasLOS(z.x, z.z, player.pos.x, player.pos.z));
+  const distP = Math.hypot(player.pos.x - z.x, player.pos.z - z.z);
 
   let desX = 0, desZ = 0, moving = false;
-  const attacking = z.attackTimer > 0;
-
-  if (attacking) {
-    z.attackTimer -= dt;
-    if (!z.attackHitDone && z.attackTimer < 0.19) {
-      z.attackHitDone = true;
-      if (distP < 1.75 && player.pos.y < 1.7) damagePlayer(8 + rand() * 7, z.x, z.z); // zombies can't reach rooftops
-    }
-    if (z.attackTimer <= 0) z.attackTimer = 0;
-  } else if (z.painT > 0) {
-    // staggered — knockback only
-  } else if (seesPlayer) {
-    const inv = 1 / (distP || 1);
-    desX = dxP * inv; desZ = dzP * inv; moving = true;
-    if (distP < 1.35 && z.attackCd <= 0) {
-      z.attackTimer = 0.38;
-      z.attackHitDone = false;
-      z.attackCd = 1.0;
-    }
-  } else {
-    // wander the neighbourhood, pause, shamble on
+  // Passive by design (for now): zombies are set dressing and punch/kick
+  // targets. They shamble around their home patch and never chase, grab,
+  // or attack — the rooftops are escape routes, not necessities.
+  if (z.painT <= 0) {
     if (z.idlePause > 0) {
       z.idlePause -= dt;
     } else {
@@ -844,7 +909,7 @@ function updateZombie(z, dt) {
     if (z.wanderT <= 0) { z.wanderT = 5 + rand() * 5; if (rand() > 0.4) z.tx = null; }
   }
 
-  // separation from other zombies so the horde doesn't stack into one sprite
+  // separation from other zombies so they don't stack into one sprite
   let sepX = 0, sepZ = 0;
   for (const o of zombies) {
     if (o === z || o.dead) continue;
@@ -853,7 +918,7 @@ function updateZombie(z, dt) {
     if (od > 0.01 && od < 0.7) { sepX += (ox / od) * (0.7 - od); sepZ += (oz / od) * (0.7 - od); }
   }
 
-  const speedNow = z.speed * (attacking ? 0.12 : moving ? (seesPlayer ? 1 : 0.45) : 0);
+  const speedNow = z.speed * (moving ? 0.45 : 0);
   const wishX = desX * speedNow + sepX * 1.4;
   const wishZ = desZ * speedNow + sepZ * 1.4;
   const blend = 1 - Math.exp(-6 * dt);
@@ -883,14 +948,12 @@ function updateZombie(z, dt) {
   let key, mat;
   const set = zombieMats[z.variant];
   if (z.flashT > 0) {
-    if (attacking) { key = 'f-attack'; mat = set.flash.attack; }
-    else if (z.painT > 0) { key = 'f-pain'; mat = set.flash.pain; }
+    if (z.painT > 0) { key = 'f-pain'; mat = set.flash.pain; }
     else {
       const wi = Math.floor(z.animT / 0.28) % 2;
       key = 'f-walk' + wi; mat = realSpeed > 0.2 ? set.flash.walk[wi] : set.flash.idle;
     }
-  } else if (attacking) { key = 'attack'; mat = set.attack; }
-  else if (z.painT > 0) { key = 'pain'; mat = set.pain; }
+  } else if (z.painT > 0) { key = 'pain'; mat = set.pain; }
   else if (realSpeed > 0.2) {
     const wi = Math.floor(z.animT / 0.28) % 2;
     key = 'walk' + wi; mat = set.walk[wi];
@@ -906,8 +969,21 @@ function updateZombie(z, dt) {
 function tryPunch() {
   if (mode !== 'playing' || punchCooldown > 0 || punchT > 0) return;
   punchSide *= -1;
+  punchKick = false;
+  punchDur = PUNCH_DUR;
   punchT = PUNCH_DUR;
   punchCooldown = 0.3;
+  punchHitDone = false;
+  sfx.swing();
+}
+
+function tryKick() {
+  if (mode !== 'playing' || punchCooldown > 0 || punchT > 0) return;
+  punchSide = 1;
+  punchKick = true;
+  punchDur = 0.3;
+  punchT = punchDur;
+  punchCooldown = 0.55;
   punchHitDone = false;
   sfx.swing();
 }
@@ -915,11 +991,12 @@ function tryPunch() {
 function resolvePunchHit() {
   const f = fwdVec(player.yaw);
   let bestZ = null, bestScore = -1;
+  const range = punchKick ? 2.15 : 1.85;
   for (const z of zombies) {
     if (z.dead) continue;
     const dx = z.x - player.pos.x, dz = z.z - player.pos.z;
     const d = Math.hypot(dx, dz);
-    if (d > 1.85 || d < 0.05) continue;
+    if (d > range || d < 0.05) continue;
     const dot = (dx / d) * f.x + (dz / d) * f.z;
     if (dot < 0.72) continue;
     if (!hasLOS(player.pos.x, player.pos.z, z.x, z.z)) continue;
@@ -930,7 +1007,7 @@ function resolvePunchHit() {
   if (bestZ) {
     const dx = bestZ.x - player.pos.x, dz = bestZ.z - player.pos.z;
     const d = Math.hypot(dx, dz) || 1;
-    damageZombie(bestZ, 46, dx / d, dz / d);
+    damageZombie(bestZ, punchKick ? 30 : 46, dx / d, dz / d, punchKick ? 8.5 : 3.6);
     sfx.hitFlesh();
     shakeAmt = Math.min(1, shakeAmt + 0.14);
   } else if (wallD !== null) {
@@ -945,8 +1022,8 @@ function updatePunch(dt) {
   punchCooldown = Math.max(0, punchCooldown - dt);
   if (punchT > 0) {
     punchT -= dt;
-    const elapsedP = PUNCH_DUR - punchT;
-    if (!punchHitDone && elapsedP >= PUNCH_DUR * 0.45) {
+    const elapsedP = punchDur - punchT;
+    if (!punchHitDone && elapsedP >= punchDur * 0.45) {
       punchHitDone = true;
       resolvePunchHit();
     }
@@ -981,7 +1058,7 @@ function updateFists(dt, speedFactor) {
 
   let extL = 0, extR = 0;
   if (punchT > 0) {
-    const p = 1 - punchT / PUNCH_DUR;
+    const p = 1 - punchT / punchDur;
     const ext = p < 0.45
       ? 1 - Math.pow(1 - p / 0.45, 3)
       : 1 - Math.pow((p - 0.45) / 0.55, 2) * 0.9;
@@ -989,12 +1066,30 @@ function updateFists(dt, speedFactor) {
     if (punchSide < 0) extR = ext * 0.25; else extL = ext * 0.25;
   }
   if (grapple.active || grapple.visualT > 0) extR = Math.max(extR, 0.55);
+  if (hang) { extL = Math.max(extL, 0.65); extR = Math.max(extR, 0.65); }
   const bobA = Math.sin(bobPhase) * 0.014 * speedFactor;
   const bobB = Math.sin(bobPhase + Math.PI) * 0.014 * speedFactor;
   const bobYA = -Math.abs(Math.sin(bobPhase)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4) * 0.0035;
-  const bobYB = -Math.abs(Math.sin(bobPhase + Math.PI)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4 + 0.6) * 0.0035;
+  let bobYB = -Math.abs(Math.sin(bobPhase + Math.PI)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4 + 0.6) * 0.0035;
+  if (punchKick && punchT > 0) bobYB -= extR * 0.07; // kick drives the fist low
   applyFist(fistL, -1, extL, bobB * 0.6, bobYB);
   applyFist(fistR, 1, extR, bobA * 0.6, bobYA);
+}
+
+function readWish() {
+  const f = fwdVec(player.yaw);
+  const r = { x: Math.cos(player.yaw), z: -Math.sin(player.yaw) };
+  let fIn = 0, sIn = 0;
+  if (keys.has('KeyW') || keys.has('ArrowUp')) fIn += 1;
+  if (keys.has('KeyS') || keys.has('ArrowDown')) fIn -= 1;
+  if (keys.has('KeyD') || keys.has('ArrowRight')) sIn += 1;
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) sIn -= 1;
+  if (touchUI) { fIn += -touch.y; sIn += touch.x; }
+  let wx = f.x * fIn + r.x * sIn;
+  let wz = f.z * fIn + r.z * sIn;
+  const wl = Math.hypot(wx, wz);
+  if (wl > 1) { wx /= wl; wz /= wl; } else if (wl <= 0.001) { wx = 0; wz = 0; }
+  return { wx, wz, fIn, sIn, wl };
 }
 
 // ---------------------------------------------------------------- player update
@@ -1012,6 +1107,8 @@ function updatePlayer(dt) {
       if (!z.dead && Math.hypot(z.x - player.pos.x, z.z - player.pos.z) < 1.9) { near = true; break; }
     }
     if (near) tryPunch();
+  } else if (hang) {
+    updateHang(dt);
   } else if (climb) {
     climb.t += dt / climb.dur;
     const t = Math.min(1, climb.t);
@@ -1029,25 +1126,14 @@ function updatePlayer(dt) {
       sfx.land(false);
     }
   } else {
-    coyoteT -= dt; jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; wallRun.cool -= dt;
+    coyoteT -= dt; jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; wallRun.cool -= dt; hangCooldownT -= dt;
     wallRun.dustT -= dt;
 
-    const f = fwdVec(player.yaw);
-    const r = { x: Math.cos(player.yaw), z: -Math.sin(player.yaw) };
-    let fIn = 0, sIn = 0;
-    if (keys.has('KeyW') || keys.has('ArrowUp')) fIn += 1;
-    if (keys.has('KeyS') || keys.has('ArrowDown')) fIn -= 1;
-    if (keys.has('KeyD') || keys.has('ArrowRight')) sIn += 1;
-    if (keys.has('KeyA') || keys.has('ArrowLeft')) sIn -= 1;
-    if (touchUI) { fIn += -touch.y; sIn += touch.x; }
-    let wx = f.x * fIn + r.x * sIn;
-    let wz = f.z * fIn + r.z * sIn;
-    const wl = Math.hypot(wx, wz);
-    if (wl > 1) { wx /= wl; wz /= wl; } else if (wl <= 0.001) { wx = 0; wz = 0; }
+    const { wx, wz, fIn, wl } = readWish();
     parkour.wishX = wx; parkour.wishZ = wz;
 
     const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight') || (touchUI && touch.mag > 0.92);
-    const maxSpeed = sprint ? 6.8 : 4.4;
+    const maxSpeed = sprint ? 5.8 : 3.7;
 
     // grapple pull + reel-in
     if (grapple.active) {
@@ -1055,13 +1141,13 @@ function updatePlayer(dt) {
       _to.copy(grapple.anchor).sub(_body);
       const d = _to.length() || 1;
       _to.divideScalar(d);
-      const pull = 7 + 30 * THREE.MathUtils.clamp((d - 1.6) / 3, 0, 1);
+      const pull = 5 + 22 * THREE.MathUtils.clamp((d - 1.6) / 3, 0, 1);
       player.vel.addScaledVector(_to, pull * dt);
-      if (d > 2.3) grapple.ropeLen = Math.max(2.3, grapple.ropeLen - 2.6 * dt);
+      if (d > 2.3) grapple.ropeLen = Math.max(2.3, grapple.ropeLen - 1.9 * dt);
     }
 
     // horizontal acceleration (snappy on ground, floaty in air — keep your momentum)
-    const rate = onGround ? (wl > 0.001 ? 11 : 9) : 2.8;
+    const rate = onGround ? (wl > 0.001 ? 11 : 9) : 2.1;
     const blend = 1 - Math.exp(-rate * dt);
     player.vel.x += (wx * maxSpeed - player.vel.x) * blend;
     player.vel.z += (wz * maxSpeed - player.vel.z) * blend;
@@ -1077,12 +1163,12 @@ function updatePlayer(dt) {
       }
     }
     // mantling onto ledges while airborne (jump arcs and grapple reels both feed this)
-    if (!onGround && !wallRun.active) tryStartClimb();
+    if (!onGround && !wallRun.active) tryGrabLedge();
 
     // gravity (wall-running mostly ignores it)
     const wasGround = onGround;
     if (!onGround) {
-      player.vel.y -= GRAV * (wallRun.active ? 0.22 : 1) * dt;
+      player.vel.y -= GRAV * (wallRun.active ? 0.3 : 1) * dt;
       if (wallRun.active && player.vel.y < -1.4) player.vel.y = -1.4;
     }
 
@@ -1245,11 +1331,12 @@ function resetGame() {
   player.vel.set(0, 0, 0);
   onGround = true; coyoteT = 0; jumpBufT = 0;
   climb = null; climbCooldown = 0;
+  hang = null; hangCooldownT = 0; hangCooldownRect = null;
   wallRun.active = false; wallRunRoll = 0;
   grapple.active = false; grapple.visualT = 0; grapple.held = false;
   player.yaw = world.playerSpawn.yaw;
   player.pitch = -0.02;
-  punchT = 0; punchCooldown = 0; shakeAmt = 0; damageFlashAmt = 0;
+  punchT = 0; punchCooldown = 0; punchKick = false; shakeAmt = 0; damageFlashAmt = 0;
   waveClearT = 0;
   for (let i = 0; i < PMAX; i++) { particles[i].life = 0; pPos[i * 3 + 1] = -999; }
   spawnWave(1, false);
@@ -1305,7 +1392,7 @@ document.addEventListener('pointerlockchange', () => {
     if (mode === 'menu' || mode === 'paused') {
       const wasMenu = mode === 'menu';
       mode = 'playing';
-      if (wasMenu) showToast(`Wave ${wave}`, 'Escape upward: Space jump · hold Right-click to grapple · jump at ledges to climb');
+      if (wasMenu) showToast(`Wave ${wave}`, 'Hang ledges and climb rooftops — the streets belong to them');
     }
   } else if (mode === 'playing') {
     mode = 'paused';
@@ -1349,6 +1436,7 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyF') {
     if (mode === 'playing' && locked) tryPunch();
   }
+  if (e.code === 'KeyE' && mode === 'playing' && locked) tryKick();
   if (e.code === 'Space') {
     if (mode === 'playing' && locked) jumpBufT = 0.12;
     else if (overlay.style.display !== 'none' && !DEMO) startFromOverlay();
@@ -1517,13 +1605,13 @@ animate();
 
 window.__zpfReady = true;
 window.__zpf = {
-  scene, camera, player, zombies: () => zombies, damageZombie, tryPunch, resetGame,
+  scene, camera, player, zombies: () => zombies, damageZombie, tryPunch, tryKick, resetGame,
   setMode: (m) => { mode = m; },
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, tryFireGrapple, releaseGrapple,
   jump: () => { jumpBufT = 0.12; },
   physics: () => ({
     y: player.pos.y, vy: player.vel.y, onGround,
-    climbing: !!climb, wallRunning: wallRun.active,
+    climbing: !!climb, hanging: !!hang, wallRunning: wallRun.active,
     grapple: { active: grapple.active, ropeLen: grapple.ropeLen, anchor: grapple.anchor.toArray() },
   }),
 };

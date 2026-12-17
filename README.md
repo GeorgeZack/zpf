@@ -32,6 +32,7 @@ anything, or for screenshots.
 | Hold right-click / `G` | grapple: latch to a building, swing & reel in, release to fly |
 | Jump + hold toward a ledge | climb/mantle onto roofs, walls, awnings |
 | Click / `F`      | punch (hold click to keep swinging) |
+| `E`              | kick — less damage, big knockback   |
 | `Shift`          | sprint (with a little FOV kick)     |
 | `M`              | toggle minimap                      |
 | `R`              | reset                               |
@@ -52,27 +53,31 @@ fists; render scale/shadows are reduced to keep phones smooth.
   buffering, wall-runs (gravity mostly ignored, camera tilts, `Space`
   wall-jumps you off), a grappling hook (raycast latch to walls/ridges/
   rooftops: pendulums, reel-in climbing, release-to-fly momentum), and
-  ledge mantling onto roofs, the perimeter wall and stall awnings. Roof
-  slopes are walkable surfaces. Zombies are ground-bound and can't reach
-  you up high — and healing herbs (+30 HP) grow on rooftops, so escaping
-  upward beats fighting through the street.
+  ledge climbing onto roofs, the perimeter wall and stall awnings. Roof
+  slopes are walkable surfaces. Healing herbs (+30 HP) grow on rooftops,
+  rewarding the high road.
+- **Ledge hanging (Black-Masses-style)** — jump at a ledge and you *grab*
+  it and hang: shimmy sideways along the wall (around corners) at a
+  deliberate pace, push toward the wall to climb up, push away to drop,
+  or leap to the next ledge. Movement overall is tuned slower and more
+  methodical than a pure arcade parkour game.
 - **Sprite zombies** — billboarded 2D canvas sprites with idle/shamble,
-  attack-lunge, pain-flash and squash-then-corpse death animations, three
-  palette variants, knockback, separation steering, wander/chase AI with
-  line-of-sight checks, and ambient groans.
+  pain-flash and squash-then-corpse death animations, three palette
+  variants, knockback, separation steering, and ambient groans. For now
+  they're *passive* — set dressing and punch/kick targets that shamble
+  around their home patch. No chasing, no attacks (the AI returns later).
 - **Fists** — Doom-style sprite viewmodel (alternating left/right punches,
-  wind-up/extend/recover easing), blood bursts on connect, dust puffs when
-  you punch architecture, hitmarkers, and a small heal-on-kill so it stays a
-  power fantasy.
+  wind-up/extend/recover easing), plus an `E` kick with huge knockback;
+  blood bursts on connect, dust puffs when you punch architecture,
+  hitmarkers, and a small heal-on-kill so it stays a power fantasy.
 - **The village** — box-built timber/stone/wood houses with gabled
   shingle roofs, pretentious amounts of chimneys, a church with tower and
   stained glass, a churchyard with suitably wobbly gravestones, tavern
   (sign included), market stalls, a well, carts, barrels, a perimeter wall
   with gate, dead trees, lampposts and wall torches with flickering lights
   and drifting embers.
-- **Waves** — clear the square and the next, slightly larger horde shambles
-  in. Health regens after a few seconds out of trouble; dying drops you to
-  the cobbles (camera crumple included) with a retry.
+- **Waves** — punch/kick every target down and the next, slightly larger
+  batch shambles in.
 - **Procedural everything** — timber-frame plaster, stone, wood planks,
   shingles, cobbles, stained glass, the moon: all painted on `<canvas>` at
   boot with a seeded RNG, so the village is identical every load.
