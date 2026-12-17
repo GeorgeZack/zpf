@@ -223,13 +223,11 @@ function setThirdPerson(on) {
   playerRig.visible = thirdPerson;
   fistL.group.visible = !thirdPerson;
   fistR.group.visible = !thirdPerson;
-  if (mode === 'playing') showToast(thirdPerson ? 'Third-person debug' : 'First-person', '', 1200);
 }
 
 function setCollisionDebug(on) {
   debugBoxes = !!on;
   debugGroup.visible = debugBoxes;
-  if (mode === 'playing') showToast('Collision wireframes', debugBoxes ? 'ON' : 'OFF', 1400);
 }
 
 
@@ -347,7 +345,7 @@ camera.add(fistL.group, fistR.group);
 const $ = (id) => document.getElementById(id);
 const healthFill = $('healthFill'), healthText = $('healthText');
 const waveText = $('waveText'), killsText = $('killsText');
-const hitmarker = $('hitmarker'), damageFlash = $('damageFlash'), toastEl = $('toast');
+const hitmarker = $('hitmarker'), damageFlash = $('damageFlash');
 const overlay = $('overlay'), overlayTitle = $('overlayTitle'), overlayText = $('overlayText'), overlayBtn = $('overlayBtn');
 const minimapCanvas = $('minimap');
 const mctx = minimapCanvas.getContext('2d');
@@ -356,15 +354,6 @@ if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
   if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at purple walls, stalls, poles &amp; eave overhang lips</b> grab &amp; climb · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>Tightropes</b> walk onto a rope from either roof endpoint to balance across · hit it mid-span to hang slowly beneath</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
-}
-
-let toastTimer = null;
-function showToast(title, sub = '', dur = 2800) {
-  $('toastTitle').textContent = title;
-  $('toastSub').textContent = sub;
-  toastEl.style.opacity = '1';
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toastEl.style.opacity = '0'; }, dur);
 }
 
 // ---------------------------------------------------------------- game state
@@ -1267,7 +1256,6 @@ function updatePickups(dt) {
       hp = Math.min(100, hp + 30);
       burst(pk.x, pk.y, pk.z, 12, [0x7dd87d, 0xd8e88a, 0x4da84d], 1.6, 0.6, 2, 1.4);
       sfx.pickup();
-      showToast('+30 HP', 'Wild herbs — rooftops beat street level', 1500);
       updateHUD(true);
     }
   }
@@ -1340,10 +1328,7 @@ function spawnWave(n, announce = true) {
     first.sprite.position.set(first.x, 0, first.z);
     first.tx = null;
   }
-  if (announce && !DEMO) {
-    showToast(`Wave ${n}`, n === 1 ? 'They\'re coming out of the fog…' : 'More of them… hold the square!');
-    sfx.waveHorn();
-  }
+  if (announce && !DEMO) sfx.waveHorn();
   waveAnnounced = announce;
   respawnPickups();
   updateHUD(true);
@@ -1763,7 +1748,6 @@ function updatePlayer(dt) {
       const impact = wasGround ? 0 : -player.vel.y;
       if (impact > FALL_SAFE_SPEED) {
         const dmg = Math.max(1, Math.round((impact - FALL_SAFE_SPEED) * FALL_DAMAGE_PER_SPEED));
-        showToast('Fall damage', `-${dmg} HP`, 1300);
         damagePlayer(dmg, player.pos.x, player.pos.z);
       }
       player.pos.y = gY;
@@ -1936,7 +1920,6 @@ function checkWaveClear(dt) {
       waveClearT = 0;
       wave++;
       spawnWave(wave, !DEMO);
-      if (DEMO) showToast(`Wave ${wave}`, '', 2000);
     }
   } else {
     waveClearT = 0;
@@ -1953,11 +1936,7 @@ function startFromOverlay() {
   if (touchUI) {
     // No pointer lock on touch — just play. Look is drag-based instead.
     overlay.style.display = 'none';
-    if (mode === 'menu' || mode === 'paused') {
-      const wasMenu = mode === 'menu';
-      mode = 'playing';
-      if (wasMenu) showToast(`Wave ${wave}`, 'Left stick to move · drag to look · full tilt to sprint');
-    }
+    if (mode === 'menu' || mode === 'paused') mode = 'playing';
     return;
   }
   try {
@@ -1974,11 +1953,7 @@ document.addEventListener('pointerlockchange', () => {
   if (DEMO) { overlay.style.display = 'none'; if (mode !== 'dead') mode = 'playing'; return; }
   if (locked) {
     overlay.style.display = 'none';
-    if (mode === 'menu' || mode === 'paused') {
-      const wasMenu = mode === 'menu';
-      mode = 'playing';
-      if (wasMenu) showToast(`Wave ${wave}`, 'Hang ledges and climb rooftops — the streets belong to them');
-    }
+    if (mode === 'menu' || mode === 'paused') mode = 'playing';
   } else if (mode === 'playing') {
     mode = 'paused';
     mouse.down = false; mouse.right = false; grappleKey = false; releaseGrapple(false);
@@ -2033,7 +2008,6 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyR' && (mode === 'playing' || mode === 'dead')) {
     resetGame();
     if (mode === 'dead') { mode = 'menu'; overlay.style.display = 'flex'; }
-    showToast('Back to square one', '', 1600);
   }
 });
 addEventListener('keyup', (e) => {
