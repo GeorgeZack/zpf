@@ -8,13 +8,12 @@
 <script type="importmap">
 {
   "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    "three": "./vendor/three.module.min.js"
   }
 }
 </script>
 <script>
-  // If the Three.js CDN can't be reached, say so instead of a black screen.
+  // If Three.js fails to load from the local vendor file, say so instead of a black screen.
   window.__zpfTimer = setTimeout(() => {
     if (!window.__zpfReady) {
       const el = document.getElementById('loadError');
@@ -26,7 +25,6 @@
 <body>
 <div id="app"></div>
 
-<div id="vignette"></div>
 <div id="damageFlash"></div>
 
 <div id="crosshair"><span class="ch-dot"></span></div>
@@ -88,8 +86,8 @@
 <div id="loadError">
   <div class="panel">
     <h1>Still loading…</h1>
-    <p>This demo loads Three.js from the jsDelivr CDN (pinned: three@0.160.0).<br>
-    Check your connection, or serve it somewhere with internet access.</p>
+    <p>Three.js should be loading from the bundled <code>vendor/three.module.min.js</code> (three@0.160.0).<br>
+    Make sure the <code>vendor/</code> folder is served next to <code>index.html</code> and check the browser console.</p>
   </div>
 </div>
 

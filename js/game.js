@@ -231,25 +231,6 @@ function setCollisionDebug(on) {
 }
 
 
-// drifting dust motes over the square
-let dust;
-{
-  const n = 170;
-  const pos = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) {
-    pos[i * 3] = (rand() - 0.5) * 36;
-    pos[i * 3 + 1] = 0.3 + rand() * 3.2;
-    pos[i * 3 + 2] = (rand() - 0.5) * 24;
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  dust = new THREE.Points(g, new THREE.PointsMaterial({
-    color: 0xffcf99, size: 0.05, map: dotTexture(), transparent: true, opacity: 0.35, depthWrite: false, alphaTest: 0.02,
-  }));
-  dust.frustumCulled = false;
-  scene.add(dust);
-}
-
 // ---------------------------------------------------------------- particles (blood, dust, embers)
 function dotTexture() {
   const c = document.createElement('canvas'); c.width = c.height = 32;
@@ -2202,7 +2183,6 @@ function animate() {
     damageFlash.style.opacity = '0';
   }
 
-  dust.rotation.y = elapsed * 0.006;
   drawMinimap();
   renderer.render(scene, camera);
 }

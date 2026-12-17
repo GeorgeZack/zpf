@@ -20,14 +20,6 @@ html, body {
 
 #app canvas { cursor: crosshair; }
 
-/* permanent soft vignette for that dusk mood */
-#vignette {
-  position: absolute; inset: 0;
-  pointer-events: none;
-  background: radial-gradient(ellipse at center, transparent 52%, rgba(8, 4, 14, 0.55) 100%);
-  z-index: 3;
-}
-
 #damageFlash {
   position: absolute; inset: 0;
   pointer-events: none;
