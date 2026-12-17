@@ -1,11 +1,11 @@
 # ZPF — Zombie Power Fantasy
 
-A tiny Doom-flavoured first-person brawler-in-the-making: **2D sprite characters
-shambling through a real 3D medieval village**, built with
-[Three.js](https://threejs.org) (WebGL2). No build step, no assets — every
-texture and sprite is drawn procedurally in code at startup.
+A tiny Doom-flavoured first-person parkour brawler-in-the-making: **2D sprite
+characters shambling through a real 3D medieval test village**, built with
+[Three.js](https://threejs.org) (WebGL2). No build step, no asset files —
+textures and sprites are drawn procedurally in code at startup.
 
-![The village square at dusk](docs/screenshot.png)
+![The village square in daylight](docs/screenshot.png)
 
 ## Run it
 
@@ -18,110 +18,175 @@ You need a local HTTP server (ES modules + pointer lock don't work from
 # then open http://localhost:8000/
 ```
 
-Add `?demo=1` to the URL for an autopilot scene (camera drifts, the demo
-throws hands when zombies wander up) — good for a quick look without clicking
-anything, or for screenshots.
+Add `?demo=1` for an autopilot scene (camera drifts, fists swing at wandering
+zombies) — handy for screenshots or a quick look.
 
 ## Controls
 
-| Input            | Action                              |
-|------------------|-------------------------------------|
+| Input | Action |
+|-------|--------|
 | `W A S D` / arrows | move (mouse-look with pointer lock) |
-| Mouse            | look around                         |
-| `Space`          | jump / wall-jump (buffered, coyote-time) |
-| Hold right-click / `G` | grapple: latch to a building, swing & reel in, release to fly |
-| Jump at a purple wall (heading into it) | grab holds & climb — the only way to start climbing |
-| Click / `F`      | punch (hold click to keep swinging) |
-| `E`              | kick — less damage, big knockback   |
-| `Shift`          | sprint (with a little FOV kick)     |
-| `M`              | toggle minimap                      |
-| `R`              | reset                               |
-| `Esc`            | pause / release mouse               |
+| Mouse | look around |
+| `Space` | jump / wall-jump — jump is also what starts every grab |
+| Hold right-click / `G` | grappling hook (reel in, swing, release to fly) |
+| Click / `F` / `E` | punch / kick |
+| `Shift` | sprint |
+| `M` / `R` / `Esc` | minimap / reset / pause |
+| `B` | toggle collision wireframes (debug) |
+| `T` | toggle third-person debug camera (`Esc`-friendly; wheel zooms) |
 
-**Touch devices** (auto-detected, no pointer lock needed): left virtual
-stick to move (push it fully to sprint), drag anywhere else to look,
-on-screen `JUMP` / `HOOK` / `PUNCH` buttons, and a pause button top-left.
-Tap the menu to start. Portrait screens get a wider FOV and smaller
-fists; render scale/shadows are reduced to keep phones smooth. Climbing
-is initiated by the jump button: stick into a purple-marked wall and
-tap `JUMP` to grab the holds (walking into a wall never snags you).
-Once hanging, a neutral stick climbs the face hand-over-hand (sideways
-stick shimmies, stick down drops, `JUMP` leaps).
+**Traversal — purple means usable.** Jump into a purple-marked surface heading
+toward it to catch it; running or falling past never snags you.
+
+- **Walls / buildings / church tower:** jump at the handholds, hang, shimmy
+  sideways along walls and around corners, push toward the wall to climb
+  hand-over-hand, push away to drop, `Space` to leap to the next ledge.
+- **Market stalls / lamp posts / flag poles:** same jump-grab; each is a
+  climbable target (stall awnings top out at 2.45 m, lamp posts at 3.0 m).
+- **Zip line ropes (purple, strung between roof posts):** jump near a rope to
+  catch it and slide downhill; `Space` lets go mid-line. Arriving at the lower
+  post drops you onto the roof below.
+- **Flags (colored banner + purple update rungs):** jump at the flag *cloth* to
+  catch it — the cloth wraps around the pole toward you and you swing as a
+  pendulum. Steer with WASD, `Space` to fly off with a boost. The pole itself
+  is climbable too.
+- **Low props** (barrels, crates, sacks, hay, tables, gravestones, well rim,
+  cart, fences): solid and jump-on-able; they block walking instead of being
+  ghosted through.
+
+**Touch devices** (auto-detected): left stick moves (full tilt = sprint), drag
+anywhere else to look, `JUMP` / `HOOK` / `PUNCH` buttons and a pause button.
+Climbing is initiated by `JUMP`: stick into a purple surface and tap `JUMP` to
+grab. On a ledge, a neutral stick climbs, sideways shimmies, down drops and
+`JUMP` leaps. Zip lines and flags work the same — tap `JUMP` to catch, tap
+again to let go.
+
+## Debug tools
+
+![Third-person debug camera with collision wireframes, player capsule and collider cylinder](docs/debug.png)
+
+- **`B` / `?boxes=1`** — toggles collision wireframes drawn on top of the world:
+  - **green boxes** = rectangular colliders (buildings, walls, poles, gate...)
+  - **magenta cylinders** = circular colliders (stalls, barrels, crates, well...)
+  - **gold outlines** = walkable roof-slope collision surfaces
+- **`T` / `?tp=1`** — third-person debug camera. Shows a translucent player body
+  with a gold facing nose and the player's collision cylinder (radius `0.34`,
+  height `1.62`) as a green wireframe. Camera pulls in automatically when
+  blocked by colliders/roofs; mouse wheel zooms 2.2–9 m. Fists hide in this view.
+- **From the console** (`window.__zpf`):
+  - `setCollisionDebug(true)`, `toggleCollisionDebug()`
+  - `setThirdPerson(true)`, `setThirdPersonDistance(6)`
+  - `debugState()`, `physics()`, `catalog`, `instances`, `ziplines`, `flags`
+  - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
+
+## Catalog & hand-authored map
+
+The world is no longer hard-coded in one builder — it is **prefabs + a map
+file**:
+
+- **`js/prefabs.js`** — the catalog tree. Every placeable thing is a leaf here
+  with an `id`, human label, default options and builder. The same tree is
+  returned by `world.catalog` and exposed at `window.__zpf.catalog`:
+
+```
+buildings
+  house
+    timber        buildings.house.timber     defaults: w 8, d 6, h 3.9, roofH 1.7
+    stone         buildings.house.stone      defaults: w 8, d 6, h 3.5, roofH 1.5
+    wood          buildings.house.wood       defaults: w 6, d 5, h 3.1, roofH 1.3
+    stone2        buildings.house.stone2     defaults: w 8, d 5, h 3.6, roofH 1.6
+  church
+    nave          buildings.church.nave      defaults: w 7, d 5, h 6,   roofH 2.2
+    tower         buildings.church.tower     defaults: w 1.9, d 1.9, h 8.2
+  tavern          buildings.tavern           defaults: w 8, d 6, h 4.1, roofH 1.8
+structures
+  fortification
+    wall          structures.fortification.wall   defaults: len 10, h 2.3, axis 'x'
+    gate          structures.fortification.gate   (posts + walk-under lintel)
+  market
+    well          structures.market.well
+    stall         structures.market.stall       defaults: ry 0, tone 'red' | 'green'
+    cart          structures.market.cart        defaults: ry -0.55
+    table         structures.market.table       defaults: ry 0
+  yard
+    fence         structures.yard.fence           options: x1, z1, x2, z2
+    gravestone    structures.yard.gravestone
+  poles
+    lampPost      structures.poles.lampPost       climbable 3.0 m pole
+props
+  barrel          props.barrel                 options: s
+  crate           props.crate                  options: s, ry
+  sack            props.sack
+  hayBale         props.hayBale                options: ry
+traversal
+  zipline         traversal.zipline            options: from [x,y,z], to [x,y,z]
+  flag            traversal.flag               options: poleH, color, baseY?, ry
+pickups
+  herb            pickups.herb                 options: x, z
+```
+
+- **`js/map.js`** — the hand-editable layout: `MAP.objects` is just a list of
+  `{ prefab, ...options }` entries plus `playerSpawn`, `zombieSpawns`, `bounds`.
+  To add a building, copy a line and change `x`/`z` (e.g.
+  `{ prefab: 'buildings.house.stone', x: 24, z: 10, w: 8, d: 6, h: 3.5, roofH: 1.5 }`).
+  - Buildings are axis-aligned boxes; `w/d` are x/z footprint and `ry` is only
+    meaningful for circular props/stalls/flags (their collider is a circle).
+  - Objects build in category order (buildings → structures → props → traversal
+    → pickups), so flags/ziplines placed on roofs find the roof height
+    automatically even if listed later. A flag's `baseY` can be omitted to rest
+    on whatever is underneath it (roof/tower/ground).
+  - Each placed object becomes an instance group in the scene graph under
+    `World → <category> → <prefab id>`; `window.__zpf.instances` lists them.
+
+- **`js/world.js`** — small builder: creates category roots, instantiates the
+  map from the catalog, registers colliders / roof profiles / grapple solids /
+  traversal data, and adds the ground planes.
+
+Everything in the world is interactive now: buildings and the church tower are
+climbable with purple handholds and walkable roofs, city walls and gate posts
+can be climbed, stalls/lamp posts/flag poles are climb-grab targets, crates,
+barrels, sacks, hay, tables, gravestones, cart, well and fences are solid
+standable props, zip lines are rideable, flags swing, and herbs on roofs heal
++30 HP (respawn each wave). There are no purely decorative windows, doors,
+chimneys, torches, trees or scenery left in the test area.
 
 ## What's in the demo
 
-- **Smooth movement** — acceleration/friction velocity model with per-axis
-  collision (circle-vs-AABB plus prop circles), head-bob, strafe lean,
-  look-lag fist sway, sprint FOV kick.
-- **Parkour & grappling** — gravity, jumping with coyote-time and input
-  buffering, wall-runs (gravity mostly ignored, camera tilts, `Space`
-  wall-jumps you off), a grappling hook (raycast latch to walls/ridges/
-  rooftops: pendulums, reel-in climbing, release-to-fly momentum), and
-  ledge climbing onto roofs, the perimeter wall and stall awnings. Roof
-  slopes are walkable surfaces. Healing herbs (+30 HP) grow on rooftops,
-  rewarding the high road.
-- **Ledge hanging (Black-Masses-style)** — jump at a ledge and you *grab*
-  it and hang: shimmy sideways along the wall (around corners) at a
-  deliberate pace, push toward the wall to climb up, push away to drop,
-  or leap to the next ledge. Grabbing is only ever initiated by a jump
-  action (Space / JUMP) — walking, running or falling past a wall never
-  starts a climb. Movement overall is tuned slower and more methodical
-  than a pure arcade parkour game. Every building is climbable this way
-  — jump-grab a facade, hang, shimmy, climb (or grapple up, then jump at
-  the holds) — including the church tower (roof → tower face → top). Purple handhold trails and ledge
-  strips mark the routes; buildings are plain untextured volumes in a
-  daytime skybox test area focused on movement.
-- **Sprite zombies** — billboarded 2D canvas sprites with idle/shamble,
-  pain-flash and squash-then-corpse death animations, three palette
-  variants, knockback, separation steering, and ambient groans. For now
-  they're *passive* — set dressing and punch/kick targets that shamble
-  around their home patch. No chasing, no attacks (the AI returns later).
-- **Fists** — Doom-style sprite viewmodel (alternating left/right punches,
-  wind-up/extend/recover easing), plus an `E` kick with huge knockback;
-  blood bursts on connect, dust puffs when you punch architecture,
-  hitmarkers, and a small heal-on-kill so it stays a power fantasy.
-- **The village** — a stripped movement test area: plain box houses with
-  gabled roofs, church with tower, tavern block, market stalls, well
-  (just the base), cart, crates/barrels/sacks/hay, tavern tables,
-  churchyard fence with plain slab gravestones, and the perimeter wall
-  with gate. Only geometry you can collide with, stand on, hang from, or
-  grapple — no decorative clutter, windows, or dressing.
-- **Waves** — punch/kick every target down and the next, slightly larger
-  batch shambles in.
-- **Procedural everything** — timber-frame plaster, stone, wood planks,
-  shingles, cobbles, stained glass, the moon: all painted on `<canvas>` at
-  boot with a seeded RNG, so the village is identical every load.
-- **Sound** — a tiny WebAudio synth (whooshes, flesh thuds, groans,
-  footsteps, wave horns). No audio files.
+- **Smooth movement** — velocity acceleration/friction, per-axis collision,
+  head-bob, strafe lean, look-lag fist sway, sprint FOV kick.
+- **Parkour** — gravity, buffered jumps with coyote-time, wall-running and
+  wall-jumps, ledge hanging/shimmying/climbing, a grapple hook with pendulums
+  and reel-in, zip lines and swingable flags.
+- **Sprite zombies** — billboarded procedural canvas sprites with shambling,
+  pain flash and squash death; passive for now (punch/kick targets, ambient
+  groans) until the AI returns.
+- **Fists and kick** — procedural sprite viewmodel punches plus kick with big
+  knockback, blood/dust particles, hitmarkers, heal-on-kill.
+- **Waves** — clear the targets and a slightly larger group shambles in.
+- **Sound** — tiny WebAudio synth SFX, no audio files.
 
 ## Layout
 
 ```
 index.html          page shell, HUD DOM, import map (three@0.160.0 CDN)
-css/style.css       HUD / overlay / crosshair styling
-js/game.js          renderer, player controller, zombies, combat, waves, loop
-js/world.js         village construction (buildings, props, lights, colliders)
-js/textures.js      procedural canvas textures (walls, roofs, ground, doors…)
-js/sprites.js       procedural zombie frames, corpse, fists, flames, trees…
+css/style.css       HUD / overlay / crosshair / touch controls
+js/game.js          renderer, controller, climbing/grapple/traversal, combat, debug tools
+js/prefabs.js       prefab catalog tree + builders (the object library)
+js/map.js           hand-authored map layout (objects list, spawns, bounds)
+js/world.js         map builder: instantiates catalog, registers colliders & traversal
+js/textures.js      procedural canvas textures (ground, grass, wood, moon...)
+js/sprites.js       procedural zombie frames, corpse, fists, flames...
 js/audio.js         WebAudio synth SFX
-run.sh              python3 -m http.server 8317 (or your port of choice)
+run.sh              python3 -m http.server 8317 (loopback)
 ```
 
 ## Hacking notes / next steps
 
-Ideas waiting in the wings, roughly in order of fun-per-effort:
-
-- Weapons beyond fists (a woodcutter's axe is right there in the village).
-- Chargeable heavy punch; block/parry zombie lunges.
-- A couple more enemy types reusing the sprite pipeline (fast "runner",
-  fat brute, headless monk…).
-- Day/night cycle and weather; crows.
-- Interiors for the tavern/church (the buildings are solid boxes for now,
-  so this needs hollow wall construction).
-- Save high-wave/best-kills to `localStorage`.
-
-`window.__zpf` is exposed for poking at state from the devtools console
-(scene, camera, player, zombies, `tryPunch()`, `resetGame()`).
+- Copy prefab ids from `window.__zpf.catalog` into `js/map.js` to expand the
+  map; add new prefabs as leaves in the catalog tree under the right category.
+- Weapons beyond fists; hostile zombie AI returns (keep roofs as escape routes).
+- Interiors for tavern/church (buildings are solid boxes for now).
+- Day/night cycle and weather; save high scores to `localStorage`.
 
 ## License
 

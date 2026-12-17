@@ -1,0 +1,123 @@
+// ZPF hand-authored map layout.
+//
+// Every entry is { prefab: '<category>.<...>', ...options }. Prefab ids are
+// listed in the catalog tree in prefabs.js (and at runtime via
+// window.__zpf.catalog). To grow the map: copy an entry, change x/z (add ry
+// for circular props/stalls/flags), and add options shown in the catalog
+// defaults or README. Buildings are axis-aligned; positions are in metres,
+// y=0 is ground level.
+//
+// Objects are built in category order (buildings -> structures -> props ->
+// traversal -> pickups), so a flag or zipline placed on a roof automatically
+// finds that roof's height even if it sits further down this list.
+
+export const MAP = {
+  name: 'Zombie Power Fantasy village',
+
+  bounds: { minX: -30, maxX: 30, minZ: -24, maxZ: 34 },
+  playerSpawn: { x: 0, z: 9.8, yaw: 0 },
+
+  objects: [
+    // ============================================================ BUILDINGS
+    // -- houses (timber / stone / wood / stone2) ----------------------------
+    { prefab: 'buildings.house.timber', x: -13, z: -8, w: 8, d: 6, h: 3.9, roofH: 1.7 },
+    { prefab: 'buildings.house.stone', x: 13, z: -8, w: 8, d: 6, h: 3.5, roofH: 1.5 },
+    { prefab: 'buildings.church.nave', x: -0.5, z: -9.5, w: 7, d: 5, h: 6, roofH: 2.2 },
+    { prefab: 'buildings.church.tower', x: 2.3, z: -7.4, w: 1.9, d: 1.9, h: 8.2 },
+    { prefab: 'buildings.house.wood', x: -14.5, z: 1.5, w: 6, d: 5, h: 3.1, roofH: 1.3 },
+    { prefab: 'buildings.tavern', x: 13.5, z: 0.5, w: 8, d: 6, h: 4.1, roofH: 1.8 },
+    { prefab: 'buildings.house.stone2', x: -13, z: 8.5, w: 8, d: 5, h: 3.6, roofH: 1.6 },
+    { prefab: 'buildings.house.wood', x: 13, z: 8.5, w: 8, d: 5, h: 3.3, roofH: 1.4 },
+    { prefab: 'buildings.house.wood', x: -5.5, z: -4, w: 4.5, d: 4, h: 2.7, roofH: 1.1 },
+    { prefab: 'buildings.house.stone', x: 5, z: 9.8, w: 5, d: 4, h: 3.0, roofH: 1.2 },
+
+    // ============================================================ STRUCTURES
+    // -- perimeter wall + gate -----------------------------------------------
+    { prefab: 'structures.fortification.wall', x: 0, z: -13, len: 40, axis: 'x' },
+    { prefab: 'structures.fortification.wall', x: -10.9, z: 13, len: 17.8, axis: 'x' },
+    { prefab: 'structures.fortification.wall', x: 10.9, z: 13, len: 17.8, axis: 'x' },
+    { prefab: 'structures.fortification.wall', x: -19.7, z: 0, len: 26, axis: 'z' },
+    { prefab: 'structures.fortification.wall', x: 19.7, z: 0, len: 26, axis: 'z' },
+    { prefab: 'structures.fortification.gate', x: 0, z: 13 },
+
+    // -- market square -------------------------------------------------------
+    { prefab: 'structures.market.well', x: 0, z: 1 },
+    { prefab: 'structures.market.stall', x: -5.2, z: -1.8, ry: Math.PI * 0.78, tone: 'red' },
+    { prefab: 'structures.market.stall', x: 5.2, z: -1.8, ry: -Math.PI * 0.78, tone: 'green' },
+    { prefab: 'structures.market.stall', x: -5.2, z: 4.2, ry: Math.PI * 0.22, tone: 'green' },
+    { prefab: 'structures.market.stall', x: 5.2, z: 4.2, ry: -Math.PI * 0.22, tone: 'red' },
+    { prefab: 'structures.market.cart', x: 8.2, z: 4.6, ry: -0.55 },
+    { prefab: 'structures.market.table', x: 8.6, z: -1.2, ry: 0.15 },
+    { prefab: 'structures.market.table', x: 8.6, z: 2.2, ry: 0.15 },
+
+    // -- churchyard fence + gravestones --------------------------------------
+    { prefab: 'structures.yard.fence', x1: -9.2, z1: -12.2, x2: -4.2, z2: -12.2 },
+    { prefab: 'structures.yard.fence', x1: -9.2, z1: -12.2, x2: -9.2, z2: -7.2 },
+    { prefab: 'structures.yard.fence', x1: -4.2, z1: -12.2, x2: -4.2, z2: -8.8 },
+    { prefab: 'structures.yard.fence', x1: -9.2, z1: -7.2, x2: -6.0, z2: -7.2 },
+    { prefab: 'structures.yard.gravestone', x: -8.4, z: -11.2 },
+    { prefab: 'structures.yard.gravestone', x: -7.2, z: -11.4 },
+    { prefab: 'structures.yard.gravestone', x: -6.0, z: -11.1 },
+    { prefab: 'structures.yard.gravestone', x: -4.9, z: -11.4 },
+    { prefab: 'structures.yard.gravestone', x: -8.2, z: -9.6 },
+    { prefab: 'structures.yard.gravestone', x: -6.8, z: -9.8 },
+    { prefab: 'structures.yard.gravestone', x: -5.4, z: -9.5 },
+    { prefab: 'structures.yard.gravestone', x: -8.5, z: -8.2 },
+    { prefab: 'structures.yard.gravestone', x: -5.9, z: -8.4 },
+
+    // -- lamp posts (climbable poles) ----------------------------------------
+    { prefab: 'structures.poles.lampPost', x: -8.9, z: -1.5 },
+    { prefab: 'structures.poles.lampPost', x: 7.4, z: -3.6 },
+    { prefab: 'structures.poles.lampPost', x: -8.0, z: 7.0 },
+    { prefab: 'structures.poles.lampPost', x: 7.5, z: 7.2 },
+
+    // ============================================================ PROPS
+    { prefab: 'props.barrel', x: -8.6, z: -4.6, s: 1.0 },
+    { prefab: 'props.barrel', x: -8.0, z: -4.2, s: 0.95 },
+    { prefab: 'props.crate', x: -8.8, z: -3.8, s: 0.8, ry: 0.4 },
+    { prefab: 'props.barrel', x: 8.7, z: -4.4, s: 1.0 },
+    { prefab: 'props.sack', x: 8.1, z: -4.8 },
+    { prefab: 'props.crate', x: 8.9, z: 5.6, s: 0.85, ry: 0.3 },
+    { prefab: 'props.barrel', x: -9.4, z: 5.4, s: 1.05 },
+    { prefab: 'props.barrel', x: -9.0, z: 6.1, s: 0.95 },
+    { prefab: 'props.crate', x: -9.2, z: 4.7, s: 0.75, ry: 0.6 },
+    { prefab: 'props.crate', x: 2.2, z: -6.2, s: 0.8, ry: 0.2 },
+    { prefab: 'props.barrel', x: 2.7, z: -6.4, s: 1.0 },
+    { prefab: 'props.sack', x: -2.4, z: -6.3 },
+    { prefab: 'props.hayBale', x: -7.5, z: 10.8, ry: 0.4 },
+    { prefab: 'props.hayBale', x: 8.4, z: 10.6, ry: 1.1 },
+    { prefab: 'props.barrel', x: -17.8, z: 4.8, s: 1.0 },
+    { prefab: 'props.crate', x: 18.0, z: -4.6, s: 0.8, ry: 0.5 },
+    { prefab: 'props.barrel', x: 17.8, z: 5.2, s: 1.0 },
+    { prefab: 'props.sack', x: -3.4, z: 11.4 },
+    { prefab: 'props.crate', x: 3.8, z: 11.2, s: 0.78, ry: 0.25 },
+
+    // ============================================================ TRAVERSAL
+    // -- zip lines: taut purple ropes strung between two roof posts. Jump near
+    //    one (Space / JUMP) to catch it and zip downhill; jump again to let go.
+    { prefab: 'traversal.zipline', from: [-9.15, 7.3, -8.0], to: [-11.8, 6.05, 1.5] },
+    { prefab: 'traversal.zipline', from: [9.2, 6.7, -8.0], to: [9.7, 7.6, 0.5] },
+
+    // -- flags: a climbable pole with a banner. Jump at the banner cloth to
+    //    catch it, wrap around the pole and swing; jump again to fly off.
+    //    baseY is optional — omitted means "rest on whatever is underneath".
+    { prefab: 'traversal.flag', x: -3.2, z: 1.0, poleH: 4.8, color: 0xc23b32 },
+    { prefab: 'traversal.flag', x: 3.0, z: -8.1, poleH: 4.6, color: 0xd9b44a },
+
+    // ============================================================ PICKUPS
+    { prefab: 'pickups.herb', x: -13, z: -6.6 },   // NW timber roof slope
+    { prefab: 'pickups.herb', x: -0.5, z: -8.1 },  // church roof slope
+    { prefab: 'pickups.herb', x: 13.5, z: 1.9 },   // tavern roof slope
+    { prefab: 'pickups.herb', x: -5.5, z: -2.9 },  // shed roof slope
+    { prefab: 'pickups.herb', x: 0, z: 13 },       // gate lintel / wall top
+    { prefab: 'pickups.herb', x: 2.3, z: -7.4 },   // church tower top
+  ],
+
+  zombieSpawns: [
+    { x: -8.0, z: -6.6 }, { x: 8.0, z: -6.6 }, { x: 0.0, z: -5.2 },
+    { x: -18.2, z: 5.0 }, { x: 18.3, z: 6.2 }, { x: 18.3, z: -10.8 },
+    { x: -18.2, z: -11.8 }, { x: 0.0, z: 12.0 }, { x: -8.0, z: 11.4 },
+    { x: 8.6, z: 11.2 }, { x: -8.2, z: 0.5 }, { x: 8.2, z: 0.2 },
+    { x: -6.5, z: -9.2 }, { x: 0.0, z: 16.5 },
+  ],
+};

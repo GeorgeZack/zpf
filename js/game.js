@@ -6,6 +6,10 @@ import { Sfx } from './audio.js';
 
 const params = new URLSearchParams(location.search);
 const DEMO = params.has('demo') || params.has('autostart');
+// Debug tools: collision wireframes (B / ?boxes=1) and third-person camera (T / ?tp=1).
+let debugBoxes = params.get('boxes') === '1' || params.get('debug') === '1';
+let thirdPerson = params.get('tp') === '1' || params.get('thirdperson') === '1';
+let thirdPersonDist = 4.8;
 // Touch UI mode: coarse-pointer devices (phones/tablets) get the virtual
 // joystick + buttons and skip pointer lock entirely; anything that receives
 // a touch also switches into it (touchscreen laptops included).
@@ -80,6 +84,152 @@ scene.add(moonFill);
 // ---------------------------------------------------------------- world
 const world = buildVillage(scene);
 const sfx = new Sfx();
+
+// ---------------------------------------------------------------- debug tools
+// Collision wireframes: green = rect colliders, magenta = circular colliders,
+// gold = walkable roof collision surfaces. Drawn on top (no depth test) so they
+// can be inspected from inside/outside geometry.
+const debugGroup = new THREE.Group();
+debugGroup.name = 'DebugColliders';
+debugGroup.visible = debugBoxes;
+scene.add(debugGroup);
+{
+  const mkLineMat = (color, opacity = 0.85) => new THREE.LineBasicMaterial({
+    color, transparent: true, opacity, depthTest: false, depthWrite: false,
+  });
+  const rectMat = mkLineMat(0x00e5a8);
+  const circleMat = mkLineMat(0xff5ad0);
+  const roofMat = mkLineMat(0xffd24a, 0.75);
+  const addEdges = (geo, mat, x, y, z) => {
+    const ls = new THREE.LineSegments(new THREE.EdgesGeometry(geo), mat);
+    ls.position.set(x, y, z);
+    ls.renderOrder = 30;
+    debugGroup.add(ls);
+  };
+  for (const c of world.colliders) {
+    const top = Number.isFinite(c.topY) ? c.topY : 8;
+    const minY = c.minY || 0;
+    const h = Math.max(0.05, top - minY);
+    addEdges(new THREE.BoxGeometry(c.maxX - c.minX, h, c.maxZ - c.minZ), rectMat,
+      (c.minX + c.maxX) / 2, minY + h / 2, (c.minZ + c.maxZ) / 2);
+  }
+  for (const c of world.circles) {
+    const top = Number.isFinite(c.topY) ? c.topY : 8;
+    const ls = new THREE.LineSegments(new THREE.WireframeGeometry(new THREE.CylinderGeometry(c.r, c.r, top, 12, 1, false)), circleMat);
+    ls.position.set(c.x, top / 2, c.z);
+    ls.renderOrder = 30;
+    debugGroup.add(ls);
+  }
+  // Walkable roof slopes + wall tops from building profiles (gold outlines).
+  const rp = [];
+  for (const pr of world.buildingProfiles) {
+    const hw = pr.w / 2, hd = pr.d / 2, x = pr.x, z = pr.z;
+    const e = pr.wallH, r = pr.wallH + pr.roofH;
+    const c1 = [x - hw, z - hd], c2 = [x + hw, z - hd], c3 = [x + hw, z + hd], c4 = [x - hw, z + hd];
+    const r1 = [x - hw, z], r2 = [x + hw, z];
+    // eaves rectangle
+    rp.push(c1[0], e, c1[1], c2[0], e, c2[1], c2[0], e, c2[1], c3[0], e, c3[1]);
+    rp.push(c3[0], e, c3[1], c4[0], e, c4[1], c4[0], e, c4[1], c1[0], e, c1[1]);
+    // ridge + slope edges
+    rp.push(r1[0], r, r1[1], r2[0], r, r2[1]);
+    rp.push(c1[0], e, c1[1], r1[0], r, r1[1], r1[0], r, r1[1], c4[0], e, c4[1]);
+    rp.push(c2[0], e, c2[1], r2[0], r, r2[1], r2[0], r, r2[1], c3[0], e, c3[1]);
+  }
+  const roofGeo = new THREE.BufferGeometry();
+  roofGeo.setAttribute('position', new THREE.Float32BufferAttribute(rp, 3));
+  const roofLines = new THREE.LineSegments(roofGeo, roofMat);
+  roofLines.renderOrder = 30;
+  debugGroup.add(roofLines);
+}
+
+// Third-person debug avatar: translucent body + gold facing nose + the
+// player's collision cylinder (radius 0.34, height 1.62) as a wireframe.
+const playerRig = new THREE.Group();
+playerRig.name = 'PlayerDebugAvatar';
+playerRig.visible = thirdPerson;
+scene.add(playerRig);
+{
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x3fd6b0, roughness: 0.6, transparent: true, opacity: 0.55, depthWrite: false });
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 1.0, 4, 12), bodyMat);
+  body.position.y = 0.92; body.castShadow = true; playerRig.add(body);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 12, 10), bodyMat);
+  head.position.y = 1.52; head.castShadow = true; playerRig.add(head);
+  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.36, 8), new THREE.MeshStandardMaterial({ color: 0xffd24a, emissive: 0x554400, roughness: 0.5 }));
+  nose.rotation.x = -Math.PI / 2; nose.position.set(0, 1.22, -0.46); playerRig.add(nose);
+  const colWire = new THREE.LineSegments(
+    new THREE.WireframeGeometry(new THREE.CylinderGeometry(0.34, 0.34, 1.62, 12, 1, false)),
+    new THREE.LineBasicMaterial({ color: 0x00e5a8, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false }),
+  );
+  colWire.position.y = 0.81; colWire.renderOrder = 31; playerRig.add(colWire);
+}
+
+const _tpTarget = new THREE.Vector3();
+function pointBlockedForCamera(x, y, z, pad = 0.18) {
+  if (y < 0.22) return true; // below ground
+  for (const c of world.colliders) {
+    if (x > c.minX - pad && x < c.maxX + pad && z > c.minZ - pad && z < c.maxZ + pad) {
+      const top = Number.isFinite(c.topY) ? c.topY : 8;
+      const minY = c.minY || 0;
+      if (y > minY - pad && y < top + pad) return true;
+    }
+  }
+  for (const c of world.circles) {
+    const top = Number.isFinite(c.topY) ? c.topY : 8;
+    if (y > -pad && y < top + pad) {
+      const dx = x - c.x, dz = z - c.z;
+      if (dx * dx + dz * dz < (c.r + pad) * (c.r + pad)) return true;
+    }
+  }
+  for (const pr of world.buildingProfiles) {
+    if (Math.abs(x - pr.x) < pr.w / 2 + pad && Math.abs(z - pr.z) < pr.d / 2 + pad) {
+      const t = Math.max(0, 1 - Math.abs(z - pr.z) / (pr.d / 2));
+      const roofTop = pr.wallH + pr.roofH * t;
+      if (y > pr.wallH - pad && y < roofTop + pad) return true;
+    }
+  }
+  return false;
+}
+
+function updateThirdPersonCamera(dt) {
+  const f = eyeDir();
+  _tpTarget.set(player.pos.x, player.pos.y + 1.5, player.pos.z);
+  const ox = -f.x * thirdPersonDist, oy = -f.y * thirdPersonDist, oz = -f.z * thirdPersonDist;
+  let t = 1;
+  const steps = 18;
+  for (let i = 1; i <= steps; i++) {
+    const k = i / steps;
+    if (pointBlockedForCamera(_tpTarget.x + ox * k, _tpTarget.y + oy * k, _tpTarget.z + oz * k, 0.18)) {
+      t = (i - 1) / steps;
+      break;
+    }
+  }
+  t = Math.max(0.06, t * 0.94);
+  camera.position.set(_tpTarget.x + ox * t, _tpTarget.y + oy * t, _tpTarget.z + oz * t);
+  camera.lookAt(_tpTarget);
+  void dt;
+}
+
+function updatePlayerRig() {
+  playerRig.visible = thirdPerson;
+  if (!thirdPerson) return;
+  playerRig.position.copy(player.pos);
+  playerRig.rotation.y = player.yaw;
+}
+
+function setThirdPerson(on) {
+  thirdPerson = !!on;
+  playerRig.visible = thirdPerson;
+  fistL.group.visible = !thirdPerson;
+  fistR.group.visible = !thirdPerson;
+  if (mode === 'playing') showToast(thirdPerson ? 'Third-person debug' : 'First-person', '', 1200);
+}
+
+function setCollisionDebug(on) {
+  debugBoxes = !!on;
+  debugGroup.visible = debugBoxes;
+  if (mode === 'playing') showToast('Collision wireframes', debugBoxes ? 'ON' : 'OFF', 1400);
+}
+
 
 // drifting dust motes over the square
 let dust;
@@ -203,7 +353,7 @@ const mctx = minimapCanvas.getContext('2d');
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at a purple wall</b> grab &amp; climb · on a ledge: neutral stick climbs, sideways shimmies, down drops, JUMP leaps</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at anything purple</b> grab &amp; climb — walls, stalls, poles, ropes (zip line) · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
 }
 
 let toastTimer = null;
@@ -248,6 +398,13 @@ const wallRun = { active: false, nx: 0, nz: 0, cool: 0, dustT: 0, rollTarget: 0 
 let wallRunRoll = 0;
 let hang = null, hangCooldownT = 0, hangCooldownRect = null;
 let climbArmed = false; // only a jump action arms ledge-grabbing — never plain running/falling
+// Traversal routes from the map prefabs (ziplines + swingable flags).
+const ziplines = world.ziplines || [];
+const flags = world.flags || [];
+let zipRide = null;                          // { line, s, v }
+let flagSwing = null;                        // { flag, anchor, L }
+let flagCooldownT = 0, flagCooldownObj = null;
+const ZIP_OFFSET = 1.45, ZIP_CATCH = 1.2, FLAG_CATCH = 1.1;
 let grappleKey = false;
 const grapple = {
   active: false, held: false, anchor: new THREE.Vector3(), visualPoint: new THREE.Vector3(),
@@ -316,15 +473,21 @@ function groundHeightAt(x, z, feetY = Infinity) {
   return g;
 }
 
-// Ledges tall enough to mantle (building eaves, perimeter walls, gate) — not fences/crates
-const climbRects = colliders.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6);
+// Climb targets: any tall enough collider — boxes (buildings, walls, poles)
+// and circles (market stalls, lamp posts). Hang + shimmy works around both.
+const climbTargets = [
+  ...colliders.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6)
+    .map(c => ({ kind: 'rect', topY: c.topY, minY: c.minY || 0, minX: c.minX, maxX: c.maxX, minZ: c.minZ, maxZ: c.maxZ })),
+  ...circles.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6)
+    .map(c => ({ kind: 'circle', topY: c.topY, cx: c.x, cz: c.z, r: c.r })),
+];
 
 // Player horizontal move with vertical awareness: obstacles block you only if
 // their top is above a step-up allowance; stepping onto crates/fences and
 // walking up roof slopes just works, walls and houses still stop you cold.
 function collideMove3(pos, radius, dx, dz) {
   const feet = pos.y;
-  const stepUp = onGround ? 1.05 : 0.55;
+  const stepUp = 0.55;
   if (dx !== 0) {
     pos.x += dx;
     const candG = groundHeightAt(pos.x, pos.z, feet);
@@ -412,6 +575,7 @@ const angleDiff = (a, b) => {
 const solids3d = world.solids3d || [];
 const _eye = new THREE.Vector3(), _dir = new THREE.Vector3(), _body = new THREE.Vector3();
 const _to = new THREE.Vector3(), _hv = new THREE.Vector3(), _upv = new THREE.Vector3(0, 1, 0), _corr = new THREE.Vector3();
+const _anchor = new THREE.Vector3(), _clothPos = new THREE.Vector3(), _rvec = new THREE.Vector3();
 
 function eyeDir() {
   const cp = Math.cos(player.pitch);
@@ -537,6 +701,12 @@ function updateGrappleVisual(dt) {
 // the grapple) -> scramble up onto the roof/wall.
 // Perimeter parameterization so you can hang and shimmy around corners.
 function perimeterPoint(rect, s) {
+  if (rect.kind === 'circle') {
+    const r = rect.r, P = 2 * Math.PI * r;
+    const theta = ((s % P) + P) % P / r;
+    const c = Math.cos(theta), sn = Math.sin(theta);
+    return { x: rect.cx + c * r, z: rect.cz + sn * r, nx: c, nz: sn, tx: -sn, tz: c };
+  }
   const W = rect.maxX - rect.minX, D = rect.maxZ - rect.minZ, P = 2 * (W + D);
   let u = ((s % P) + P) % P;
   if (u < W) return { x: rect.minX + u, z: rect.minZ, nx: 0, nz: -1, tx: 1, tz: 0 };
@@ -545,6 +715,11 @@ function perimeterPoint(rect, s) {
   u -= W; return { x: rect.minX, z: rect.maxZ - u, nx: -1, nz: 0, tx: 0, tz: -1 };
 }
 function perimeterS(rect, px, pz) {
+  if (rect.kind === 'circle') {
+    let theta = Math.atan2(pz - rect.cz, px - rect.cx);
+    if (theta < 0) theta += Math.PI * 2;
+    return theta * rect.r;
+  }
   const W = rect.maxX - rect.minX, D = rect.maxZ - rect.minZ;
   const cands = [
     { s: px - rect.minX, d: Math.abs(pz - rect.minZ) },
@@ -561,25 +736,40 @@ function perimeterS(rect, px, pz) {
 function tryGrabLedge() {
   if (!climbArmed || hang || climb || climbCooldown > 0 || hangCooldownT > 0) return false;
   let best = null;
-  for (const c of climbRects) {
+  for (const c of climbTargets) {
     if (c === hangCooldownRect) continue;
-    const cx = THREE.MathUtils.clamp(player.pos.x, c.minX, c.maxX);
-    const cz = THREE.MathUtils.clamp(player.pos.z, c.minZ, c.maxZ);
-    const dx = player.pos.x - cx, dz = player.pos.z - cz;
-    const dist = Math.hypot(dx, dz);
-    if (dist < 0.05 || dist > (touchUI ? 0.85 : 0.62)) continue;
+    let bx, bz, dist, ix, iz;
+    if (c.kind === 'circle') {
+      const ddx = player.pos.x - c.cx, ddz = player.pos.z - c.cz;
+      const dc = Math.hypot(ddx, ddz);
+      if (dc < 0.01 || dc <= c.r) continue; // must approach a circle target from outside
+      const ux = ddx / dc, uz = ddz / dc;
+      bx = c.cx + ux * c.r; bz = c.cz + uz * c.r;
+      dist = dc - c.r;
+      if (dist > (touchUI ? 0.85 : 0.62)) continue;
+      ix = -ux; iz = -uz; // toward the surface
+    } else {
+      bx = THREE.MathUtils.clamp(player.pos.x, c.minX, c.maxX);
+      bz = THREE.MathUtils.clamp(player.pos.z, c.minZ, c.maxZ);
+      const dx = player.pos.x - bx, dz = player.pos.z - bz;
+      dist = Math.hypot(dx, dz);
+      if (dist < 0.05 || dist > (touchUI ? 0.85 : 0.62)) continue;
+      ix = -dx / dist; iz = -dz / dist;
+    }
     if (player.pos.y > c.topY + 0.35) continue;
-    const ix = (cx - player.pos.x) / dist, iz = (cz - player.pos.z) / dist;
+    // Elevated colliders (gate lintel, rooftop poles): only grabbable once
+    // you're actually up at their level — no grabbing an overhead beam from below.
+    if (c.kind === 'rect' && c.minY > 0.5 && player.pos.y < c.minY - 0.5) continue;
     const wishIn = parkour.wishX * ix + parkour.wishZ * iz;
     const velToward = player.vel.x * ix + player.vel.z * iz;
-    // Only after a jump, and only when heading into the wall — so sprinting
+    // Only after a jump, and only when heading into the surface — so sprinting
     // past a corner never snags you onto the holds.
     if (wishIn < 0.25 && velToward < 1.2) continue;
     if (player.vel.y > 4.5) continue;
-    if (!best || dist < best.dist) best = { c, cx, cz, dist, ix, iz, wishIn };
+    if (!best || dist < best.dist) best = { c, bx, bz, dist, ix, iz, wishIn };
   }
   if (!best) return false;
-  const s0 = perimeterS(best.c, best.cx, best.cz);
+  const s0 = perimeterS(best.c, best.bx, best.bz);
   const P = perimeterPoint(best.c, s0);
   if (Math.hypot(P.x - player.pos.x, P.z - player.pos.z) > 1.2) return false; // paranoia: never teleport to a ledge
   hang = {
@@ -600,7 +790,15 @@ function tryGrabLedge() {
 function startClimbFromHang(P) {
   climbArmed = false;
   hangCooldownRect = hang.rect; hangCooldownT = 0.35; // don't instantly re-grab after mantling
-  const tx = P.x - P.nx * 0.55, tz = P.z - P.nz * 0.55;
+  // Land on top of the target: step inward, but for narrow targets (poles)
+  // clamp to their footprint instead of stepping clear across to the far side.
+  const tgt = hang.rect;
+  let tx = P.x - P.nx * 0.55, tz = P.z - P.nz * 0.55;
+  if (tgt.kind === 'circle') { tx = tgt.cx; tz = tgt.cz; }
+  else {
+    tx = THREE.MathUtils.clamp(tx, tgt.minX + 0.05, tgt.maxX - 0.05);
+    tz = THREE.MathUtils.clamp(tz, tgt.minZ + 0.05, tgt.maxZ - 0.05);
+  }
   climb = {
     t: 0, dur: 0.55,
     fx: player.pos.x, fz: player.pos.z, fy: player.pos.y,
@@ -669,6 +867,149 @@ function updateHang(dt) {
     climbFace();
   }
 
+}
+
+// ---------------------------------------------------------------- zipline + flag traversal
+// Jump near a purple rope (or its roof post) to catch and zip downhill; jump
+// again to let go. Catching only happens after a jump action (climbArmed).
+function tryCatchTraversal() {
+  if (!climbArmed || onGround || wallRun.active || hang || climb || zipRide || flagSwing) return false;
+  const hx = player.pos.x, hy = player.pos.y + 1.85, hz = player.pos.z;
+
+  for (const line of ziplines) {
+    const { a, u, length } = line;
+    const s = THREE.MathUtils.clamp((hx - a.x) * u.x + (hy - a.y) * u.y + (hz - a.z) * u.z, 0, length);
+    const px = a.x + u.x * s, py = a.y + u.y * s, pz = a.z + u.z * s;
+    if (Math.hypot(hx - px, hy - py, hz - pz) > ZIP_CATCH) continue;
+    const v0 = Math.max(4.2, Math.abs(player.vel.x * u.x + player.vel.z * u.z));
+    zipRide = { line, s, v: v0 };
+    player.pos.set(px, py - ZIP_OFFSET, pz);
+    player.vel.set(u.x * v0, u.y * v0, u.z * v0);
+    if (grapple.active) releaseGrapple(false);
+    climbArmed = false; onGround = false; wallRun.active = false;
+    sfx.grappleHit();
+    burst(px, py, pz, 5, [0x9a4dff, 0xd8c8ff], 1.2, 0.35, 3, 0.6);
+    return true;
+  }
+
+  for (const flag of flags) {
+    if (flagCooldownT > 0 && flagCooldownObj === flag) continue;
+    flag.clothPivot.updateWorldMatrix(true, false);
+    _clothPos.set(flag.clothOffset.x, flag.clothOffset.y, flag.clothOffset.z);
+    flag.clothPivot.localToWorld(_clothPos);
+    if (Math.hypot(hx - _clothPos.x, hy - _clothPos.y, hz - _clothPos.z) > FLAG_CATCH) continue;
+    _anchor.set(flag.anchor.x, flag.anchor.y, flag.anchor.z);
+    _body.set(player.pos.x, player.pos.y + 1.3, player.pos.z);
+    _rvec.copy(_body).sub(_anchor);
+    const rl = _rvec.length();
+    if (rl < 0.2) continue;
+    const L = THREE.MathUtils.clamp(rl, 1.4, 2.7);
+    _rvec.divideScalar(rl);
+    const vr = player.vel.x * _rvec.x + player.vel.y * _rvec.y + player.vel.z * _rvec.z;
+    player.vel.x -= _rvec.x * vr; player.vel.y -= _rvec.y * vr; player.vel.z -= _rvec.z * vr;
+    player.pos.set(_anchor.x + _rvec.x * L, _anchor.y + _rvec.y * L - 1.3, _anchor.z + _rvec.z * L);
+    flagSwing = { flag, anchor: _anchor.clone(), L };
+    if (grapple.active) releaseGrapple(false);
+    climbArmed = false; onGround = false; wallRun.active = false;
+    sfx.grappleHit();
+    burst(_clothPos.x, _clothPos.y, _clothPos.z, 6, [0xff5a4a, 0x9a4dff], 1.3, 0.35, 3, 0.6);
+    return true;
+  }
+  return false;
+}
+
+function updateZipRide(dt) {
+  jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; hangCooldownT -= dt; flagCooldownT -= dt;
+  const zr = zipRide;
+  if (!zr) return;
+  const line = zr.line, u = line.u;
+  if (jumpBufT > 0) {
+    // Jump off mid-line.
+    jumpBufT = 0;
+    const sp = Math.max(2.6, zr.v * 0.7);
+    player.vel.set(u.x * sp, 4.8, u.z * sp);
+    zipRide = null; onGround = false; climbArmed = true;
+    sfx.jump();
+    burst(player.pos.x, player.pos.y + 1.6, player.pos.z, 4, [0x9a4dff, 0xd8c8ff], 0.9, 0.3, 2, 0.5);
+    return;
+  }
+  const slope = Math.max(0, -u.y);
+  zr.v = Math.min(10.5, zr.v + (3.4 + 9.0 * slope) * dt);
+  zr.s += zr.v * dt;
+  if (zr.s >= line.length - 0.05) {
+    // Arrive at the lower post and drop onto the roof below.
+    const b = line.b;
+    player.pos.set(b.x + u.x * 0.45, b.y - ZIP_OFFSET, b.z + u.z * 0.45);
+    player.vel.set(u.x * zr.v * 0.55, 2.8, u.z * zr.v * 0.55);
+    zipRide = null; onGround = false; climbArmed = false;
+    sfx.jump();
+    burst(b.x, b.y, b.z, 6, [0x9a4dff, 0xd8c8ff], 1.0, 0.35, 2, 0.6);
+    return;
+  }
+  const s = zr.s;
+  player.pos.set(line.a.x + u.x * s, line.a.y + u.y * s - ZIP_OFFSET, line.a.z + u.z * s);
+  player.vel.set(u.x * zr.v, u.y * zr.v, u.z * zr.v);
+  onGround = false; climbArmed = false; parkour.wishX = 0; parkour.wishZ = 0;
+}
+
+// Grabbing a flag wraps the cloth around the pole toward you and turns it
+// into a spherical-pendulum swing: gravity + steering, jump to fly off.
+function updateFlagSwing(dt) {
+  jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; hangCooldownT -= dt; flagCooldownT -= dt;
+  const fs = flagSwing;
+  if (!fs) return;
+  if (jumpBufT > 0) {
+    jumpBufT = 0;
+    player.vel.y += 3.2; // release boost
+    flagSwing = null; flagCooldownT = 0.45; flagCooldownObj = fs.flag;
+    onGround = false; climbArmed = true;
+    sfx.jump();
+    burst(player.pos.x, player.pos.y + 1.6, player.pos.z, 6, [0xff5a4a, 0x9a4dff], 1.1, 0.3, 2, 0.6);
+    return;
+  }
+  const { wx, wz } = readWish();
+  parkour.wishX = wx; parkour.wishZ = wz;
+  const anchor = fs.anchor, L = fs.L;
+  _rvec.set(player.pos.x - anchor.x, (player.pos.y + 1.3) - anchor.y, player.pos.z - anchor.z);
+  const rl = _rvec.length() || 1;
+  _rvec.divideScalar(rl);
+  // gravity pulls the swing down; steering accelerates along the tangent plane
+  player.vel.y -= 17 * dt;
+  player.vel.x += wx * 5.0 * dt;
+  player.vel.z += wz * 5.0 * dt;
+  const vr = player.vel.x * _rvec.x + player.vel.y * _rvec.y + player.vel.z * _rvec.z;
+  player.vel.x -= _rvec.x * vr; player.vel.y -= _rvec.y * vr; player.vel.z -= _rvec.z * vr;
+  player.vel.multiplyScalar(Math.exp(-0.18 * dt));
+  // advance on the sphere of radius L around the anchor
+  _to.set(_rvec.x * L + player.vel.x * dt, _rvec.y * L + player.vel.y * dt, _rvec.z * L + player.vel.z * dt).normalize();
+  const prevFeetY = player.pos.y;
+  player.pos.set(anchor.x + _to.x * L, anchor.y + _to.y * L - 1.3, anchor.z + _to.z * L);
+  onGround = false; climbArmed = false;
+  const gY = groundHeightAt(player.pos.x, player.pos.z, prevFeetY);
+  if (player.pos.y <= gY + 0.02) {
+    // brushed the ground — step off the swing
+    player.pos.y = gY;
+    player.vel.x *= 0.3; player.vel.z *= 0.3; player.vel.y = 0;
+    flagSwing = null; flagCooldownT = 0.45; flagCooldownObj = fs.flag;
+    onGround = true; coyoteT = 0.1; climbArmed = false;
+    sfx.land(false);
+    burst(player.pos.x, gY + 0.05, player.pos.z, 5, [0x9a8a72], 1.0, 0.35, 3, 0.6);
+  }
+}
+
+// Animate flag cloth wrapping around the pole toward a swinging player,
+// easing back to rest when nobody is holding it.
+function updateFlagsVisual(dt) {
+  for (const f of flags) {
+    let target = 0;
+    if (flagSwing && flagSwing.flag === f) {
+      target = -Math.atan2(player.pos.z - f.anchor.z, player.pos.x - f.anchor.x) - (f.yaw || 0);
+    }
+    let diff = target - f.clothPivot.rotation.y;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    f.clothPivot.rotation.y += diff * Math.min(1, dt * 9);
+  }
 }
 
 function detectWallRun(dt) {
@@ -1102,7 +1443,7 @@ function updateFists(dt, speedFactor) {
     if (punchSide < 0) extR = ext * 0.25; else extL = ext * 0.25;
   }
   if (grapple.active || grapple.visualT > 0) extR = Math.max(extR, 0.55);
-  if (hang) { extL = Math.max(extL, 0.65); extR = Math.max(extR, 0.65); }
+  if (hang || zipRide || flagSwing) { extL = Math.max(extL, 0.65); extR = Math.max(extR, 0.65); }
   const bobA = Math.sin(bobPhase) * 0.014 * speedFactor;
   const bobB = Math.sin(bobPhase + Math.PI) * 0.014 * speedFactor;
   const bobYA = -Math.abs(Math.sin(bobPhase)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4) * 0.0035;
@@ -1110,6 +1451,8 @@ function updateFists(dt, speedFactor) {
   if (punchKick && punchT > 0) bobYB -= extR * 0.07; // kick drives the fist low
   applyFist(fistL, -1, extL, bobB * 0.6, bobYB);
   applyFist(fistR, 1, extR, bobA * 0.6, bobYA);
+  fistL.group.visible = !thirdPerson;
+  fistR.group.visible = !thirdPerson;
 }
 
 function readWish() {
@@ -1143,9 +1486,14 @@ function updatePlayer(dt) {
       if (!z.dead && Math.hypot(z.x - player.pos.x, z.z - player.pos.z) < 1.9) { near = true; break; }
     }
     if (near) tryPunch();
+  } else if (zipRide) {
+    updateZipRide(dt);
+  } else if (flagSwing) {
+    updateFlagSwing(dt);
   } else if (hang) {
     updateHang(dt);
   } else if (climb) {
+    jumpBufT = Math.max(0, jumpBufT - dt);
     climb.t += dt / climb.dur;
     const t = Math.min(1, climb.t);
     const e = t * t * (3 - 2 * t);
@@ -1163,7 +1511,7 @@ function updatePlayer(dt) {
       sfx.land(false);
     }
   } else {
-    coyoteT -= dt; jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; wallRun.cool -= dt; hangCooldownT -= dt;
+    coyoteT -= dt; jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; wallRun.cool -= dt; hangCooldownT -= dt; flagCooldownT -= dt;
     wallRun.dustT -= dt;
 
     const { wx, wz, fIn, wl } = readWish();
@@ -1206,7 +1554,8 @@ function updatePlayer(dt) {
         climbArmed = true; // Space pressed mid-air also commits to a grab attempt
       }
     }
-    // ledge grab: only after a jump action, never from plain walking/falling
+    // after a jump action: ropes/flags first, then ledge grabs
+    if (!wallRun.active && climbArmed && tryCatchTraversal()) return;
     if (!wallRun.active) tryGrabLedge();
     if (hang) return; // just grabbed — hang branch takes over next frame
 
@@ -1275,7 +1624,6 @@ function updatePlayer(dt) {
   const shX = (rand() - 0.5) * shakeAmt * 0.03;
   const shY = (rand() - 0.5) * shakeAmt * 0.045;
   const bobY = Math.sin(bobPhase * 2) * 0.038 * bobBlend + Math.sin(elapsed * 1.3) * 0.004;
-  camera.position.set(player.pos.x, player.pos.y + 1.62 + bobY + shY, player.pos.z);
   // strafe lean + wall-run tilt
   const r2 = { x: Math.cos(player.yaw), z: -Math.sin(player.yaw) };
   const strafeVel = player.vel.x * r2.x + player.vel.z * r2.z;
@@ -1283,7 +1631,12 @@ function updatePlayer(dt) {
   const roll = THREE.MathUtils.clamp(-strafeVel * 0.008, -0.04, 0.04)
     + Math.sin(bobPhase) * 0.005 * bobBlend + shX * 0.6 + wallRunRoll;
   const climbDip = climb ? Math.sin(Math.min(1, climb.t) * Math.PI) * -0.06 : 0;
-  camera.rotation.set(player.pitch + shX * 0.4 + climbDip, player.yaw, roll);
+  if (thirdPerson) {
+    updateThirdPersonCamera(dt);
+  } else {
+    camera.position.set(player.pos.x, player.pos.y + 1.62 + bobY + shY, player.pos.z);
+    camera.rotation.set(player.pitch + shX * 0.4 + climbDip, player.yaw, roll);
+  }
 
   updateFists(dt, speedFactor);
   updateGrappleVisual(dt);
@@ -1377,6 +1730,8 @@ function resetGame() {
   onGround = true; coyoteT = 0; jumpBufT = 0;
   climb = null; climbCooldown = 0;
   hang = null; hangCooldownT = 0; hangCooldownRect = null; climbArmed = false;
+  zipRide = null; flagSwing = null; flagCooldownT = 0; flagCooldownObj = null;
+  for (const f of flags) f.clothPivot.rotation.y = 0;
   wallRun.active = false; wallRunRoll = 0;
   grapple.active = false; grapple.visualT = 0; grapple.held = false;
   player.yaw = world.playerSpawn.yaw;
@@ -1478,6 +1833,8 @@ addEventListener('keydown', (e) => {
     minimapOn = !minimapOn;
     minimapCanvas.style.display = minimapOn ? 'block' : 'none';
   }
+  if (e.code === 'KeyB') setCollisionDebug(!debugBoxes);
+  if (e.code === 'KeyT') setThirdPerson(!thirdPerson);
   if (e.code === 'KeyF') {
     if (mode === 'playing' && locked) tryPunch();
   }
@@ -1499,6 +1856,10 @@ addEventListener('keyup', (e) => {
   if (e.code === 'KeyG') { grappleKey = false; releaseGrapple(); }
 });
 addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; releaseGrapple(false); });
+addEventListener('wheel', (e) => {
+  if (!thirdPerson) return;
+  thirdPersonDist = THREE.MathUtils.clamp(thirdPersonDist + Math.sign(e.deltaY) * 0.5, 2.2, 9);
+}, { passive: true });
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
@@ -1620,8 +1981,12 @@ function animate() {
     const targetYaw = Math.sin(elapsed * 0.16) * 0.55;
     player.yaw += (targetYaw - player.yaw) * Math.min(1, dt * 2);
     player.pitch = -0.03 + Math.sin(elapsed * 0.23) * 0.02;
-    camera.position.set(world.playerSpawn.x, 1.62 + Math.sin(elapsed * 1.3) * 0.005, world.playerSpawn.z);
-    camera.rotation.set(player.pitch, player.yaw, 0);
+    if (thirdPerson) {
+      updateThirdPersonCamera(dt);
+    } else {
+      camera.position.set(world.playerSpawn.x, 1.62 + Math.sin(elapsed * 1.3) * 0.005, world.playerSpawn.z);
+      camera.rotation.set(player.pitch, player.yaw, 0);
+    }
     bobBlend = 0;
     for (const z of zombies) {
       if (!z.dead) z.animT += dt * 0.7;
@@ -1630,6 +1995,8 @@ function animate() {
   }
 
   updateTorches(dt);
+  updateFlagsVisual(dt);
+  updatePlayerRig();
   updateParticles(dt);
 
   // hitmarker + damage flash decay
@@ -1654,10 +2021,15 @@ window.__zpf = {
   setMode: (m) => { mode = m; },
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, tryFireGrapple, releaseGrapple,
   jump: () => { jumpBufT = 0.12; },
+  catalog: world.catalog || {}, instances: world.instances || [], ziplines, flags,
+  setCollisionDebug, toggleCollisionDebug: () => setCollisionDebug(!debugBoxes),
+  setThirdPerson, setThirdPersonDistance: (d) => { thirdPersonDist = THREE.MathUtils.clamp(d, 2.2, 9); },
+  debugState: () => ({ boxes: debugBoxes, thirdPerson, thirdPersonDist }),
   physics: () => ({
     y: player.pos.y, vy: player.vel.y, onGround,
     climbing: !!climb, hanging: !!hang, wallRunning: wallRun.active,
-    hangInfo: hang ? { s: +hang.s.toFixed(2), topY: hang.rect.topY, minX: hang.rect.minX, maxX: hang.rect.maxX, minZ: hang.rect.minZ, maxZ: hang.rect.maxZ } : null,
+    zipRiding: !!zipRide, flagSwinging: !!flagSwing,
+    hangInfo: hang ? { kind: hang.rect.kind || 'rect', s: +hang.s.toFixed(2), topY: hang.rect.topY, ...(hang.rect.kind === 'circle' ? { cx: hang.rect.cx, cz: hang.rect.cz, r: hang.rect.r } : { minX: hang.rect.minX, maxX: hang.rect.maxX, minZ: hang.rect.minZ, maxZ: hang.rect.maxZ }) } : null,
     grapple: { active: grapple.active, ropeLen: grapple.ropeLen, anchor: grapple.anchor.toArray() },
   }),
 };
