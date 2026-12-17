@@ -79,7 +79,8 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
 
 - **`B` / `?boxes=1`** — toggles collision wireframes drawn on top of the world:
   - **green boxes** = rectangular colliders (buildings, walls, poles, gate...)
-  - **magenta cylinders** = circular colliders (stalls, barrels, crates, well...)
+  - **magenta cylinders** = circular colliders (barrels, crates, well, cart...)
+  - stalls are rectangular boxes matching their booth footprint
   - **gold outlines** = walkable roof-slope collision surfaces
 - **`T` / `?tp=1`** — third-person debug camera. Shows a translucent player body
   with a gold facing nose and the player's collision cylinder (radius `0.34`,
@@ -117,7 +118,7 @@ structures
     gate          structures.fortification.gate   (posts + walk-under lintel)
   market
     well          structures.market.well
-    stall         structures.market.stall       defaults: ry 0, tone 'red' | 'green'
+    stall         structures.market.stall       defaults: ry 0 (quarter-turn), tone 'red' | 'green'
     cart          structures.market.cart        defaults: ry -0.55
     table         structures.market.table       defaults: ry 0
   yard
@@ -141,8 +142,9 @@ pickups
   `{ prefab, ...options }` entries plus `playerSpawn`, `zombieSpawns`, `bounds`.
   To add a building, copy a line and change `x`/`z` (e.g.
   `{ prefab: 'buildings.house.stone', x: 24, z: 10, w: 8, d: 6, h: 3.5, roofH: 1.5 }`).
-  - Buildings are axis-aligned boxes; `w/d` are x/z footprint and `ry` is only
-    meaningful for circular props/stalls/flags (their collider is a circle).
+  - Buildings are axis-aligned boxes; `w/d` are x/z footprint. Stalls use
+    rectangular colliders, so keep their `ry` to quarter turns (0, ±π/2, π)
+    to match the booth exactly. Circular props and flags can take any `ry`.
   - Objects build in category order (buildings → structures → props → traversal
     → pickups), so flags/tightropes placed on roofs find the roof height
     automatically even if listed later. A flag's `baseY` can be omitted to rest

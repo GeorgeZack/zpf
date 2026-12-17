@@ -218,7 +218,16 @@ export function createCatalog(ctx) {
       });
     });
     addBox(g, 3.0, 0.07, 0.12, climbGuideMat, 0, 2.3, 1.28, { cast: false });
-    ctx.addCircle(o.x, o.z, 1.75, 2.45); // awning is a standable, climbable platform
+    // Rectangular booth collider matching the awning/counter footprint:
+    // local footprint 3.10 wide (X) x 2.30 deep (Z), centred at local z=0.16.
+    // Use quarter-turn ry values (0, ±PI/2, PI) so this axis-aligned box matches
+    // the rotated booth exactly; ±PI/2 swaps width/depth in world axes.
+    const ry = o.ry || 0;
+    const sin = Math.sin(ry), cos = Math.cos(ry);
+    const cx = o.x + 0.16 * sin, cz = o.z + 0.16 * cos;
+    const alongX = Math.abs(sin) < 0.5;
+    const worldW = alongX ? 3.10 : 2.30, worldD = alongX ? 2.30 : 3.10;
+    ctx.addCollider(cx, cz, worldW, worldD, 2.45); // awning is a standable, climbable platform
   }
 
   function buildCart(o, g) {

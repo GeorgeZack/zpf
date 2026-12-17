@@ -42,10 +42,12 @@ export const MAP = {
 
     // -- market square -------------------------------------------------------
     { prefab: 'structures.market.well', x: 0, z: 1 },
-    { prefab: 'structures.market.stall', x: -5.2, z: -1.8, ry: Math.PI * 0.78, tone: 'red' },
-    { prefab: 'structures.market.stall', x: 5.2, z: -1.8, ry: -Math.PI * 0.78, tone: 'green' },
-    { prefab: 'structures.market.stall', x: -5.2, z: 4.2, ry: Math.PI * 0.22, tone: 'green' },
-    { prefab: 'structures.market.stall', x: 5.2, z: 4.2, ry: -Math.PI * 0.22, tone: 'red' },
+    // Booths use rectangular colliders; keep ry to quarter turns (0, ±PI/2, PI)
+    // so the axis-aligned box matches the booth exactly.
+    { prefab: 'structures.market.stall', x: -5.2, z: -1.8, ry: Math.PI, tone: 'red' },   // faces north
+    { prefab: 'structures.market.stall', x: 5.2, z: -1.8, ry: Math.PI, tone: 'green' },  // faces north
+    { prefab: 'structures.market.stall', x: -5.2, z: 4.2, ry: 0, tone: 'green' },        // faces south
+    { prefab: 'structures.market.stall', x: 5.2, z: 4.2, ry: 0, tone: 'red' },           // faces south
     { prefab: 'structures.market.cart', x: 8.2, z: 4.6, ry: -0.55 },
     { prefab: 'structures.market.table', x: 8.6, z: -1.2, ry: 0.15 },
     { prefab: 'structures.market.table', x: 8.6, z: 2.2, ry: 0.15 },
