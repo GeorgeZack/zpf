@@ -6,12 +6,21 @@ import { Sfx } from './audio.js';
 
 const params = new URLSearchParams(location.search);
 const DEMO = params.has('demo') || params.has('autostart');
+// Touch UI mode: coarse-pointer devices (phones/tablets) get the virtual
+// joystick + buttons and skip pointer lock entirely; anything that receives
+// a touch also switches into it (touchscreen laptops included).
+let touchUI = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+if (touchUI) document.body.classList.add('touch-ui');
+function activateTouchUI() {
+  if (!touchUI) { touchUI = true; document.body.classList.add('touch-ui'); }
+}
+document.addEventListener('touchstart', activateTouchUI, { once: true, passive: true });
 const rand = mulberry32(4242);
 
 // ---------------------------------------------------------------- renderer
 const container = document.getElementById('app');
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setPixelRatio(Math.min(devicePixelRatio, touchUI ? 1.5 : 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -24,7 +33,7 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x241b33);
 scene.fog = new THREE.Fog(0x2b2135, 17, 58);
 
-const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 160);
+const camera = new THREE.PerspectiveCamera(innerWidth < innerHeight ? 84 : 72, innerWidth / innerHeight, 0.05, 160);
 camera.rotation.order = 'YXZ';
 scene.add(camera);
 
@@ -54,7 +63,7 @@ scene.add(new THREE.HemisphereLight(0x8a7bb8, 0x3a2d20, 0.55));
 const sun = new THREE.DirectionalLight(0xffb37a, 1.6);
 sun.position.set(-22, 26, -14);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.mapSize.setScalar(touchUI ? 1024 : 2048);
 sun.shadow.camera.left = -28; sun.shadow.camera.right = 28;
 sun.shadow.camera.top = 28; sun.shadow.camera.bottom = -28;
 sun.shadow.camera.near = 1; sun.shadow.camera.far = 80;
@@ -188,6 +197,12 @@ const overlay = $('overlay'), overlayTitle = $('overlayTitle'), overlayText = $(
 const minimapCanvas = $('minimap');
 const mctx = minimapCanvas.getContext('2d');
 
+if (touchUI) {
+  overlayBtn.textContent = 'Tap to play';
+  const ctl = document.querySelector('.panel .controls');
+  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>Jump at ledges</b> to climb</span>';
+}
+
 let toastTimer = null;
 function showToast(title, sub = '', dur = 2800) {
   $('toastTitle').textContent = title;
@@ -215,6 +230,7 @@ const player = {
 const keys = new Set();
 const mouse = { down: false, right: false };
 const sway = { x: 0, y: 0, vx: 0, vy: 0 };
+const touch = { joyId: null, lookId: null, lx: 0, ly: 0, x: 0, y: 0, mag: 0 };
 
 // punch state
 let punchSide = 1;
@@ -939,7 +955,7 @@ function updatePunch(dt) {
 }
 
 // fist viewmodel animation --------------------------------------------------
-const fistBaseX = () => (camera.aspect < 1 ? 0.22 : 0.315);
+const fistBaseX = () => (camera.aspect < 1 ? 0.15 : 0.315);
 function applyFist(fist, side, ext, bobOffX, bobOffY) {
   const bx = side * fistBaseX();
   const g = fist.group;
@@ -949,7 +965,7 @@ function applyFist(fist, side, ext, bobOffX, bobOffY) {
     -0.305 + (punchY + 0.305) * ext + bobOffY + sway.y * 0.4,
     -0.55 + (punchZ + 0.55) * ext,
   );
-  const s = 1 + ext * 0.5;
+  const s = (1 + ext * 0.5) * (camera.aspect < 1 ? 0.8 : 1);
   g.scale.setScalar(s);
   g.rotation.set(0, -side * 0.1 * (1 - ext), side * 0.03 * (1 - ext));
   fist.hand.rotation.z = -side * ext * 0.16;
@@ -1023,13 +1039,14 @@ function updatePlayer(dt) {
     if (keys.has('KeyS') || keys.has('ArrowDown')) fIn -= 1;
     if (keys.has('KeyD') || keys.has('ArrowRight')) sIn += 1;
     if (keys.has('KeyA') || keys.has('ArrowLeft')) sIn -= 1;
+    if (touchUI) { fIn += -touch.y; sIn += touch.x; }
     let wx = f.x * fIn + r.x * sIn;
     let wz = f.z * fIn + r.z * sIn;
     const wl = Math.hypot(wx, wz);
-    if (wl > 0.001) { wx /= wl; wz /= wl; } else { wx = 0; wz = 0; }
+    if (wl > 1) { wx /= wl; wz /= wl; } else if (wl <= 0.001) { wx = 0; wz = 0; }
     parkour.wishX = wx; parkour.wishZ = wz;
 
-    const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
+    const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight') || (touchUI && touch.mag > 0.92);
     const maxSpeed = sprint ? 6.8 : 4.4;
 
     // grapple pull + reel-in
@@ -1102,7 +1119,8 @@ function updatePlayer(dt) {
 
     // sprint / grapple-speed FOV kick
     const speedNow = Math.hypot(player.vel.x, player.vel.z);
-    const targetFov = (sprint && speedNow > 4.5 && fIn > 0) || speedNow > 8.5 ? 79 : 72;
+    const baseFov = camera.aspect < 1 ? 84 : 72;
+    const targetFov = ((sprint && speedNow > 4.5 && fIn > 0) || speedNow > 8.5) ? baseFov + 7 : baseFov;
     if (Math.abs(camera.fov - targetFov) > 0.05) {
       camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 7);
       camera.updateProjectionMatrix();
@@ -1260,6 +1278,16 @@ function startFromOverlay() {
     resetGame();
     mode = 'menu';
   }
+  if (touchUI) {
+    // No pointer lock on touch — just play. Look is drag-based instead.
+    overlay.style.display = 'none';
+    if (mode === 'menu' || mode === 'paused') {
+      const wasMenu = mode === 'menu';
+      mode = 'playing';
+      if (wasMenu) showToast(`Wave ${wave}`, 'Left stick to move · drag to look · full tilt to sprint');
+    }
+    return;
+  }
   try {
     const r = canvas.requestPointerLock();
     if (r && r.catch) r.catch(() => {});
@@ -1341,8 +1369,90 @@ addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right =
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
+  camera.fov = camera.aspect < 1 ? 84 : 72;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------------------------------------------------------------- touch controls
+const joyBase = $('joyBase'), joyKnob = $('joyKnob');
+function moveJoy(t) {
+  const rect = joyBase.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const maxR = rect.width / 2 - 8;
+  let dx = t.clientX - cx, dy = t.clientY - cy;
+  const len = Math.hypot(dx, dy);
+  if (len > maxR) { dx *= maxR / len; dy *= maxR / len; }
+  joyKnob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+  touch.x = dx / maxR; touch.y = dy / maxR; touch.mag = Math.min(1, len / maxR);
+}
+function resetJoy() {
+  touch.joyId = null; touch.x = 0; touch.y = 0; touch.mag = 0;
+  joyKnob.style.transform = 'translate(-50%, -50%)';
+}
+joyBase.addEventListener('touchstart', (e) => {
+  activateTouchUI();
+  if (touch.joyId === null) { const t = e.changedTouches[0]; touch.joyId = t.identifier; moveJoy(t); }
+  e.preventDefault();
+}, { passive: false });
+joyBase.addEventListener('touchmove', (e) => {
+  for (const t of e.changedTouches) if (t.identifier === touch.joyId) moveJoy(t);
+  e.preventDefault();
+}, { passive: false });
+const joyEnd = (e) => { for (const t of e.changedTouches) if (t.identifier === touch.joyId) resetJoy(); };
+joyBase.addEventListener('touchend', joyEnd);
+joyBase.addEventListener('touchcancel', joyEnd);
+
+canvas.addEventListener('touchstart', (e) => {
+  activateTouchUI();
+  for (const t of e.changedTouches) {
+    if (touch.lookId === null) { touch.lookId = t.identifier; touch.lx = t.clientX; touch.ly = t.clientY; }
+  }
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener('touchmove', (e) => {
+  for (const t of e.changedTouches) {
+    if (t.identifier !== touch.lookId) continue;
+    const dx = t.clientX - touch.lx, dy = t.clientY - touch.ly;
+    touch.lx = t.clientX; touch.ly = t.clientY;
+    if (mode === 'playing') {
+      player.yaw -= dx * 0.0042;
+      player.pitch = THREE.MathUtils.clamp(player.pitch - dy * 0.0042, -1.35, 1.35);
+      sway.vx = THREE.MathUtils.clamp(sway.vx + dx * 0.05, -3.2, 3.2);
+      sway.vy = THREE.MathUtils.clamp(sway.vy + dy * 0.04, -2.6, 2.6);
+    }
+  }
+  e.preventDefault();
+}, { passive: false });
+const lookEnd = (e) => { for (const t of e.changedTouches) if (t.identifier === touch.lookId) touch.lookId = null; };
+canvas.addEventListener('touchend', lookEnd);
+canvas.addEventListener('touchcancel', lookEnd);
+
+function bindTouchBtn(id, down, up) {
+  const el = $(id);
+  el.addEventListener('touchstart', (e) => { e.preventDefault(); activateTouchUI(); down(); }, { passive: false });
+  if (up) {
+    const end = (e) => { e.preventDefault(); up(); };
+    el.addEventListener('touchend', end, { passive: false });
+    el.addEventListener('touchcancel', end, { passive: false });
+  }
+}
+bindTouchBtn('btnJump', () => { if (mode === 'playing') jumpBufT = 0.12; });
+bindTouchBtn('btnPunch',
+  () => { if (mode === 'playing') { mouse.down = true; tryPunch(); } },
+  () => { mouse.down = false; });
+bindTouchBtn('btnGrapple',
+  () => { if (mode === 'playing') tryFireGrapple(); },
+  () => releaseGrapple());
+bindTouchBtn('btnPause', () => {
+  if (mode !== 'playing') return;
+  mode = 'paused';
+  mouse.down = false; mouse.right = false; grappleKey = false;
+  releaseGrapple(false);
+  overlayTitle.textContent = 'Paused';
+  overlayText.innerHTML = 'The dead wait for no one.<br>(Well, except up here.)';
+  overlayBtn.textContent = 'Back to the rooftops';
+  overlay.style.display = 'flex';
 });
 
 // ---------------------------------------------------------------- main loop
@@ -1409,7 +1519,7 @@ window.__zpfReady = true;
 window.__zpf = {
   scene, camera, player, zombies: () => zombies, damageZombie, tryPunch, resetGame,
   setMode: (m) => { mode = m; },
-  keys, groundHeightAt, tryFireGrapple, releaseGrapple,
+  keys, touch, isTouchUI: () => touchUI, groundHeightAt, tryFireGrapple, releaseGrapple,
   jump: () => { jumpBufT = 0.12; },
   physics: () => ({
     y: player.pos.y, vy: player.vel.y, onGround,

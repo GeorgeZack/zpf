@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>ZPF — Zombie Power Fantasy</title>
 <link rel="stylesheet" href="css/style.css">
 <script type="importmap">
@@ -51,6 +51,16 @@
 
 <canvas id="minimap" width="184" height="128"></canvas>
 <div id="controlsHint">WASD move · mouse look · SPACE jump · hold RIGHT-CLICK/G grapple · click punch · SHIFT sprint · M map</div>
+
+<div id="touchControls">
+  <div id="joyBase"><div id="joyKnob"></div></div>
+  <div id="touchButtons">
+    <button id="btnGrapple" class="tbtn" type="button">HOOK</button>
+    <button id="btnJump" class="tbtn small" type="button">JUMP</button>
+    <button id="btnPunch" class="tbtn big" type="button">PUNCH</button>
+  </div>
+  <button id="btnPause" class="tbtn tiny" type="button">❚❚</button>
+</div>
 
 <div id="overlay">
   <div class="panel">
