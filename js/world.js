@@ -167,8 +167,9 @@ export function buildVillage(scene) {
     solids3d.push({ minX: c.x - c.r, maxX: c.x + c.r, minY: 0, maxY: c.topY, minZ: c.z - c.r, maxZ: c.z + c.r });
   }
   for (const pr of buildingProfiles) {
+    // Roof volumes match the visible flush roof footprint exactly.
     solids3d.push({
-      minX: pr.x - pr.w / 2 - 0.55, maxX: pr.x + pr.w / 2 + 0.55,
+      minX: pr.x - pr.w / 2, maxX: pr.x + pr.w / 2,
       minY: pr.wallH, maxY: pr.wallH + pr.roofH, minZ: pr.z - 0.35, maxZ: pr.z + 0.35,
     });
   }

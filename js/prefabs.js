@@ -80,20 +80,20 @@ export function createCatalog(ctx) {
   }
 
   // ============================================================ BUILDINGS
+  // Roof geometry is flush with the wall footprint (no eave overhang) so the
+  // visible roof, the walkable roof-slope collision, and the debug wireframe
+  // all share exactly the same w x d footprint.
   function addRoofLocal(g, w, d, roofH, baseY, gableMat, rMat) {
-    const over = 0.55;
-    const shapeW = d + over * 2;
     const shape = new THREE.Shape();
-    shape.moveTo(-shapeW / 2, 0); shape.lineTo(shapeW / 2, 0); shape.lineTo(0, roofH); shape.closePath();
-    const geo = new THREE.ExtrudeGeometry(shape, { depth: w + over * 2, bevelEnabled: false });
-    geo.translate(0, 0, -(w + over * 2) / 2);
+    shape.moveTo(-d / 2, 0); shape.lineTo(d / 2, 0); shape.lineTo(0, roofH); shape.closePath();
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: w, bevelEnabled: false });
+    geo.translate(0, 0, -w / 2);
     const mesh = new THREE.Mesh(geo, [gableMat, rMat]);
-    mesh.position.set(0, baseY - 0.03, 0);
+    mesh.position.set(0, baseY, 0);
     mesh.rotation.y = Math.PI / 2; // ridge along local/world X
     mesh.castShadow = true; mesh.receiveShadow = true;
     g.add(mesh);
-    const ridgeLen = w + over * 2 - 0.1;
-    const ridge = addBox(g, ridgeLen, 0.14, 0.16, darkWoodMat, 0, baseY + roofH + 0.02, 0);
+    const ridge = addBox(g, w, 0.14, 0.16, darkWoodMat, 0, baseY + roofH + 0.02, 0);
     ridge.castShadow = false;
   }
 
@@ -135,7 +135,7 @@ export function createCatalog(ctx) {
     g.add(body);
     addClimbGuidesLocal(g, w, d, h);
     // flat roof cap (no decorative spire: the top is the playable platform)
-    addBox(g, w * 1.04, 0.12, d * 1.04, roofMat(), 0, h + 0.03, 0);
+    addBox(g, w, 0.12, d, roofMat(), 0, h + 0.03, 0);
     ctx.addCollider(o.x, o.z, w, d, h + 0.09);
     ctx.minimapRects.push({ x: o.x, z: o.z, w, d, color: '#b0a696' });
   }
