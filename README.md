@@ -21,6 +21,76 @@ You need a local HTTP server (ES modules + pointer lock don't work from
 Add `?demo=1` for an autopilot scene (camera drifts, fists swing at wandering
 zombies) — handy for screenshots or a quick look.
 
+## Maps
+
+The default is the compact test village (`js/map.js`). A second, much larger
+parkour showcase map is available at:
+
+```
+http://localhost:8317/?map=market-town     # aliases: ?map=town, ?map=market
+```
+
+**Market town of Highcross** is a 112 × 90 m walled medieval town built to
+exercise every traversal mechanic:
+
+- **Market square** — flooded with ten climbable stall booths (quarter-turn
+  `ry` so their rectangular colliders match), a well, carts, tables, barrel /
+  crate / hay stepping lines, five swinging banner poles and two ceremonial
+  gate arches.
+- **Church close** — a 6.2 m nave and 9.2 m flat-topped tower, a fenced
+  graveyard of gravestone hop-platforms around a banner, and the highest herb
+  stash in town.
+- **Rooftop network** — 40 building profiles and 11 tightropes, including two
+  long ropes spanning the high street and main street, two watchtower-to-roof
+  ropes, and sloped alley crossings. Two rooftop flags swing out over the
+  tavern and north row.
+- **Districts & yards** — artisans' hopping yard, fenced livery corral with
+  cart and hay, narrow alleys, four climbable corner watchtowers, and a
+  continuous wall-top walk around the whole town.
+- **Route rewards** — 46 herbs on roofs, awnings, gate lintels and wall tops;
+  38 ground zombie spawns spread across every quarter.
+
+Map selection lives in `js/map.js` (`MAPS`, `getMap`) and wire-up in
+`js/world.js` reads `?map=` (unknown names fall back to the village). Maps can
+optionally define a `ground` block (base cobble plane + dirt/grass overlays) for
+larger footprints; the village keeps its original hard-coded ground.
+
+## Level editor
+
+Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town`).
+
+- **Drag & drop prefabs** from the left palette onto the map, or double-click a
+  prefab to place it at the view centre. Click an object to select it, drag to
+  rearrange, Shift+click for multi-select.
+- **Rotate / duplicate / delete** with the toolbar or `Q` / `E`, `Ctrl+D`,
+  `Delete`. Buildings, stalls and gates rotate in 90° steps — all collider
+  footprints, roof slopes and eave climb lips rotate with them in-game. Props
+  and flags rotate in configurable steps; walls toggle axis; fence runs and
+  tightrope endpoints rotate around their midpoint.
+- **Inspector** (right) edits position, rotation and every prefab option
+  (building `w/d/h/roofH`, wall length/axis, flag colour/pole height, tightrope
+  endpoints, spawn positions, map bounds/name).
+- **Ground texture painting**: press `P` (or the Paint button) and brush
+  Cobble, Dirt, Grass, Mud, Ash, Blood or Eraser onto the ground with adjustable
+  size and opacity. Strokes are stored in world space in `map.groundPaint` and
+  replay identically in the editor and in-game (rendered as a transparent
+  overlay plane at `y = 0.06`). The same brush engine in `js/ground-paint.js`
+  is designed to be reused later for projected building decals (e.g. blood
+  splatters wrapping onto walls and ground).
+- **Spawns**: drag the green player-spawn arrow and red zombie-spawn markers,
+  add/delete zombie spawns from the inspector.
+- **Save / load**: `Save` (`Ctrl+S`) writes a local draft to `localStorage`;
+  `map.js` automatically loads saved drafts over built-in maps (use `?source=1`
+  to ignore drafts, or Revert in the editor to restore the source).
+  `Export JS` downloads a ready-to-use `js/maps/<id>.js` module; `Export JSON`
+  / `Import` exchange editable JSON/modules. `Play` saves and opens the map in
+  the game.
+- **QoL**: undo/redo (`Ctrl+Z`, `Ctrl+Shift+Z` / `Ctrl+Y`), grid + snap sizes,
+  zoom-to-cursor (`wheel`), pan (`right/middle-drag` or `Space+drag`),
+  zoom-to-fit (`F`), arrow-key nudge, palette search, unsaved indicator, and a
+  `?` shortcuts panel.
+- Debug hooks are exposed at `window.__editor` for scripting/tests.
+
 ## Controls
 
 | Input | Action |
@@ -187,10 +257,15 @@ chimneys, torches, trees or scenery left in the test area.
 
 ```
 index.html          page shell, HUD DOM, import map (three@0.160.0 CDN)
+editor.html         level editor page shell
 css/style.css       HUD / overlay / crosshair / touch controls
+css/editor.css      level editor UI styling
 js/game.js          renderer, controller, climbing/grapple/traversal, combat, debug tools
+js/editor.js        top-down level editor (drag/drop, transforms, undo/redo, save/load)
+js/ground-paint.js  shared world-space ground paint / decal brush engine
 js/prefabs.js       prefab catalog tree + builders (the object library)
-js/map.js           hand-authored map layout (objects list, spawns, bounds)
+js/map.js           map registry + hand-authored village layout (spawns, bounds)
+js/maps/market-town.js  large medieval market-town map (parkour showcase)
 js/world.js         map builder: instantiates catalog, registers colliders & traversal
 js/textures.js      procedural canvas textures (ground, grass, wood, moon...)
 js/sprites.js       procedural zombie frames, corpse, fists, flames...

@@ -135,11 +135,61 @@ export const MAPS = {
   'market-town': MARKET_TOWN,
 };
 
-export function getMap(name) {
-  if (!name) return VILLAGE;
-  const key = String(name).trim().toLowerCase().replace(/[\s_]+/g, '-');
-  if (key === 'town' || key === 'market') return MARKET_TOWN;
-  return MAPS[key] || VILLAGE;
+export const DRAFT_PREFIX = 'zpf.map.draft.v1.';
+
+export function normalizeMapId(name) {
+  return String(name ?? '').trim().toLowerCase().replace(/[^a-z0-9-_]+/g, '-').replace(/^-+|-+$/g, '') || 'village';
+}
+
+export function resolveBuiltinMapId(name) {
+  const key = normalizeMapId(name);
+  if (key === 'town' || key === 'market') return 'market-town';
+  return MAPS[key] ? key : null;
+}
+
+export function loadDraftMap(id) {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(DRAFT_PREFIX + normalizeMapId(id));
+    if (!raw) return null;
+    const m = JSON.parse(raw);
+    return (m && Array.isArray(m.objects)) ? m : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveDraftMap(id, map) {
+  localStorage.setItem(DRAFT_PREFIX + normalizeMapId(id), JSON.stringify(map));
+}
+
+export function deleteDraftMap(id) {
+  try { localStorage.removeItem(DRAFT_PREFIX + normalizeMapId(id)); } catch { /* ignore */ }
+}
+
+export function listDraftMapIds() {
+  const out = [];
+  try {
+    if (typeof localStorage === 'undefined') return out;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(DRAFT_PREFIX)) out.push(k.slice(DRAFT_PREFIX.length));
+    }
+  } catch { /* ignore */ }
+  return out;
+}
+
+export function getMap(name, opts = {}) {
+  if (!name) name = 'village';
+  const key = normalizeMapId(name);
+  const canonical = resolveBuiltinMapId(key) || key;
+  if (!opts.ignoreDraft) {
+    const draft = loadDraftMap(canonical);
+    if (draft) return draft;
+  }
+  const builtin = MAPS[canonical];
+  if (builtin) return builtin;
+  return VILLAGE;
 }
 
 export const MAP = VILLAGE;

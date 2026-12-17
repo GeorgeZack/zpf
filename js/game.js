@@ -85,6 +85,21 @@ scene.add(moonFill);
 const world = buildVillage(scene);
 const sfx = new Sfx();
 
+// Building roof profiles store local dimensions (ridge along local X, slope
+// along local Z) plus an optional quarter-turn ry. These helpers convert
+// between world XZ and a profile's local roof space.
+function roofLocalPoint(pr, x, z) {
+  const ry = pr.ry || 0;
+  const dx = x - pr.x, dz = z - pr.z;
+  const c = Math.cos(ry), s = Math.sin(ry);
+  return { lx: dx * c - dz * s, lz: dx * s + dz * c };
+}
+function roofWorldPoint(pr, lx, lz) {
+  const ry = pr.ry || 0;
+  const c = Math.cos(ry), s = Math.sin(ry);
+  return { x: pr.x + lx * c + lz * s, z: pr.z - lx * s + lz * c };
+}
+
 // ---------------------------------------------------------------- debug tools
 // Collision wireframes: green = rect colliders, magenta = circular colliders,
 // gold = walkable roof collision surfaces. Drawn on top (no depth test) so they
@@ -124,17 +139,18 @@ scene.add(debugGroup);
   const rp = [];
   for (const pr of world.buildingProfiles) {
     // Roof outlines use the overhanging roof extents, matching the visible roof.
-    const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2, x = pr.x, z = pr.z;
+    const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
     const e = pr.wallH, r = pr.wallH + pr.roofH;
-    const c1 = [x - hw, z - hd], c2 = [x + hw, z - hd], c3 = [x + hw, z + hd], c4 = [x - hw, z + hd];
-    const r1 = [x - hw, z], r2 = [x + hw, z];
+    const W = (lx, lz) => roofWorldPoint(pr, lx, lz);
+    const c1 = W(-hw, -hd), c2 = W(hw, -hd), c3 = W(hw, hd), c4 = W(-hw, hd);
+    const r1 = W(-hw, 0), r2 = W(hw, 0);
     // eaves rectangle
-    rp.push(c1[0], e, c1[1], c2[0], e, c2[1], c2[0], e, c2[1], c3[0], e, c3[1]);
-    rp.push(c3[0], e, c3[1], c4[0], e, c4[1], c4[0], e, c4[1], c1[0], e, c1[1]);
+    rp.push(c1.x, e, c1.z, c2.x, e, c2.z, c2.x, e, c2.z, c3.x, e, c3.z);
+    rp.push(c3.x, e, c3.z, c4.x, e, c4.z, c4.x, e, c4.z, c1.x, e, c1.z);
     // ridge + slope edges
-    rp.push(r1[0], r, r1[1], r2[0], r, r2[1]);
-    rp.push(c1[0], e, c1[1], r1[0], r, r1[1], r1[0], r, r1[1], c4[0], e, c4[1]);
-    rp.push(c2[0], e, c2[1], r2[0], r, r2[1], r2[0], r, r2[1], c3[0], e, c3[1]);
+    rp.push(r1.x, r, r1.z, r2.x, r, r2.z);
+    rp.push(c1.x, e, c1.z, r1.x, r, r1.z, r1.x, r, r1.z, c4.x, e, c4.z);
+    rp.push(c2.x, e, c2.z, r2.x, r, r2.z, r2.x, r, r2.z, c3.x, e, c3.z);
   }
   const roofGeo = new THREE.BufferGeometry();
   roofGeo.setAttribute('position', new THREE.Float32BufferAttribute(rp, 3));
@@ -183,8 +199,9 @@ function pointBlockedForCamera(x, y, z, pad = 0.18) {
   }
   for (const pr of world.buildingProfiles) {
     const rw = (pr.roofW ?? pr.w) / 2, rd = (pr.roofD ?? pr.d) / 2;
-    if (Math.abs(x - pr.x) < rw + pad && Math.abs(z - pr.z) < rd + pad) {
-      const t = Math.max(0, 1 - Math.abs(z - pr.z) / rd);
+    const { lx, lz } = roofLocalPoint(pr, x, z);
+    if (Math.abs(lx) < rw + pad && Math.abs(lz) < rd + pad) {
+      const t = Math.max(0, 1 - Math.abs(lz) / rd);
       const roofTop = pr.wallH + pr.roofH * t;
       if (y > pr.wallH - pad && y < roofTop + pad) return true;
     }
@@ -456,8 +473,9 @@ function groundHeightAt(x, z, feetY = Infinity) {
   // overhead never snaps a grounded player up onto the roof.
   for (const pr of world.buildingProfiles) {
     const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
-    if (Math.abs(x - pr.x) < hw && Math.abs(z - pr.z) < hd) {
-      const t = Math.max(0, 1 - Math.abs(z - pr.z) / hd);
+    const { lx, lz } = roofLocalPoint(pr, x, z);
+    if (Math.abs(lx) < hw && Math.abs(lz) < hd) {
+      const t = Math.max(0, 1 - Math.abs(lz) / hd);
       consider(pr.wallH + pr.roofH * t);
     }
   }
@@ -480,15 +498,27 @@ const climbTargets = [
     .map(c => ({ kind: 'rect', topY: c.topY, minY: c.minY || 0, minX: c.minX, maxX: c.maxX, minZ: c.minZ, maxZ: c.maxZ })),
   ...circles.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6)
     .map(c => ({ kind: 'circle', topY: c.topY, cx: c.x, cz: c.z, r: c.r })),
-  // Overhanging roof EAVE lips (south/north sloping-roof edges only). The
-  // gable ends (east/west) are sheer sides and deliberately get no lip target.
+  // Overhanging roof EAVE lips (the two sloping-roof edges, local +/-Z faces).
+  // Gable ends (local +/-X) are sheer sides and deliberately get no lip target.
   ...world.buildingProfiles.flatMap(pr => {
     const rw = pr.roofW ?? pr.w, rd = pr.roofD ?? pr.d;
-    if (rd <= pr.d + 0.05) return [];
-    return [
-      { kind: 'eave', topY: pr.wallH, minX: pr.x - rw / 2, maxX: pr.x + rw / 2, z: pr.z + rd / 2, nz: 1 },
-      { kind: 'eave', topY: pr.wallH, minX: pr.x - rw / 2, maxX: pr.x + rw / 2, z: pr.z - rd / 2, nz: -1 },
-    ];
+    // A profile only gets eave lips when the roof overhangs locally; detect
+    // overhang from the roof depth vs the world footprint on the slope axis.
+    const ry = pr.ry || 0;
+    const slopeFoot = Math.abs(Math.cos(ry)) > 0.5 ? pr.d : pr.w;
+    if (rd <= slopeFoot + 0.05) return [];
+    const c = Math.cos(ry), s = Math.sin(ry);
+    // local +X maps to world (c, -s); local +Z maps to world (s, c)
+    return [1, -1].map(sign => {
+      const start = roofWorldPoint(pr, -rw / 2, sign * rd / 2);
+      return {
+        kind: 'eave', topY: pr.wallH,
+        ox: start.x, oz: start.z,
+        tx: c, tz: -s,
+        nx: sign * s, nz: sign * c,
+        width: rw,
+      };
+    });
   }),
 ];
 
@@ -712,9 +742,11 @@ function updateGrappleVisual(dt) {
 // Perimeter parameterization so you can hang and shimmy around corners.
 function perimeterPoint(rect, s) {
   if (rect.kind === 'eave') {
-    const width = rect.maxX - rect.minX;
-    const ux = THREE.MathUtils.clamp(s, 0, width);
-    return { x: rect.minX + ux, z: rect.z, nx: 0, nz: rect.nz, tx: 1, tz: 0 };
+    const ux = THREE.MathUtils.clamp(s, 0, rect.width);
+    return {
+      x: rect.ox + rect.tx * ux, z: rect.oz + rect.tz * ux,
+      nx: rect.nx, nz: rect.nz, tx: rect.tx, tz: rect.tz,
+    };
   }
   if (rect.kind === 'circle') {
     const r = rect.r, P = 2 * Math.PI * r;
@@ -730,7 +762,9 @@ function perimeterPoint(rect, s) {
   u -= W; return { x: rect.minX, z: rect.maxZ - u, nx: -1, nz: 0, tx: 0, tz: -1 };
 }
 function perimeterS(rect, px, pz) {
-  if (rect.kind === 'eave') return THREE.MathUtils.clamp(px, rect.minX, rect.maxX) - rect.minX;
+  if (rect.kind === 'eave') {
+    return THREE.MathUtils.clamp((px - rect.ox) * rect.tx + (pz - rect.oz) * rect.tz, 0, rect.width);
+  }
   if (rect.kind === 'circle') {
     let theta = Math.atan2(pz - rect.cz, px - rect.cx);
     if (theta < 0) theta += Math.PI * 2;
@@ -757,15 +791,16 @@ function tryGrabLedge() {
     let bx, bz, dist, ix, iz;
     if (c.kind === 'eave') {
       // Grab the overhanging eave lip from below/outside when it's within reach.
-      const px = THREE.MathUtils.clamp(player.pos.x, c.minX, c.maxX);
-      const dz = player.pos.z - c.z;
-      dist = Math.hypot(player.pos.x - px, dz);
+      const u = THREE.MathUtils.clamp(
+        (player.pos.x - c.ox) * c.tx + (player.pos.z - c.oz) * c.tz, 0, c.width);
+      bx = c.ox + c.tx * u; bz = c.oz + c.tz * u;
+      const dx = player.pos.x - bx, dz = player.pos.z - bz;
+      dist = Math.hypot(dx, dz);
       if (dist > (touchUI ? 0.9 : 0.68)) continue;
-      const outward = dz * c.nz;
+      const outward = dx * c.nx + dz * c.nz;
       if (outward < -0.45) continue;               // don't grab from deep under/inside the roof
       if (player.pos.y > c.topY - 0.2) continue;   // not from on top of the roof / at lip height
-      bx = px; bz = c.z;
-      ix = 0; iz = -c.nz; // inward toward the roof
+      ix = -c.nx; iz = -c.nz; // inward toward the roof
     } else if (c.kind === 'circle') {
       const ddx = player.pos.x - c.cx, ddz = player.pos.z - c.cz;
       const dc = Math.hypot(ddx, ddz);
@@ -824,8 +859,10 @@ function startClimbFromHang(P) {
   if (tgt.kind === 'circle') { tx = tgt.cx; tz = tgt.cz; }
   else if (tgt.kind === 'eave') {
     // Mantle inward from the overhang lip onto the roof slope.
-    tx = THREE.MathUtils.clamp(tx, tgt.minX + 0.05, tgt.maxX - 0.05);
-    tz = tgt.z - tgt.nz * 0.55;
+    const u = THREE.MathUtils.clamp(
+      (P.x - tgt.ox) * tgt.tx + (P.z - tgt.oz) * tgt.tz, 0.05, tgt.width - 0.05);
+    tx = tgt.ox + tgt.tx * u - tgt.nx * 0.55;
+    tz = tgt.oz + tgt.tz * u - tgt.nz * 0.55;
   } else {
     tx = THREE.MathUtils.clamp(tx, tgt.minX + 0.05, tgt.maxX - 0.05);
     tz = THREE.MathUtils.clamp(tz, tgt.minZ + 0.05, tgt.maxZ - 0.05);
@@ -873,7 +910,7 @@ function updateHang(dt) {
   const move = wx * P.tx + wz * P.tz;
   const inward = -(wx * P.nx + wz * P.nz);
   hang.s += move * 1.15 * dt;
-  if (hang.rect.kind === 'eave') hang.s = THREE.MathUtils.clamp(hang.s, 0, hang.rect.maxX - hang.rect.minX);
+  if (hang.rect.kind === 'eave') hang.s = THREE.MathUtils.clamp(hang.s, 0, hang.rect.width);
   hang.shim = move;
   P = perimeterPoint(hang.rect, hang.s);
   player.pos.set(P.x + P.nx * 0.34, hang.feetY, P.z + P.nz * 0.34);
@@ -2205,7 +2242,7 @@ window.__zpf = {
     ropeInfo: ropeWalk ? { s: +ropeWalk.s.toFixed(2), len: +ropeWalk.rope.length.toFixed(2) } : ropeHang ? { s: +ropeHang.s.toFixed(2), len: +ropeHang.rope.length.toFixed(2) } : null,
     hangInfo: hang ? { kind: hang.rect.kind || 'rect', s: +hang.s.toFixed(2), topY: hang.rect.topY,
       ...(hang.rect.kind === 'circle' ? { cx: hang.rect.cx, cz: hang.rect.cz, r: hang.rect.r }
-        : hang.rect.kind === 'eave' ? { minX: hang.rect.minX, maxX: hang.rect.maxX, z: hang.rect.z, nz: hang.rect.nz }
+        : hang.rect.kind === 'eave' ? { ox: hang.rect.ox, oz: hang.rect.oz, tx: hang.rect.tx, tz: hang.rect.tz, nx: hang.rect.nx, nz: hang.rect.nz, width: hang.rect.width }
         : { minX: hang.rect.minX, maxX: hang.rect.maxX, minZ: hang.rect.minZ, maxZ: hang.rect.maxZ }) } : null,
     grapple: { active: grapple.active, ropeLen: grapple.ropeLen, anchor: grapple.anchor.toArray() },
   }),

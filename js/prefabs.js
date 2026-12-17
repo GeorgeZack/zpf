@@ -126,6 +126,15 @@ export function createCatalog(ctx) {
     }
   }
 
+  // Buildings and gates support quarter-turn rotation (0, 90, 180, 270 deg):
+  // collider footprints and roof profiles swap w/d on odd turns and store ry
+  // so the game's roof/eave math can rotate with the visual geometry.
+  function quarterTurn(o) {
+    const q = Math.round((o.ry || 0) / (Math.PI / 2));
+    const n = ((q % 4) + 4) % 4;
+    return { ry: n * Math.PI / 2, odd: (n % 2) === 1 };
+  }
+
   function buildHouse(style, o, g) {
     const w = o.w, d = o.d, h = o.h, roofH = o.roofH;
     const wallM = styleWall(style);
@@ -135,13 +144,15 @@ export function createCatalog(ctx) {
     g.add(body);
     addRoofLocal(g, w, d, roofH, h, wallM, roofMat());
     addClimbGuidesLocal(g, w, d, h);
-    ctx.addCollider(o.x, o.z, w, d, h);
+    const qt = quarterTurn(o);
+    const footW = qt.odd ? d : w, footD = qt.odd ? w : d;
+    ctx.addCollider(o.x, o.z, footW, footD, h);
     ctx.buildingProfiles.push({
-      x: o.x, z: o.z, w, d,
+      x: o.x, z: o.z, w: footW, d: footD,
       roofW: w + ROOF_OVERHANG * 2, roofD: d + ROOF_OVERHANG * 2,
-      wallH: h, roofH,
+      wallH: h, roofH, ry: qt.ry,
     });
-    ctx.minimapRects.push({ x: o.x, z: o.z, w, d, color: MINIMAP_COLORS[style] || '#aa9' });
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: footW, d: footD, color: MINIMAP_COLORS[style] || '#aa9' });
   }
 
   function buildTower(o, g) {
@@ -154,8 +165,10 @@ export function createCatalog(ctx) {
     addClimbGuidesLocal(g, w, d, h, 0);
     // flat roof cap (no decorative spire: the top is the playable platform)
     addBox(g, w, 0.12, d, roofMat(), 0, h + 0.03, 0);
-    ctx.addCollider(o.x, o.z, w, d, h + 0.09);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w, d, color: '#b0a696' });
+    const qt = quarterTurn(o);
+    const footW = qt.odd ? d : w, footD = qt.odd ? w : d;
+    ctx.addCollider(o.x, o.z, footW, footD, h + 0.09);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: footW, d: footD, color: '#b0a696' });
   }
 
   // ============================================================ STRUCTURES
@@ -188,10 +201,14 @@ export function createCatalog(ctx) {
     });
     addBox(g, 5.6, 0.55, 0.8, darkWoodMat, 0, 3.35, 0);
     addBox(g, 5.6, 0.07, 0.6, climbGuideMat, 0, 3.65, 0, { cast: false }); // purple lintel top
-    ctx.addCollider(o.x - 2.3, o.z, 0.9, 0.9, postH + 0.25);
-    ctx.addCollider(o.x + 2.3, o.z, 0.9, 0.9, postH + 0.25);
+    const qt = quarterTurn(o);
+    const c = Math.cos(qt.ry), s = Math.sin(qt.ry);
+    [-2.3, 2.3].forEach(lx => {
+      // local +X rotates to (cos, -sin) in world XZ
+      ctx.addCollider(o.x + lx * c, o.z - lx * s, 0.9, 0.9, postH + 0.25);
+    });
     // Lintel: solid overhead beam (minY), walk under it freely, run across the top.
-    ctx.addCollider(o.x, o.z, 5.6, 0.8, 3.62, 3.07);
+    ctx.addCollider(o.x, o.z, qt.odd ? 0.8 : 5.6, qt.odd ? 5.6 : 0.8, 3.62, 3.07);
   }
 
   function buildWell(o, g) {
