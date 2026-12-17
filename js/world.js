@@ -36,6 +36,8 @@ export function buildVillage(scene) {
   const texRoof = roofTexture(67);
   const texDoor = doorTexture();
   const darkWoodMat = std({ color: 0x3a2a1a, roughness: 0.95 });
+  // Purple handhold trails + ledge strips mark every climbable route.
+  const climbGuideMat = std({ color: 0x8b3dff, emissive: 0x5a1fd0, emissiveIntensity: 0.55, roughness: 0.45 });
   const ironMat = std({ color: 0x232329, roughness: 0.55, metalness: 0.6 });
   const stoneDarkMat = std({ color: 0x4c463e, roughness: 1 });
 
@@ -47,22 +49,19 @@ export function buildVillage(scene) {
     return texStone;
   }
 
+  // Buildings are plain, untextured test-area volumes now — flat colors only,
+  // slightly varied per building so masses still read separately.
+  const PLAIN_WALLS = { timber: 0xd9c69c, stone: 0x9a958c, stone2: 0x8f8a82, wood: 0x8a6a45, church: 0xb5ad9d };
   function wallMaterial(type, faceLen, height) {
-    const base = wallBase(type);
-    // Timber/wood/church textures are painted as a full storey (stone base / door
-    // band at the bottom), so only tile horizontally. Stone can tile both ways.
-    const rx = type === 'church' ? Math.max(1, Math.round(faceLen / 6)) : Math.max(1, Math.round(faceLen / 3.6));
-    const ry = type === 'stone' || type === 'stone2' ? Math.max(1, Math.round(height / 3)) : 1;
-    const mat = std({ map: cloneTex(base, rx, ry) });
-    mat.color.offsetHSL(0, 0, (rand() - 0.5) * 0.045);
+    void faceLen; void height;
+    const mat = std({ color: PLAIN_WALLS[type] ?? 0x999999, roughness: 0.95 });
+    mat.color.offsetHSL(0, 0, (rand() - 0.5) * 0.04);
     return mat;
   }
 
   function roofMaterial() {
-    const mat = std({ map: cloneTex(texRoof, 0.35, 0.35), roughness: 0.95 });
-    const tints = [0xffffff, 0xd8c8c8, 0xb9c0cc, 0xe0d0b8, 0xcbb7a4];
-    mat.color.setHex(tints[(rand() * tints.length) | 0]);
-    return mat;
+    const tints = [0x7a4a3a, 0x6b5a52, 0x5d6a7a, 0x8a5a44, 0x71584a];
+    return std({ color: tints[(rand() * tints.length) | 0], roughness: 0.95 });
   }
 
   function box(w, h, d, mat, x, y, z, opts = {}) {
@@ -99,10 +98,10 @@ export function buildVillage(scene) {
   }
 
   // ---------- doors & windows ----------
-  const doorMat = std({ map: texDoor, roughness: 0.9 });
+  const doorMat = std({ color: 0x5a4130, roughness: 0.9 });
   const frameMat = std({ color: 0x2e2013, roughness: 0.9 });
   const litGlassMat = new THREE.MeshStandardMaterial({
-    color: 0x3a2410, emissive: 0xff9c3f, emissiveIntensity: 1.9, roughness: 0.35, metalness: 0.1,
+    color: 0x33506e, emissive: 0x1a2736, emissiveIntensity: 0.5, roughness: 0.18, metalness: 0.35,
   });
   const darkGlassMat = std({ color: 0x141210, roughness: 0.25, metalness: 0.3 });
   const shutterMat = std({ color: 0x4d5a3a, roughness: 0.95 });
@@ -171,6 +170,22 @@ export function buildVillage(scene) {
   }
 
   // ---------- buildings ----------
+  // Purple ledge strips on all four eaves + zigzag handhold trails up the
+  // south and east faces: the visual "you can climb here" language.
+  function addClimbGuides(b) {
+    const stripY = b.h - 0.1;
+    box(b.w * 0.98, 0.13, 0.1, climbGuideMat, b.x, stripY, b.z + b.d / 2 + 0.05, { cast: false });
+    box(b.w * 0.98, 0.13, 0.1, climbGuideMat, b.x, stripY, b.z - b.d / 2 - 0.05, { cast: false });
+    box(0.1, 0.13, b.d * 0.98, climbGuideMat, b.x + b.w / 2 + 0.05, stripY, b.z, { cast: false });
+    box(0.1, 0.13, b.d * 0.98, climbGuideMat, b.x - b.w / 2 - 0.05, stripY, b.z, { cast: false });
+    const offS = Math.min(b.w * 0.25, 1.8), offE = Math.min(b.d * 0.25, 1.8);
+    for (let y = 0.75, i = 0; y < b.h - 0.3; y += 0.55, i++) {
+      const zig = (i % 2) ? 0.2 : -0.2;
+      box(0.38, 0.13, 0.09, climbGuideMat, b.x + offS + zig, y, b.z + b.d / 2 + 0.06, { cast: false, rz: zig });
+      box(0.09, 0.13, 0.38, climbGuideMat, b.x + b.w / 2 + 0.06, y, b.z + offE + zig, { cast: false, rx: zig });
+    }
+  }
+
   const buildings = [
     { type: 'timber', x: -13, z: -8, w: 8, d: 6, h: 3.9, door: 'south', roofH: 1.7 },
     { type: 'stone', x: 13, z: -8, w: 8, d: 6, h: 3.5, door: 'south', roofH: 1.5 },
@@ -197,6 +212,7 @@ export function buildVillage(scene) {
     scene.add(mesh);
 
     addRoof(b.x, b.h, b.z, b.w, b.d, b.roofH, type, true);
+    addClimbGuides(b);
     addDoor(b, b.door, b.type === 'church' ? 1.6 : 1.15, b.type === 'church' ? 2.9 : 2.15);
     facadeWindows(b, b.door, b.w >= 7 || b.d >= 7 ? 2 : 1);
     const opp = { south: 'north', north: 'south', east: 'west', west: 'east' }[b.door];
@@ -232,12 +248,19 @@ export function buildVillage(scene) {
     box(0.9, 1.1, 0.08, std({ color: 0x120e0a, roughness: 1 }), tx, 7.2, tz + 0.96, { cast: false });
     const bell = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.3, 0.42, 10), std({ color: 0x8a6f35, metalness: 0.75, roughness: 0.4 }));
     bell.position.set(tx, 7.15, tz + 1.02); scene.add(bell);
+    // purple handhold trails up the tower + ledge strips at its top
+    for (let y = 0.75, i = 0; y < 7.9; y += 0.55, i++) {
+      const zig = (i % 2) ? 0.18 : -0.18;
+      box(0.38, 0.13, 0.09, climbGuideMat, tx + zig, y, tz + 1.01, { cast: false, rz: zig });
+      box(0.09, 0.13, 0.38, climbGuideMat, tx + 1.01, y, tz + zig, { cast: false, rx: zig });
+    }
+    box(1.94, 0.13, 0.1, climbGuideMat, tx, 8.12, tz + 1.0, { cast: false });
+    box(0.1, 0.13, 1.94, climbGuideMat, tx + 1.0, 8.12, tz, { cast: false });
     addCollider(tx, tz, 1.9, 1.9, 8.2);
     minimapRects.push({ x: tx, z: tz, w: 1.9, d: 1.9, color: '#b0a696' });
     // stained glass above the church door
     const stained = new THREE.MeshStandardMaterial({
-      map: stainedGlassTexture(), transparent: true, alphaTest: 0.4,
-      emissive: 0xffffff, emissiveMap: stainedGlassTexture(), emissiveIntensity: 0.85, side: THREE.DoubleSide,
+      color: 0x6a4fd0, emissive: 0x3d2a80, emissiveIntensity: 0.55, roughness: 0.4, side: THREE.DoubleSide,
     });
     const sg = new THREE.Mesh(new THREE.PlaneGeometry(1.35, 2.0), stained);
     sg.position.set(-0.5, 4.35, -9.5 + 2.5 + 0.06); scene.add(sg);
@@ -246,7 +269,7 @@ export function buildVillage(scene) {
   // tavern sign hanging off the west facade by the door
   {
     const signTex = tavernSignTexture();
-    const signMat = std({ map: signTex, roughness: 0.9, side: THREE.DoubleSide });
+    const signMat = std({ color: 0x6e5233, roughness: 0.9, side: THREE.DoubleSide });
     const gx = 13.5 - 4 - 0.85, gz = 0.5 + 1.9;
     const bracket = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 1.15, 6), ironMat);
     bracket.rotation.z = Math.PI / 2; bracket.position.set(13.5 - 4 - 0.55, 3.15, gz);
@@ -271,6 +294,7 @@ export function buildVillage(scene) {
       : box(1.0, 0.22, len, stoneDarkMat, cx, 2.4, cz);
     cap.castShadow = false;
     addCollider(cx, cz, alongX ? len : 0.7, alongX ? 0.7 : len, 2.5);
+    box(alongX ? len : 0.24, 0.09, alongX ? 0.24 : len, climbGuideMat, cx, 2.56, cz, { cast: false });
     minimapRects.push({ x: cx, z: cz, w: alongX ? len : 0.7, d: alongX ? 0.7 : len, color: '#6e6a64' });
   }
   wallSegment(0, -13, 40, true);
@@ -421,7 +445,7 @@ export function buildVillage(scene) {
       const post = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.065, 2.45, 7), darkWoodMat);
       post.position.set(px, 1.22, pz); post.castShadow = true; g.add(post);
     });
-    const awning = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.07, 2.3), std({ map: tex, roughness: 0.95 }));
+    const awning = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.07, 2.3), std({ color: tex === awningTexA ? 0xa04030 : 0x4d6a44, roughness: 0.95 }));
     awning.position.set(0, 2.42, 0.15); awning.rotation.x = 0.16; awning.castShadow = true; g.add(awning);
     // goods: piles of apples/produce, cloth bolt, sacks behind
     const goodsCols = [0xb0402e, 0xd9822b, 0x7d9a3d];
@@ -593,7 +617,7 @@ export function buildVillage(scene) {
     placed++;
   }
 
-  const hillMat = std({ color: 0x2a2138, roughness: 1, flatShading: true });
+  const hillMat = std({ color: 0x66779a, roughness: 1, flatShading: true });
   for (let i = 0; i < 14; i++) {
     const a = (i / 14) * Math.PI * 2 + rand() * 0.3;
     const dist = 52 + rand() * 18;
@@ -603,7 +627,7 @@ export function buildVillage(scene) {
     cone.rotation.y = rand() * 3;
     scene.add(cone);
   }
-  const pineMat = std({ color: 0x1f2b1c, roughness: 1, flatShading: true });
+  const pineMat = std({ color: 0x2e4a2c, roughness: 1, flatShading: true });
   for (let i = 0; i < 46; i++) {
     const a = rand() * Math.PI * 2;
     const dist = 27 + rand() * 26;

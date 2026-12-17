@@ -60,7 +60,11 @@ fists; render scale/shadows are reduced to keep phones smooth.
   it and hang: shimmy sideways along the wall (around corners) at a
   deliberate pace, push toward the wall to climb up, push away to drop,
   or leap to the next ledge. Movement overall is tuned slower and more
-  methodical than a pure arcade parkour game.
+  methodical than a pure arcade parkour game. Every building is climbable
+  this way — grapple a facade, hang, shimmy, climb — including the church
+  tower (roof → tower face → top). Purple handhold trails and ledge
+  strips mark the routes; buildings are plain untextured volumes in a
+  daytime skybox test area focused on movement.
 - **Sprite zombies** — billboarded 2D canvas sprites with idle/shamble,
   pain-flash and squash-then-corpse death animations, three palette
   variants, knockback, separation steering, and ambient groans. For now

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { buildVillage } from './world.js';
 import { makeZombieMaterials, fistTexture, glowMaterial } from './sprites.js';
-import { moonTexture, mulberry32 } from './textures.js';
+import { mulberry32 } from './textures.js';
 import { Sfx } from './audio.js';
 
 const params = new URLSearchParams(location.search);
@@ -30,37 +30,40 @@ container.appendChild(renderer.domElement);
 const canvas = renderer.domElement;
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x241b33);
-scene.fog = new THREE.Fog(0x2b2135, 17, 58);
+scene.background = new THREE.Color(0x87b5e0);
+scene.fog = new THREE.Fog(0xbdd8f0, 30, 95);
 
 const camera = new THREE.PerspectiveCamera(innerWidth < innerHeight ? 84 : 72, innerWidth / innerHeight, 0.05, 160);
 camera.rotation.order = 'YXZ';
 scene.add(camera);
 
-// ---------------------------------------------------------------- sky dressing
+// ---------------------------------------------------------------- sky (daytime test area)
 {
-  const starGeo = new THREE.BufferGeometry();
-  const pts = [];
-  const r = mulberry32(777);
-  for (let i = 0; i < 420; i++) {
-    const a = r() * Math.PI * 2, e = 0.12 + r() * 1.25, d = 95;
-    pts.push(Math.cos(a) * Math.cos(e) * d, Math.sin(e) * d, Math.sin(a) * Math.cos(e) * d);
+  // Gradient sky dome via vertex colors (zenith -> horizon), no texture needed.
+  const skyGeo = new THREE.SphereGeometry(110, 24, 16);
+  const pos = skyGeo.attributes.position;
+  const cols = new Float32Array(pos.count * 3);
+  const zen = new THREE.Color(0x2f6fd0), mid = new THREE.Color(0x6fa8e8), hor = new THREE.Color(0xd8ecff);
+  const tmp = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const t = Math.max(0, pos.getY(i) / 110);
+    if (t < 0.45) tmp.copy(hor).lerp(mid, t / 0.45);
+    else tmp.copy(mid).lerp(zen, (t - 0.45) / 0.55);
+    cols[i * 3] = tmp.r; cols[i * 3 + 1] = tmp.g; cols[i * 3 + 2] = tmp.b;
   }
-  starGeo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  const stars = new THREE.Points(starGeo, new THREE.PointsMaterial({
-    color: 0xd6ddff, size: 0.7, map: dotTexture(), sizeAttenuation: true, transparent: true, opacity: 0.85, fog: false, depthWrite: false, alphaTest: 0.02,
-  }));
-  scene.add(stars);
-
-  const moon = new THREE.Sprite(new THREE.SpriteMaterial({ map: moonTexture(), transparent: true, fog: false, depthWrite: false }));
-  moon.position.set(-34, 26, -62);
-  moon.scale.set(13, 13, 1);
-  scene.add(moon);
+  skyGeo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  const sky = new THREE.Mesh(skyGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false }));
+  scene.add(sky);
+  // sun glow sprite in the direction of the key light
+  const sunSpr = new THREE.Sprite(glowMaterial('rgba(255,244,200,0.9)'));
+  sunSpr.position.set(-52, 62, -33);
+  sunSpr.scale.set(22, 22, 1);
+  scene.add(sunSpr);
 }
 
 // ---------------------------------------------------------------- lights
-scene.add(new THREE.HemisphereLight(0x8a7bb8, 0x3a2d20, 0.55));
-const sun = new THREE.DirectionalLight(0xffb37a, 1.6);
+scene.add(new THREE.HemisphereLight(0xbdd8ff, 0x8a7a5f, 0.95));
+const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
 sun.position.set(-22, 26, -14);
 sun.castShadow = true;
 sun.shadow.mapSize.setScalar(touchUI ? 1024 : 2048);
@@ -70,7 +73,7 @@ sun.shadow.camera.near = 1; sun.shadow.camera.far = 80;
 sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.03;
 scene.add(sun);
-const moonFill = new THREE.DirectionalLight(0x7a8fd0, 0.35);
+const moonFill = new THREE.DirectionalLight(0xbcd4ff, 0.25);
 moonFill.position.set(18, 30, 20);
 scene.add(moonFill);
 
@@ -403,7 +406,7 @@ const angleDiff = (a, b) => {
 // ---------------------------------------------------------------- grapple + climb + wall-run
 const solids3d = world.solids3d || [];
 const _eye = new THREE.Vector3(), _dir = new THREE.Vector3(), _body = new THREE.Vector3();
-const _to = new THREE.Vector3(), _hv = new THREE.Vector3(), _upv = new THREE.Vector3(0, 1, 0);
+const _to = new THREE.Vector3(), _hv = new THREE.Vector3(), _upv = new THREE.Vector3(0, 1, 0), _corr = new THREE.Vector3();
 
 function eyeDir() {
   const cp = Math.cos(player.pitch);
@@ -464,14 +467,22 @@ function releaseGrapple(withVisual = true) {
 }
 
 function applyGrappleConstraint() {
+  if (onGround) return; // grounded: the rope tugs but never teleports you
   _body.set(player.pos.x, player.pos.y + 1.3, player.pos.z);
   _to.copy(_body).sub(grapple.anchor);
   const d = _to.length();
   if (d <= grapple.ropeLen || d < 1e-4) return;
   _to.divideScalar(d);
-  player.pos.x += (grapple.anchor.x + _to.x * grapple.ropeLen) - _body.x;
-  player.pos.y += (grapple.anchor.y + _to.y * grapple.ropeLen) - _body.y;
-  player.pos.z += (grapple.anchor.z + _to.z * grapple.ropeLen) - _body.z;
+  // Cap the positional correction per frame so no lag spike can yank you
+  // across the map toward the anchor ("transported to the end of the wall").
+  _corr.set(
+    (grapple.anchor.x + _to.x * grapple.ropeLen) - _body.x,
+    (grapple.anchor.y + _to.y * grapple.ropeLen) - _body.y,
+    (grapple.anchor.z + _to.z * grapple.ropeLen) - _body.z,
+  );
+  const cl = _corr.length();
+  if (cl > 0.4) _corr.multiplyScalar(0.4 / cl);
+  player.pos.x += _corr.x; player.pos.y += _corr.y; player.pos.z += _corr.z;
   const vr = player.vel.x * _to.x + player.vel.y * _to.y + player.vel.z * _to.z;
   if (vr > 0) { player.vel.x -= vr * _to.x; player.vel.y -= vr * _to.y; player.vel.z -= vr * _to.z; }
 }
@@ -563,6 +574,7 @@ function tryGrabLedge() {
   if (!best) return false;
   const s0 = perimeterS(best.c, best.cx, best.cz);
   const P = perimeterPoint(best.c, s0);
+  if (Math.hypot(P.x - player.pos.x, P.z - player.pos.z) > 1.2) return false; // paranoia: never teleport to a ledge
   hang = {
     rect: best.c, s: s0,
     feetY: THREE.MathUtils.clamp(player.pos.y, best.c.topY - 1.55, best.c.topY - 0.95),
@@ -578,6 +590,7 @@ function tryGrabLedge() {
 }
 
 function startClimbFromHang(P) {
+  hangCooldownRect = hang.rect; hangCooldownT = 0.35; // don't instantly re-grab after mantling
   const tx = P.x - P.nx * 0.55, tz = P.z - P.nz * 0.55;
   climb = {
     t: 0, dur: 0.55,
@@ -1141,9 +1154,13 @@ function updatePlayer(dt) {
       _to.copy(grapple.anchor).sub(_body);
       const d = _to.length() || 1;
       _to.divideScalar(d);
-      const pull = 5 + 22 * THREE.MathUtils.clamp((d - 1.6) / 3, 0, 1);
-      player.vel.addScaledVector(_to, pull * dt);
-      if (d > 2.3) grapple.ropeLen = Math.max(2.3, grapple.ropeLen - 1.9 * dt);
+      if (onGround && d > grapple.ropeLen + 2.5) {
+        releaseGrapple(); // rope slipped while grounded — let go cleanly
+      } else {
+        const pull = 5 + 22 * THREE.MathUtils.clamp((d - 1.6) / 3, 0, 1);
+        player.vel.addScaledVector(_to, pull * dt);
+        if (d > 2.3 && !onGround) grapple.ropeLen = Math.max(2.3, grapple.ropeLen - 1.9 * dt);
+      }
     }
 
     // horizontal acceleration (snappy on ground, floaty in air — keep your momentum)
@@ -1612,6 +1629,7 @@ window.__zpf = {
   physics: () => ({
     y: player.pos.y, vy: player.vel.y, onGround,
     climbing: !!climb, hanging: !!hang, wallRunning: wallRun.active,
+    hangInfo: hang ? { s: +hang.s.toFixed(2), topY: hang.rect.topY, minX: hang.rect.minX, maxX: hang.rect.maxX, minZ: hang.rect.minZ, maxZ: hang.rect.maxZ } : null,
     grapple: { active: grapple.active, ropeLen: grapple.ropeLen, anchor: grapple.anchor.toArray() },
   }),
 };
