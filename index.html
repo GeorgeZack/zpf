@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ZPF — Zombie Power Fantasy</title>
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script>
+  // If the Three.js CDN can't be reached, say so instead of a black screen.
+  window.__zpfTimer = setTimeout(() => {
+    if (!window.__zpfReady) {
+      const el = document.getElementById('loadError');
+      if (el) el.style.display = 'flex';
+    }
+  }, 8000);
+</script>
+</head>
+<body>
+<div id="app"></div>
+
+<div id="vignette"></div>
+<div id="damageFlash"></div>
+
+<div id="crosshair"><span class="ch-dot"></span></div>
+<div id="hitmarker"><span class="hm hm1"></span><span class="hm hm2"></span><span class="hm hm3"></span><span class="hm hm4"></span></div>
+
+<div id="toast">
+  <div id="toastTitle"></div>
+  <div id="toastSub"></div>
+</div>
+
+<div id="hud">
+  <div id="healthWrap">
+    <div class="hud-label">HEALTH</div>
+    <div id="healthBar"><div id="healthFill"></div></div>
+    <div id="healthText">100</div>
+  </div>
+  <div id="stats">
+    <div id="waveText">Wave 1</div>
+    <div id="killsText">☠ 0</div>
+  </div>
+</div>
+
+<canvas id="minimap" width="184" height="128"></canvas>
+<div id="controlsHint">WASDmove · mouse look · click punch · SHIFT sprint · M map · R reset</div>
+
+<div id="overlay">
+  <div class="panel">
+    <div class="skull">☠</div>
+    <h1 id="overlayTitle">ZPF</h1>
+    <div class="subtitle">ZOMBIE POWER FANTASY</div>
+    <p id="overlayText">Dusk has fallen on the village. The dead are shambling in from the churchyard, and all you've got is a pair of fists and a grudge.</p>
+    <div id="overlayBtn">Click to play</div>
+    <div class="controls">
+      <span><b>WASD</b> move</span>
+      <span><b>Mouse</b> look</span>
+      <span><b>Click / F</b> punch</span>
+      <span><b>Shift</b> sprint</span>
+      <span><b>M</b> minimap</span>
+      <span><b>R</b> reset</span>
+    </div>
+    <div class="flavour">Right-click and left-click both work. Holding click keeps swinging.<br>Kills patch you up a little — it's a power fantasy, after all. `?demo=1` runs an autopilot scene.</div>
+  </div>
+</div>
+
+<div id="loadError">
+  <div class="panel">
+    <h1>Still loading…</h1>
+    <p>This demo loads Three.js from the jsDelivr CDN (pinned: three@0.160.0).<br>
+    Check your connection, or serve it somewhere with internet access.</p>
+  </div>
+</div>
+
+<script type="module" src="js/game.js"></script>
+</body>
+</html>

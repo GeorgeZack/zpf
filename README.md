@@ -1,0 +1,96 @@
+# ZPF — Zombie Power Fantasy
+
+A tiny Doom-flavoured first-person brawler-in-the-making: **2D sprite characters
+shambling through a real 3D medieval village**, built with
+[Three.js](https://threejs.org) (WebGL2). No build step, no assets — every
+texture and sprite is drawn procedurally in code at startup.
+
+![The village square at dusk](docs/screenshot.png)
+
+## Run it
+
+You need a local HTTP server (ES modules + pointer lock don't work from
+`file://`), and Three.js is loaded from the jsDelivr CDN (pinned to
+`three@0.160.0`), so the first load needs internet access.
+
+```sh
+./run.sh            # or: python3 -m http.server 8000
+# then open http://localhost:8000/
+```
+
+Add `?demo=1` to the URL for an autopilot scene (camera drifts, the demo
+throws hands when zombies wander up) — good for a quick look without clicking
+anything, or for screenshots.
+
+## Controls
+
+| Input            | Action                              |
+|------------------|-------------------------------------|
+| `W A S D` / arrows | move (mouse-look with pointer lock) |
+| Mouse            | look around                         |
+| Click / `F` / `Space` | punch (hold click to keep swinging) |
+| `Shift`          | sprint (with a little FOV kick)     |
+| `M`              | toggle minimap                      |
+| `R`              | reset                               |
+| `Esc`            | pause / release mouse               |
+
+## What's in the demo
+
+- **Smooth movement** — acceleration/friction velocity model with per-axis
+  collision (circle-vs-AABB plus prop circles), head-bob, strafe lean,
+  look-lag fist sway, sprint FOV kick.
+- **Sprite zombies** — billboarded 2D canvas sprites with idle/shamble,
+  attack-lunge, pain-flash and squash-then-corpse death animations, three
+  palette variants, knockback, separation steering, wander/chase AI with
+  line-of-sight checks, and ambient groans.
+- **Fists** — Doom-style sprite viewmodel (alternating left/right punches,
+  wind-up/extend/recover easing), blood bursts on connect, dust puffs when
+  you punch architecture, hitmarkers, and a small heal-on-kill so it stays a
+  power fantasy.
+- **The village** — box-built timber/stone/wood houses with gabled
+  shingle roofs, pretentious amounts of chimneys, a church with tower and
+  stained glass, a churchyard with suitably wobbly gravestones, tavern
+  (sign included), market stalls, a well, carts, barrels, a perimeter wall
+  with gate, dead trees, lampposts and wall torches with flickering lights
+  and drifting embers.
+- **Waves** — clear the square and the next, slightly larger horde shambles
+  in. Health regens after a few seconds out of trouble; dying drops you to
+  the cobbles (camera crumple included) with a retry.
+- **Procedural everything** — timber-frame plaster, stone, wood planks,
+  shingles, cobbles, stained glass, the moon: all painted on `<canvas>` at
+  boot with a seeded RNG, so the village is identical every load.
+- **Sound** — a tiny WebAudio synth (whooshes, flesh thuds, groans,
+  footsteps, wave horns). No audio files.
+
+## Layout
+
+```
+index.html          page shell, HUD DOM, import map (three@0.160.0 CDN)
+css/style.css       HUD / overlay / crosshair styling
+js/game.js          renderer, player controller, zombies, combat, waves, loop
+js/world.js         village construction (buildings, props, lights, colliders)
+js/textures.js      procedural canvas textures (walls, roofs, ground, doors…)
+js/sprites.js       procedural zombie frames, corpse, fists, flames, trees…
+js/audio.js         WebAudio synth SFX
+run.sh              python3 -m http.server 8317 (or your port of choice)
+```
+
+## Hacking notes / next steps
+
+Ideas waiting in the wings, roughly in order of fun-per-effort:
+
+- Weapons beyond fists (a woodcutter's axe is right there in the village).
+- Chargeable heavy punch; block/parry zombie lunges.
+- A couple more enemy types reusing the sprite pipeline (fast "runner",
+  fat brute, headless monk…).
+- Day/night cycle and weather; crows.
+- Interiors for the tavern/church (the buildings are solid boxes for now,
+  so this needs hollow wall construction).
+- Save high-wave/best-kills to `localStorage`.
+
+`window.__zpf` is exposed for poking at state from the devtools console
+(scene, camera, player, zombies, `tryPunch()`, `resetGame()`).
+
+## License
+
+MIT — see `LICENSE`. Punch freely.
