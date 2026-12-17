@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { groundTexture, grassTexture, dirtTexture, mulberry32 } from './textures.js';
 import { createCatalog } from './prefabs.js';
-import { MAP } from './map.js';
+import { MAPS, getMap } from './map.js';
 
 const std = (opts) => new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.0, ...opts });
 
@@ -31,6 +31,10 @@ function metaTree(node) {
 }
 
 export function buildVillage(scene) {
+  const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
+  const mapKey = params ? params.get('map') : null;
+  const map = getMap(mapKey);
+  const mapId = Object.keys(MAPS).find((k) => MAPS[k] === map) || 'village';
   const rand = mulberry32(2026);
   const colliders = [];        // AABBs {minX,maxX,minZ,maxZ,topY,minY}
   const circles = [];          // {x,z,r,topY}
@@ -118,7 +122,7 @@ export function buildVillage(scene) {
   // Build in category order so roofs exist before traversal prefabs auto-place
   // their bases on top of them, regardless of list order in map.js.
   const CATEGORY_ORDER = { buildings: 0, structures: 1, props: 2, traversal: 3, pickups: 4 };
-  const sorted = MAP.objects
+  const sorted = map.objects
     .map((obj, i) => ({ obj, i, cat: obj.prefab.split('.')[0] }))
     .sort((a, b) => (CATEGORY_ORDER[a.cat] ?? 9) - (CATEGORY_ORDER[b.cat] ?? 9) || a.i - b.i);
 
@@ -137,25 +141,63 @@ export function buildVillage(scene) {
   }
 
   // ---------- ground / backdrop (terrain context for the test area) ----------
-  const outer = new THREE.Mesh(new THREE.CircleGeometry(80, 48), std({ map: grassTexture(), roughness: 1 }));
-  outer.rotation.x = -Math.PI / 2; outer.position.y = -0.02; outer.receiveShadow = true;
-  outer.name = 'ground-outer';
-  scene.add(outer);
+  if (map.ground) {
+    // Data-driven ground for larger maps: grass outer circle + cobble base
+    // plane + arbitrary dirt/grass overlays. Texture repeats scale with size.
+    const g = map.ground;
+    const groundMat = (tex, w, d) => {
+      if (tex === 'grass') {
+        const t = grassTexture(); t.repeat.set(Math.max(1, w / 2.1), Math.max(1, d / 2.1));
+        return std({ map: t, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 });
+      }
+      if (tex === 'dirt') {
+        const t = dirtTexture(); t.repeat.set(Math.max(1, w / 2.8), Math.max(1, d / 2.8));
+        return std({ map: t, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 });
+      }
+      const t = groundTexture(); t.repeat.set(Math.max(1, w / 2.05), Math.max(1, d / 2.0));
+      return std({ map: t, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 });
+    };
+    const outerTex = grassTexture();
+    outerTex.repeat.setScalar(g.outerRepeat ?? 50);
+    const outer = new THREE.Mesh(new THREE.CircleGeometry(g.outerRadius ?? 80, 64), std({ map: outerTex, roughness: 1 }));
+    outer.rotation.x = -Math.PI / 2; outer.position.y = -0.02; outer.receiveShadow = true;
+    outer.name = 'ground-outer';
+    scene.add(outer);
+    if (g.base) {
+      const b = g.base;
+      const base = new THREE.Mesh(new THREE.PlaneGeometry(b.w, b.d), groundMat(b.tex, b.w, b.d));
+      base.rotation.x = -Math.PI / 2; base.position.set(b.x ?? 0, 0.01, b.z ?? 0); base.receiveShadow = true;
+      base.name = 'ground-town';
+      scene.add(base);
+    }
+    (g.overlays || []).forEach((ov, i) => {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(ov.w, ov.d), groundMat(ov.tex, ov.w, ov.d));
+      m.rotation.x = -Math.PI / 2;
+      m.position.set(ov.x ?? 0, 0.03 + i * 0.004, ov.z ?? 0);
+      m.receiveShadow = true;
+      scene.add(m);
+    });
+  } else {
+    const outer = new THREE.Mesh(new THREE.CircleGeometry(80, 48), std({ map: grassTexture(), roughness: 1 }));
+    outer.rotation.x = -Math.PI / 2; outer.position.y = -0.02; outer.receiveShadow = true;
+    outer.name = 'ground-outer';
+    scene.add(outer);
 
-  const town = new THREE.Mesh(new THREE.PlaneGeometry(41, 28), std({ map: groundTexture(), roughness: 1 }));
-  town.rotation.x = -Math.PI / 2; town.position.y = 0.01; town.receiveShadow = true;
-  town.name = 'ground-town';
-  scene.add(town);
+    const town = new THREE.Mesh(new THREE.PlaneGeometry(41, 28), std({ map: groundTexture(), roughness: 1 }));
+    town.rotation.x = -Math.PI / 2; town.position.y = 0.01; town.receiveShadow = true;
+    town.name = 'ground-town';
+    scene.add(town);
 
-  const dirtTexNS = cloneTex(dirtTexture(), 1.2, 9);
-  const dirtTexEW = cloneTex(dirtTexture(), 13, 1.2);
-  const pathNS = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 27), std({ map: dirtTexNS, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
-  pathNS.rotation.x = -Math.PI / 2; pathNS.position.set(0, 0.03, 0.5); pathNS.receiveShadow = true; scene.add(pathNS);
-  const pathEW = new THREE.Mesh(new THREE.PlaneGeometry(39, 3.2), std({ map: dirtTexEW, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
-  pathEW.rotation.x = -Math.PI / 2; pathEW.position.set(0, 0.03, 1); pathEW.receiveShadow = true; scene.add(pathEW);
+    const dirtTexNS = cloneTex(dirtTexture(), 1.2, 9);
+    const dirtTexEW = cloneTex(dirtTexture(), 13, 1.2);
+    const pathNS = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 27), std({ map: dirtTexNS, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
+    pathNS.rotation.x = -Math.PI / 2; pathNS.position.set(0, 0.03, 0.5); pathNS.receiveShadow = true; scene.add(pathNS);
+    const pathEW = new THREE.Mesh(new THREE.PlaneGeometry(39, 3.2), std({ map: dirtTexEW, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
+    pathEW.rotation.x = -Math.PI / 2; pathEW.position.set(0, 0.03, 1); pathEW.receiveShadow = true; scene.add(pathEW);
 
-  const yard = new THREE.Mesh(new THREE.PlaneGeometry(6.5, 5.5), std({ map: cloneTex(grassTexture(), 3, 3), roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
-  yard.rotation.x = -Math.PI / 2; yard.position.set(-6.8, 0.03, -9.5); yard.receiveShadow = true; scene.add(yard);
+    const yard = new THREE.Mesh(new THREE.PlaneGeometry(6.5, 5.5), std({ map: cloneTex(grassTexture(), 3, 3), roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
+    yard.rotation.x = -Math.PI / 2; yard.position.set(-6.8, 0.03, -9.5); yard.receiveShadow = true; scene.add(yard);
+  }
 
   // ---------- grapple solids: every standable box/cylinder top + roof ridges ----------
   const solids3d = [];
@@ -190,9 +232,10 @@ export function buildVillage(scene) {
     flameMats: [],
     minimapRects,
     catalog: publicCatalog,
-    mapName: MAP.name,
-    bounds: MAP.bounds,
-    playerSpawn: MAP.playerSpawn,
-    zombieSpawns: MAP.zombieSpawns,
+    mapName: map.name,
+    mapId,
+    bounds: map.bounds,
+    playerSpawn: map.playerSpawn,
+    zombieSpawns: map.zombieSpawns,
   };
 }

@@ -556,3 +556,79 @@ export function fistTexture() {
   tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
   return tex;
 }
+
+// Boot/leg seen from the front for the first-person kick viewmodel. The sole
+// leads the kick (toe up), with a trouser leg trailing off the bottom edge.
+export function kickFootTexture() {
+  const c = makeCanvas(256, 320);
+  const x = c.getContext('2d');
+  const r = mulberry32(77);
+  const outline = 'rgba(34,20,10,0.85)';
+
+  // Trouser leg rising from the bottom of the frame behind the boot.
+  const legGrad = x.createLinearGradient(0, 320, 0, 186);
+  legGrad.addColorStop(0, '#3f2f20'); legGrad.addColorStop(0.55, '#5c4832'); legGrad.addColorStop(1, '#6b543a');
+  x.fillStyle = legGrad;
+  x.beginPath();
+  x.moveTo(86, 320); x.lineTo(102, 190); x.lineTo(154, 190); x.lineTo(172, 320);
+  x.closePath(); x.fill();
+  x.strokeStyle = outline; x.lineWidth = 5; x.stroke();
+  // trouser folds
+  x.strokeStyle = 'rgba(24,15,8,0.55)'; x.lineWidth = 5; x.lineCap = 'round';
+  [[104, 316, 112, 250, 116, 214], [128, 320, 130, 264, 131, 222], [152, 316, 146, 254, 143, 214]].forEach(([ax, ay, bx, by, cx, cy]) => {
+    x.beginPath(); x.moveTo(ax, ay); x.quadraticCurveTo(bx, by, cx, cy); x.stroke();
+  });
+  x.strokeStyle = 'rgba(210,178,128,0.28)'; x.lineWidth = 3;
+  x.beginPath(); x.moveTo(96, 312); x.lineTo(108, 210); x.stroke();
+
+  // Boot upper silhouette (dark leather) around the sole.
+  const bootGrad = x.createLinearGradient(66, 44, 190, 232);
+  bootGrad.addColorStop(0, '#74482a'); bootGrad.addColorStop(0.55, '#563318'); bootGrad.addColorStop(1, '#3a2010');
+  x.fillStyle = bootGrad;
+  x.beginPath(); x.roundRect(64, 44, 128, 188, 58); x.fill();
+  x.strokeStyle = outline; x.lineWidth = 7; x.stroke();
+  // boot upper rim highlight + stitched cuff near the ankle
+  x.strokeStyle = 'rgba(214,166,110,0.4)'; x.lineWidth = 4;
+  x.beginPath(); x.roundRect(72, 52, 112, 170, 50); x.stroke();
+  x.strokeStyle = 'rgba(28,16,8,0.7)'; x.lineWidth = 3;
+  x.beginPath(); x.moveTo(82, 212); x.quadraticCurveTo(128, 230, 174, 212); x.stroke();
+
+  // Sole pad facing the viewer (toe at the top, heel at the bottom).
+  const soleGrad = x.createLinearGradient(84, 60, 172, 218);
+  soleGrad.addColorStop(0, '#a88962'); soleGrad.addColorStop(0.45, '#8b6b48'); soleGrad.addColorStop(1, '#63462b');
+  x.fillStyle = soleGrad;
+  x.beginPath(); x.roundRect(82, 60, 92, 156, 40); x.fill();
+  x.strokeStyle = '#29170b'; x.lineWidth = 6; x.stroke();
+
+  // Inner stitched border
+  x.strokeStyle = 'rgba(236,210,164,0.5)'; x.lineWidth = 2.5; x.setLineDash([6, 6]);
+  x.beginPath(); x.roundRect(90, 68, 76, 140, 32); x.stroke();
+  x.setLineDash([]);
+
+  // Tread grooves: toe pad crease, forefoot grooves, heel crease.
+  x.strokeStyle = 'rgba(44,26,13,0.72)'; x.lineWidth = 5; x.lineCap = 'round';
+  x.beginPath(); x.moveTo(94, 108); x.quadraticCurveTo(128, 120, 162, 108); x.stroke();
+  [128, 142, 156].forEach(y => { x.beginPath(); x.moveTo(95, y); x.lineTo(161, y); x.stroke(); });
+  x.beginPath(); x.moveTo(97, 172); x.quadraticCurveTo(128, 182, 159, 172); x.stroke();
+  x.beginPath(); x.moveTo(104, 194); x.lineTo(152, 194); x.stroke();
+
+  // Toe highlight + sole edge shading
+  x.fillStyle = 'rgba(240,212,166,0.32)';
+  x.beginPath(); x.ellipse(112, 84, 24, 14, -0.25, 0, 7); x.fill();
+  const shade = x.createLinearGradient(82, 0, 174, 0);
+  shade.addColorStop(0, 'rgba(255,235,200,0.10)'); shade.addColorStop(0.45, 'rgba(255,235,200,0)'); shade.addColorStop(1, 'rgba(30,15,6,0.32)');
+  x.fillStyle = shade;
+  x.beginPath(); x.roundRect(82, 60, 92, 156, 40); x.fill();
+
+  // Dirt + scuffs
+  for (let i = 0; i < 22; i++) {
+    x.fillStyle = `rgba(66,44,24,${0.25 + r() * 0.35})`;
+    x.beginPath(); x.arc(92 + r() * 72, 72 + r() * 132, 1 + r() * 2.2, 0, 7); x.fill();
+  }
+  x.strokeStyle = 'rgba(52,32,16,0.6)'; x.lineWidth = 2.5;
+  x.beginPath(); x.moveTo(148, 100); x.lineTo(157, 110); x.stroke();
+
+  const tex = toSpriteTexture(c);
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}

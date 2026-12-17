@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { buildVillage } from './world.js';
-import { makeZombieMaterials, fistTexture, glowMaterial } from './sprites.js';
+import { makeZombieMaterials, fistTexture, kickFootTexture, glowMaterial } from './sprites.js';
 import { mulberry32 } from './textures.js';
 import { Sfx } from './audio.js';
 
@@ -328,7 +328,9 @@ fistTexL.needsUpdate = true;
 function makeFist(side) {
   const g = new THREE.Group();
   const mat = new THREE.MeshBasicMaterial({
-    map: side > 0 ? fistTexR : fistTexL,
+    // Hands flipped L<->R: the unmirrored hand art sits on the left, its
+    // mirror on the right.
+    map: side > 0 ? fistTexL : fistTexR,
     transparent: true, depthWrite: false, color: 0xb3a08e, toneMapped: false,
   });
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.29, 0.29), mat);
@@ -340,6 +342,19 @@ function makeFist(side) {
 const fistL = makeFist(-1);
 const fistR = makeFist(1);
 camera.add(fistL.group, fistR.group);
+
+// Kick viewmodel: a boot/leg sprite that swings up from below the view.
+const footGroup = new THREE.Group();
+{
+  const footMat = new THREE.MeshBasicMaterial({
+    map: kickFootTexture(), transparent: true, depthWrite: false, color: 0xcfc0ae, toneMapped: false,
+  });
+  const footMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.40, 0.50), footMat);
+  footMesh.renderOrder = 21;
+  footGroup.add(footMesh);
+}
+footGroup.visible = false;
+camera.add(footGroup);
 
 // ---------------------------------------------------------------- DOM refs
 const $ = (id) => document.getElementById(id);
@@ -1580,6 +1595,19 @@ function applyFist(fist, side, ext, bobOffX, bobOffY) {
   fist.hand.rotation.z = -side * ext * 0.16;
 }
 
+function applyFoot(ext, side) {
+  const aspectScale = camera.aspect < 1 ? 0.82 : 1;
+  const restX = side * 0.16, kickX = side * 0.045;
+  footGroup.position.set(
+    restX + (kickX - restX) * ext - sway.x * 0.3,
+    -0.72 + 0.42 * ext + sway.y * 0.22,
+    -0.58 - 0.16 * ext,
+  );
+  footGroup.scale.setScalar((0.9 + ext * 0.34) * aspectScale);
+  // Foot swings up from below, tilting upright as the boot drives forward.
+  footGroup.rotation.set(-0.18 + ext * 0.28, -side * 0.18 * (1 - ext), side * 0.26 * (1 - ext) - side * 0.04 * ext);
+}
+
 function updateFists(dt, speedFactor) {
   // sway spring (look lag)
   const k = 110, damp = 13;
@@ -1588,24 +1616,30 @@ function updateFists(dt, speedFactor) {
   sway.x += sway.vx * dt;
   sway.y += sway.vy * dt;
 
-  let extL = 0, extR = 0;
+  let extL = 0, extR = 0, footExt = 0;
   if (punchT > 0) {
     const p = 1 - punchT / punchDur;
     const ext = p < 0.45
       ? 1 - Math.pow(1 - p / 0.45, 3)
       : 1 - Math.pow((p - 0.45) / 0.55, 2) * 0.9;
-    if (punchSide < 0) extL = ext; else extR = ext;
-    if (punchSide < 0) extR = ext * 0.25; else extL = ext * 0.25;
+    if (punchKick) {
+      footExt = ext; // kick drives the boot/leg viewmodel instead of a fist
+    } else {
+      if (punchSide < 0) extL = ext; else extR = ext;
+      if (punchSide < 0) extR = ext * 0.25; else extL = ext * 0.25;
+    }
   }
   if (grapple.active || grapple.visualT > 0) extR = Math.max(extR, 0.55);
   if (hang || ropeHang || flagSwing) { extL = Math.max(extL, 0.65); extR = Math.max(extR, 0.65); }
   const bobA = Math.sin(bobPhase) * 0.014 * speedFactor;
   const bobB = Math.sin(bobPhase + Math.PI) * 0.014 * speedFactor;
   const bobYA = -Math.abs(Math.sin(bobPhase)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4) * 0.0035;
-  let bobYB = -Math.abs(Math.sin(bobPhase + Math.PI)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4 + 0.6) * 0.0035;
-  if (punchKick && punchT > 0) bobYB -= extR * 0.07; // kick drives the fist low
+  const bobYB = -Math.abs(Math.sin(bobPhase + Math.PI)) * 0.016 * speedFactor + Math.sin(elapsed * 1.4 + 0.6) * 0.0035;
   applyFist(fistL, -1, extL, bobB * 0.6, bobYB);
   applyFist(fistR, 1, extR, bobA * 0.6, bobYA);
+  const showFoot = punchKick && punchT > 0 && !thirdPerson;
+  footGroup.visible = showFoot;
+  if (showFoot) applyFoot(footExt, punchSide);
   fistL.group.visible = !thirdPerson;
   fistR.group.visible = !thirdPerson;
 }

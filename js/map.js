@@ -11,7 +11,9 @@
 // traversal -> pickups), so a flag or tightrope placed on a roof automatically
 // finds that roof's height even if it sits further down this list.
 
-export const MAP = {
+import { MARKET_TOWN } from './maps/market-town.js';
+
+const VILLAGE = {
   name: 'Zombie Power Fantasy village',
 
   bounds: { minX: -30, maxX: 30, minZ: -24, maxZ: 34 },
@@ -125,3 +127,19 @@ export const MAP = {
     { x: -6.5, z: -9.2 }, { x: 0.0, z: 16.5 },
   ],
 };
+
+// Hand-authored maps selectable with `?map=<name>`. The original village stays
+// the default when no map is requested.
+export const MAPS = {
+  village: VILLAGE,
+  'market-town': MARKET_TOWN,
+};
+
+export function getMap(name) {
+  if (!name) return VILLAGE;
+  const key = String(name).trim().toLowerCase().replace(/[\s_]+/g, '-');
+  if (key === 'town' || key === 'market') return MARKET_TOWN;
+  return MAPS[key] || VILLAGE;
+}
+
+export const MAP = VILLAGE;
