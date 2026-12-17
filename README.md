@@ -42,9 +42,10 @@ anything, or for screenshots.
 stick to move (push it fully to sprint), drag anywhere else to look,
 on-screen `JUMP` / `HOOK` / `PUNCH` buttons, and a pause button top-left.
 Tap the menu to start. Portrait screens get a wider FOV and smaller
-fists; render scale/shadows are reduced to keep phones smooth. Hanging a
-ledge on touch tops you out automatically after a moment unless you keep
-the stick sideways to shimmy (stick down drops, `JUMP` leaps).
+fists; render scale/shadows are reduced to keep phones smooth. Climbing
+on touch is hands-off: press into a purple-marked wall to grab the
+holds, then a neutral stick climbs the face hand-over-hand (sideways
+stick shimmies, stick down drops, `JUMP` leaps).
 
 ## What's in the demo
 
@@ -76,12 +77,12 @@ the stick sideways to shimmy (stick down drops, `JUMP` leaps).
   wind-up/extend/recover easing), plus an `E` kick with huge knockback;
   blood bursts on connect, dust puffs when you punch architecture,
   hitmarkers, and a small heal-on-kill so it stays a power fantasy.
-- **The village** — box-built timber/stone/wood houses with gabled
-  shingle roofs, pretentious amounts of chimneys, a church with tower and
-  stained glass, a churchyard with suitably wobbly gravestones, tavern
-  (sign included), market stalls, a well, carts, barrels, a perimeter wall
-  with gate, dead trees, lampposts and wall torches with flickering lights
-  and drifting embers.
+- **The village** — a stripped movement test area: plain box houses with
+  gabled roofs, church with tower, tavern block, market stalls, well
+  (just the base), cart, crates/barrels/sacks/hay, tavern tables,
+  churchyard fence with plain slab gravestones, and the perimeter wall
+  with gate. Only geometry you can collide with, stand on, hang from, or
+  grapple — no decorative clutter, windows, or dressing.
 - **Waves** — punch/kick every target down and the next, slightly larger
   batch shambles in.
 - **Procedural everything** — timber-frame plaster, stone, wood planks,

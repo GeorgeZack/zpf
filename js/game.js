@@ -558,7 +558,7 @@ function perimeterS(rect, px, pz) {
 // Grab a ledge: airborne near a wall top, moving/pressing toward it (or
 // reeled in by the grapple). You hang there — methodical, not a teleport up.
 function tryGrabLedge() {
-  if (hang || climb || climbCooldown > 0 || onGround || hangCooldownT > 0) return false;
+  if (hang || climb || climbCooldown > 0 || hangCooldownT > 0) return false;
   let best = null;
   for (const c of climbRects) {
     if (c === hangCooldownRect) continue;
@@ -567,11 +567,13 @@ function tryGrabLedge() {
     const dx = player.pos.x - cx, dz = player.pos.z - cz;
     const dist = Math.hypot(dx, dz);
     if (dist < 0.05 || dist > (touchUI ? 0.85 : 0.62)) continue;
-    if (player.pos.y < c.topY - 1.9 || player.pos.y > c.topY + 0.35) continue;
+    if (player.pos.y > c.topY + 0.35) continue;
     const ix = (cx - player.pos.x) / dist, iz = (cz - player.pos.z) / dist;
     const wishIn = parkour.wishX * ix + parkour.wishZ * iz;
     const velToward = player.vel.x * ix + player.vel.z * iz;
-    if (wishIn < 0.25 && velToward < 1.2 && !grapple.active) continue;
+    // Grounded: only a deliberate push into the wall grabs (no accidental
+    // snags while walking past). Airborne: momentum or grapple also counts.
+    if (onGround ? wishIn < 0.6 : (wishIn < 0.25 && velToward < 1.2 && !grapple.active)) continue;
     if (player.vel.y > 4.5) continue;
     if (!best || dist < best.dist) best = { c, cx, cz, dist, ix, iz, wishIn };
   }
@@ -581,7 +583,7 @@ function tryGrabLedge() {
   if (Math.hypot(P.x - player.pos.x, P.z - player.pos.z) > 1.2) return false; // paranoia: never teleport to a ledge
   hang = {
     rect: best.c, s: s0,
-    feetY: THREE.MathUtils.clamp(player.pos.y, best.c.topY - 1.55, best.c.topY - 0.95),
+    feetY: THREE.MathUtils.clamp(player.pos.y, 0.25, best.c.topY - 0.95),
     shim: 0, age: 0, scrapeT: 0, prevInward: Math.max(0, best.wishIn),
   };
   player.pos.set(P.x + P.nx * 0.34, hang.feetY, P.z + P.nz * 0.34);
@@ -647,15 +649,21 @@ function updateHang(dt) {
   }
   if (jumpBufT > 0) { leapFromHang(P); jumpBufT = 0; return; }
   if (inward < -0.55) { dropFromHang(P); return; }
+  const atTop = hang.feetY >= hang.rect.topY - 1.55;
+  const climbFace = () => {
+    if (atTop) { startClimbFromHang(P); return true; }
+    hang.feetY = Math.min(hang.rect.topY - 1.55, hang.feetY + 1.15 * dt);
+    player.pos.y = hang.feetY;
+    return false;
+  };
   if (touchUI) {
-    // Simpler mobile scheme: shimmy with a sideways stick to stay hanging;
-    // otherwise the climb tops you out (sooner if you push toward the wall).
-    const shimmying = Math.abs(move) > 0.3;
-    if ((!shimmying && hang.age > 0.7) || (inward > 0.35 && hang.age > 0.4)) { startClimbFromHang(P); return; }
+    // Mobile: shimmy with a sideways stick; anything else (neutral or
+    // pushing in) climbs the holds. Stick down (above) drops.
+    if (Math.abs(move) <= 0.3) climbFace();
+  } else if (inward > 0.55) {
+    climbFace();
   }
-  const freshPress = inward > 0.55 && hang.prevInward <= 0.55;
-  if (inward > -0.55) hang.prevInward = inward;
-  if (inward > 0.55 && (freshPress || hang.age > 1.2)) startClimbFromHang(P);
+
 }
 
 function detectWallRun(dt) {
@@ -1190,7 +1198,8 @@ function updatePlayer(dt) {
       }
     }
     // mantling onto ledges while airborne (jump arcs and grapple reels both feed this)
-    if (!onGround && !wallRun.active) tryGrabLedge();
+    if (!wallRun.active) tryGrabLedge();
+    if (hang) return; // just grabbed — hang branch takes over next frame
 
     // gravity (wall-running mostly ignores it)
     const wasGround = onGround;
