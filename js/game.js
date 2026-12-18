@@ -491,7 +491,7 @@ const testHud = $('testHud');
 
 // ---------------------------------------------------------------- ?test=1 observation mode
 const TEST_CENTER = { x: (world.bounds.minX + world.bounds.maxX) / 2, z: (world.bounds.minZ + world.bounds.maxZ) / 2 };
-const TEST_CAM_HEIGHT = 22;      // 22 m above the map centre (~72 ft)
+const TEST_CAM_HEIGHT = 32;      // 32 m above the map centre (~105 ft)
 const TEST_CAM_FOV = 78;
 const TEST_BAIT_LIFETIME = 90;   // bait disappears after 90 s
 const TEST_HOLD = 8;             // linger at the map centre before circling
@@ -646,7 +646,7 @@ const { colliders, circles, bounds } = world;
 // after the map is built; queries only touch nearby cells instead of scanning
 // the whole town for every zombie (critical with 1000+ zombies).
 const NAV_CELL = 4.0;
-const NAV_PAD = 0.6; // >= largest moving radius (zombie 0.46) + margin
+const NAV_PAD = 0.72; // >= largest moving radius (zombie 0.60) + margin
 let navGrid = null;
 function ensureNavGrid() {
   if (navGrid) return navGrid;
@@ -1719,12 +1719,12 @@ const zombieMats = await makeZombieMaterials();
 // single overlapping blob.
 const ZOMBIE_W = 1.56, ZOMBIE_H = 2.34;
 const ZOMBIE_CENTER_H = 0.98;
-const ZOMBIE_COLLIDE_R = 0.46;  // world wall/prop collision radius (was 0.34)
-const ZOMBIE_CORPSE_R = 0.38;
-const ZOMBIE_SEP_DIST = 1.28;   // preferred center-to-center spacing (was 0.72)
+const ZOMBIE_COLLIDE_R = 0.60;  // world wall/prop collision radius (diameter 1.20)
+const ZOMBIE_CORPSE_R = 0.46;
+const ZOMBIE_SEP_DIST = 1.60;   // preferred center-to-center spacing (wide bodies)
 const ZOMBIE_SEP_CELL = 2.0;    // spatial-hash cell for O(N) separation queries
-const ZOMBIE_SEP_MAX = 1.5;     // clamp summed separation displacement
-const ZOMBIE_SEP_FORCE = 1.8;
+const ZOMBIE_SEP_MAX = 1.8;     // clamp summed separation displacement
+const ZOMBIE_SEP_FORCE = 1.9;
 // Aggro lock: once a swarm has engaged, it only gives up when the player has
 // genuinely escaped (far away or high out of vertical reach) for a sustained
 // period — never just because a stationary player is briefly out of sight.
@@ -3153,9 +3153,9 @@ function triggerDebugSwarm(count = 100, opts = {}) {
     }
     x = Math.max(bounds.minX + 0.8, Math.min(bounds.maxX - 0.8, x));
     z = Math.max(bounds.minZ + 0.8, Math.min(bounds.maxZ - 0.8, z));
-    if (!pointFree(x, z, 0.5)) continue;
+    if (!pointFree(x, z, ZOMBIE_COLLIDE_R + 0.04)) continue;
     // Don't spawn a new wave on top of existing bodies; fan it out instead.
-    if (!zombieSpotFree(x, z, ZOMBIE_SEP_DIST * 0.82)) continue;
+    if (!zombieSpotFree(x, z, ZOMBIE_SEP_DIST * 0.84)) continue;
     const zb = createZombie(x, z, hpVal, swarm);
     zb.debug = debug;
     created++;
