@@ -63,13 +63,22 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
   prefab to place it at the view centre. Click an object to select it, drag to
   rearrange, Shift+click for multi-select.
 - **Rotate / duplicate / delete** with the toolbar or `Q` / `E`, `Ctrl+D`,
-  `Delete`. Buildings, stalls and gates rotate in 90° steps — all collider
-  footprints, roof slopes and eave climb lips rotate with them in-game. Props
-  and flags rotate in configurable steps; walls toggle axis; fence runs and
-  tightrope endpoints rotate around their midpoint.
+  `Delete`. Buildings and interior pieces rotate freely in **1° steps** — their
+  oriented colliders (OBB), roof slopes and eave climb lips rotate with them
+  in-game. Stalls, gates and siege engines use 90° steps; props and flags use
+  configurable steps; walls toggle axis; fence runs and tightrope endpoints
+  rotate around their midpoint.
+- **Hollow / enterable buildings**: select any building (except the windmill)
+  and tick **Hollow / enterable shell** in the Inspector, then choose the door
+  side (`S/N/E/W`) and optional window openings. The builder emits real-thickness
+  wall segments, doorway/window gaps, a raised floor slab and matching
+  per-wall colliders while keeping the roof/eave parkour profile. Furnish the
+  interior with the **Interior** palette (walls/doorways/arches/windows, loft
+  floors, stairs/ladder, railing, hearth, bed, table, bench, stool, cupboard,
+  barrel rack, cellar hatch).
 - **Inspector** (right) edits position, rotation and every prefab option
-  (building `w/d/h/roofH`, wall length/axis, flag colour/pole height, tightrope
-  endpoints, spawn positions, map bounds/name).
+  (building `w/d/h/roofH`, hollow/door/windows, wall length/axis, flag
+  colour/pole height, tightrope endpoints, spawn positions, map bounds/name).
 - **Ground texture painting**: press `P` (or the Paint button) and brush
   Cobble, Dirt, Grass, Mud, Ash, Blood or Eraser onto the ground with adjustable
   size and opacity. Strokes are stored in world space in `map.groundPaint` and
@@ -267,6 +276,7 @@ js/prefabs.js       prefab catalog tree + builders (the object library)
 js/map.js           map registry + hand-authored village layout (spawns, bounds)
 js/maps/market-town.js  large medieval market-town map (parkour showcase)
 js/world.js         map builder: instantiates catalog, registers colliders & traversal
+js/collision.js     shared 2D circle/OBB/ray collision helpers
 js/textures.js      procedural canvas textures (ground, grass, wood, moon...)
 js/sprites.js       procedural zombie frames, corpse, fists, flames...
 js/audio.js         WebAudio synth SFX
@@ -278,7 +288,7 @@ run.sh              python3 -m http.server 8317 (loopback)
 - Copy prefab ids from `window.__zpf.catalog` into `js/map.js` to expand the
   map; add new prefabs as leaves in the catalog tree under the right category.
 - Weapons beyond fists; hostile zombie AI returns (keep roofs as escape routes).
-- Interiors for tavern/church (buildings are solid boxes for now).
+- Multi-storey interior lofts/ceilings and a grid-based interior wall-drawing mode.
 - Day/night cycle and weather; save high scores to `localStorage`.
 
 ## License

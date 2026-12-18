@@ -239,45 +239,139 @@ export function createCatalog(ctx) {
     }
   }
 
+  // Local-offset oriented collider (arbitrary yaw) for buildings/interiors.
+  function addLocalObbCollider(o, lx, lz, lw, ld, topY, minY = 0) {
+    const ry = o.ry || 0;
+    const cos = Math.cos(ry), sin = Math.sin(ry);
+    const wx = o.x + lx * cos + lz * sin;
+    const wz = o.z - lx * sin + lz * cos;
+    return ctx.addCollider(wx, wz, lw, ld, topY, minY, ry);
+  }
+
+  // Hollow enterable shell: floor slab + four real-thickness walls with a
+  // walk-through doorway (doorSide: S/N/E/W) and optional window openings.
+  // Every wall piece registers an exact OBB collider (same rotation as group).
+  function buildHollowShell(g, o, wallM, h, style) {
+    const w = o.w, d = o.d;
+    const t = Math.min(0.45, Math.max(0.18, o.wallT ?? 0.34));
+    const doorSide = ['S', 'N', 'E', 'W'].includes(o.doorSide) ? o.doorSide : 'S';
+    const floorMat = std({ color: 0x6b5238, roughness: 1 });
+    // Floor slab (top 0.08 m; walkable step)
+    addBox(g, w - t * 2, 0.08, d - t * 2, floorMat, 0, 0.04, 0, { cast: false });
+    addLocalObbCollider(o, 0, 0, w - t * 2, d - t * 2, 0.08, 0);
+
+    const sides = [
+      { key: 'N', axis: 'x', len: w, sgn: -1 },
+      { key: 'S', axis: 'x', len: w, sgn: 1 },
+      { key: 'W', axis: 'z', len: d, sgn: -1 },
+      { key: 'E', axis: 'z', len: d, sgn: 1 },
+    ];
+    for (const side of sides) {
+      const len = side.len;
+      const openings = [];
+      if (side.key === doorSide) {
+        const dw = Math.min(o.doorW ?? 1.6, len * 0.46);
+        const dh = Math.min(o.doorH ?? 2.25, Math.max(1.7, h - 0.2));
+        openings.push({ t0: -dw / 2, t1: dw / 2, y0: 0, y1: dh, door: true });
+      }
+      if (o.windows !== false && h >= 2.35 && len >= 3.0) {
+        const nWin = len >= 6.5 ? 2 : 1;
+        const ww = Math.min(0.86, len * 0.22);
+        const sill = Math.min(1.08, h * 0.44);
+        const top = Math.min(h - 0.32, sill + 0.82);
+        if (top - sill > 0.4) {
+          for (let i = 0; i < nWin; i++) {
+            const c = nWin === 1 ? 0 : -len * 0.24 + i * len * 0.48;
+            const t0 = c - ww / 2, t1 = c + ww / 2;
+            const conflict = openings.some(op => !(t1 < op.t0 - 0.3 || t0 > op.t1 + 0.3));
+            if (!conflict) openings.push({ t0, t1, y0: sill, y1: top, window: true });
+          }
+        }
+      }
+      openings.sort((a, b) => a.t0 - b.t0);
+      const addWallPiece = (t0, t1, y0, y1) => {
+        if (t1 - t0 < 0.035 || y1 - y0 < 0.035) return;
+        const midT = (t0 + t1) / 2, pieceLen = t1 - t0, pieceH = y1 - y0, midY = (y0 + y1) / 2;
+        let lx, lz, bw, bd;
+        if (side.axis === 'x') {
+          lx = midT; lz = side.sgn * (d / 2 - t / 2);
+          bw = pieceLen; bd = t;
+        } else {
+          lx = side.sgn * (w / 2 - t / 2); lz = midT;
+          bw = t; bd = pieceLen;
+        }
+        addBox(g, bw, pieceH, bd, wallM, lx, midY, lz);
+        addLocalObbCollider(o, lx, lz, bw, bd, y1, y0);
+      };
+      let cursor = -len / 2;
+      for (const op of openings) {
+        if (op.t0 > cursor) addWallPiece(cursor, op.t0, 0, h);
+        if (op.y0 > 0.03) addWallPiece(op.t0, op.t1, 0, op.y0);
+        if (op.y1 < h - 0.03) addWallPiece(op.t0, op.t1, op.y1, h);
+        cursor = Math.max(cursor, op.t1);
+      }
+      if (cursor < len / 2) addWallPiece(cursor, len / 2, 0, h);
+    }
+  }
+
+  function rotatedFootprint(o, w, d) {
+    const ry = o.ry || 0;
+    const c = Math.abs(Math.cos(ry)), s = Math.abs(Math.sin(ry));
+    return { w: c * w + s * d, d: s * w + c * d };
+  }
+
   function buildHouse(style, o, g) {
     const w = o.w, d = o.d, h = o.h, roofH = o.roofH;
+    const ry = o.ry || 0;
     const wallM = styleWall(style);
-    const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallM);
-    body.position.y = h / 2;
-    body.castShadow = true; body.receiveShadow = true;
-    g.add(body);
-    // damp/grime plinth band around the base — cheap grounding + material mood
-    addBox(g, w + 0.04, 0.5, d + 0.04, grimeMat(style), 0, 0.25, 0, { cast: false });
-    if (o.details !== false) addFacadeDetails(g, w, d, h, style);
+    if (o.hollow) {
+      buildHollowShell(g, o, wallM, h, style);
+    } else {
+      const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallM);
+      body.position.y = h / 2;
+      body.castShadow = true; body.receiveShadow = true;
+      g.add(body);
+      // damp/grime plinth band around the base — cheap grounding + material mood
+      addBox(g, w + 0.04, 0.5, d + 0.04, grimeMat(style), 0, 0.25, 0, { cast: false });
+      if (o.details !== false) addFacadeDetails(g, w, d, h, style);
+    }
     addRoofLocal(g, w, d, roofH, h, wallM, roofMat());
     addClimbGuidesLocal(g, w, d, h);
-    const qt = quarterTurn(o);
-    const footW = qt.odd ? d : w, footD = qt.odd ? w : d;
-    ctx.addCollider(o.x, o.z, footW, footD, h);
+    if (!o.hollow) ctx.addCollider(o.x, o.z, w, d, h, 0, ry);
     ctx.buildingProfiles.push({
-      x: o.x, z: o.z, w: footW, d: footD,
+      x: o.x, z: o.z, w, d,
       roofW: w + ROOF_OVERHANG * 2, roofD: d + ROOF_OVERHANG * 2,
-      wallH: h, roofH, ry: qt.ry,
+      wallH: h, roofH, ry,
     });
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: footW, d: footD, color: MINIMAP_COLORS[style] || '#aa9' });
+    const fp = rotatedFootprint(o, w, d);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: fp.w, d: fp.d, color: MINIMAP_COLORS[style] || '#aa9' });
   }
 
   function buildTower(o, g, style = 'church') {
     const w = o.w, d = o.d, h = o.h;
+    const ry = o.ry || 0;
     const wallM = styleWall(style);
-    const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallM);
-    body.position.y = h / 2;
-    body.castShadow = true; body.receiveShadow = true;
-    g.add(body);
-    addBox(g, w + 0.04, 0.6, d + 0.04, grimeMat(style), 0, 0.3, 0, { cast: false });
-    addFacadeDetails(g, w, d, h, style === 'church' ? 'church' : 'castle');
+    if (o.hollow) {
+      buildHollowShell(g, o, wallM, h, style);
+    } else {
+      const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallM);
+      body.position.y = h / 2;
+      body.castShadow = true; body.receiveShadow = true;
+      g.add(body);
+      addBox(g, w + 0.04, 0.6, d + 0.04, grimeMat(style), 0, 0.3, 0, { cast: false });
+      addFacadeDetails(g, w, d, h, style === 'church' ? 'church' : 'castle');
+    }
     addClimbGuidesLocal(g, w, d, h, 0);
     // flat roof cap (no decorative spire: the top is the playable platform)
     addBox(g, w, 0.12, d, roofMat(), 0, h + 0.03, 0);
-    const qt = quarterTurn(o);
-    const footW = qt.odd ? d : w, footD = qt.odd ? w : d;
-    ctx.addCollider(o.x, o.z, footW, footD, h + 0.09);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: footW, d: footD, color: MINIMAP_COLORS[style] || '#b0a696' });
+    if (o.hollow) {
+      // overhead roof slab so hollow tower interiors keep a ceiling/platform
+      ctx.addCollider(o.x, o.z, w, d, h + 0.09, h - 0.06, ry);
+    } else {
+      ctx.addCollider(o.x, o.z, w, d, h + 0.09, 0, ry);
+    }
+    const fp = rotatedFootprint(o, w, d);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: fp.w, d: fp.d, color: MINIMAP_COLORS[style] || '#b0a696' });
   }
 
   // ============================================================ STRUCTURES
@@ -526,7 +620,6 @@ export function createCatalog(ctx) {
   }
 
   function buildWindmill(o, g) {
-    const qt = quarterTurn(o); g.rotation.y = qt.ry;
     const r = o.r ?? 2.2, h = o.h ?? 6.4;
     const wallM = styleWall('castle');
     addCyl(g, r * 0.84, r, h, wallM, 0, h / 2, 0, 16);
@@ -541,7 +634,7 @@ export function createCatalog(ctx) {
     const hub = addCyl(g, 0.2, 0.2, 0.45, darkWoodMat, 0, hubY, hubZ, 8);
     hub.rotation.x = Math.PI / 2;
     for (let i = 0; i < 4; i++) {
-      const a = i * Math.PI / 2 + (o.ry || 0);
+      const a = i * Math.PI / 2;
       const px = Math.cos(a), py = Math.sin(a);
       addBeam(g, 0, hubY, hubZ, px * len, hubY + py * len, hubZ, 0.11, poleWoodMat);
       addBox(g, len * 0.62, 0.07, 0.72, canvasMat, px * len * 0.58, hubY + py * len * 0.58, hubZ + 0.16, { rz: a });
@@ -1347,6 +1440,183 @@ export function createCatalog(ctx) {
     ctx.addCircle(o.x, o.z, 0.72, 0.44);
   }
 
+  // ============================================================ INTERIOR KIT BUILDERS
+  // Modular interior pieces (phase 2): walls/doorways/windows, loft floor,
+  // stairs/ladder, railing, hearth and furniture. All use exact OBB colliders
+  // rotated with ry so they line up inside 1-degree-rotated buildings.
+  function buildInteriorWall(style, variant = 'solid') {
+    return (o, g) => {
+      const len = o.len ?? 3.0, h = o.h ?? 2.6, thick = o.thick ?? 0.24;
+      const mat = styleWall(style);
+      const trim = style === 'timber' ? darkWoodMat : stoneDarkMat;
+      const addPiece = (x0, x1, y0, y1) => {
+        if (x1 - x0 < 0.03 || y1 - y0 < 0.03) return;
+        addBox(g, x1 - x0, y1 - y0, thick, mat, (x0 + x1) / 2, (y0 + y1) / 2, 0);
+        addLocalObbCollider(o, (x0 + x1) / 2, 0, x1 - x0, thick, y1, y0);
+      };
+      if (variant === 'window') {
+        const ww = Math.min(0.95, len * 0.34);
+        const sill = Math.min(1.05, h * 0.42);
+        const top = Math.min(h - 0.3, sill + 0.85);
+        addPiece(-len / 2, -ww / 2, 0, h);
+        addPiece(ww / 2, len / 2, 0, h);
+        addPiece(-ww / 2, ww / 2, 0, sill);
+        addPiece(-ww / 2, ww / 2, top, h);
+        addBox(g, ww + 0.16, 0.08, thick + 0.06, trim, 0, sill - 0.04, 0, { cast: false });
+        addBox(g, ww + 0.16, 0.08, thick + 0.06, trim, 0, top + 0.04, 0, { cast: false });
+        addBox(g, 0.08, top - sill, thick + 0.05, trim, 0, (sill + top) / 2, 0, { cast: false });
+        return;
+      }
+      if (variant === 'door' || variant === 'arch') {
+        const ow = Math.min(variant === 'arch' ? 1.45 : 1.2, len * 0.46);
+        const oh = Math.min(variant === 'arch' ? 2.3 : 2.12, h - 0.22);
+        addPiece(-len / 2, -ow / 2, 0, h);
+        addPiece(ow / 2, len / 2, 0, h);
+        addPiece(-ow / 2, ow / 2, oh, h);
+        addBox(g, 0.12, oh, thick + 0.07, trim, -ow / 2 - 0.06, oh / 2, 0, { cast: false });
+        addBox(g, 0.12, oh, thick + 0.07, trim, ow / 2 + 0.06, oh / 2, 0, { cast: false });
+        addBox(g, ow + 0.24, 0.16, thick + 0.08, trim, 0, oh + 0.08, 0, { cast: false });
+        if (variant === 'arch') addBox(g, ow * 0.92, 0.1, thick + 0.06, trim, 0, oh - 0.32, 0, { cast: false });
+        return;
+      }
+      addPiece(-len / 2, len / 2, 0, h);
+      addBox(g, len, 0.12, thick + 0.05, trim, 0, 0.12, 0, { cast: false });
+    };
+  }
+
+  function buildInteriorFloor(o, g, stone = false) {
+    const w = o.w ?? 3.0, d = o.d ?? 3.0, th = o.thick ?? 0.18, baseY = o.baseY ?? 2.6;
+    addBox(g, w, th, d, stone ? greyStoneMat : brownWoodMat, 0, baseY + th / 2, 0);
+    ctx.addCollider(o.x, o.z, w, d, baseY + th, baseY, o.ry || 0);
+  }
+
+  function buildInteriorStairs(o, g, ladder = false) {
+    const w = o.w ?? (ladder ? 0.9 : 1.2);
+    const len = o.len ?? (ladder ? 1.25 : 3.0);
+    const height = o.height ?? 2.4;
+    const steps = Math.max(2, Math.min(24, Math.round(o.steps ?? 8)));
+    const stepH = height / steps;
+    const stepD = len / steps;
+    if (ladder) {
+      for (const sx of [-w / 2, w / 2]) addBeam(g, sx, 0, -len / 2, sx, height, len / 2, 0.09, poleWoodMat);
+      for (let i = 0; i < steps; i++) {
+        const top = (i + 1) * stepH;
+        const z = -len / 2 + (i + 0.5) * stepD;
+        addBox(g, w, 0.07, 0.1, woodPropMat, 0, top, z);
+        addLocalObbCollider(o, 0, z, w, stepD, top, 0);
+      }
+    } else {
+      for (let i = 0; i < steps; i++) {
+        const top = (i + 1) * stepH;
+        const z = -len / 2 + (i + 0.5) * stepD;
+        addBox(g, w, top, stepD, i % 2 ? brownWoodMat : woodPropMat, 0, top / 2, z);
+        addLocalObbCollider(o, 0, z, w, stepD, top, 0);
+      }
+      for (const sx of [-w / 2 - 0.05, w / 2 + 0.05]) {
+        addBeam(g, sx, 0.12, -len / 2, sx, height - 0.05, len / 2, 0.1, darkWoodMat);
+      }
+    }
+  }
+
+  function buildInteriorRailing(o, g) {
+    const len = o.len ?? 2.4, h = o.h ?? 1.0;
+    const mat = o.stone ? greyStoneMat : darkWoodMat;
+    addBox(g, len, 0.1, 0.14, mat, 0, h - 0.05, 0);
+    addBox(g, len, 0.08, 0.1, mat, 0, 0.35, 0);
+    const n = Math.max(2, Math.round(len / 0.75) + 1);
+    for (let i = 0; i < n; i++) {
+      const x = -len / 2 + i * (len / (n - 1));
+      addBox(g, 0.12, h, 0.14, mat, x, h / 2, 0);
+    }
+    ctx.addCollider(o.x, o.z, len, 0.18, h, 0, o.ry || 0);
+  }
+
+  function buildInteriorHearth(o, g) {
+    const w = o.w ?? 1.8, d = o.d ?? 0.8, h = o.h ?? 2.35;
+    const stoneM = styleWall('stone');
+    addBox(g, w, h, d, stoneM, 0, h / 2, 0);
+    addBox(g, w + 0.14, 0.14, d + 0.18, stoneDarkMat, 0, h + 0.05, 0, { cast: false });
+    addBox(g, w * 0.52, h * 0.5, 0.12, capMat, 0, h * 0.29, d / 2 + 0.02, { cast: false });
+    addBox(g, w * 0.46, 0.08, 0.24, emberMat, 0, 0.2, d / 2 + 0.06, { cast: false });
+    addCone(g, w * 0.13, 0.34, flameMat, 0, 0.42, d / 2 + 0.04, 6);
+    addBox(g, w * 0.72, 0.13, 0.3, darkWoodMat, 0, h * 0.55, d / 2 + 0.08, { cast: false });
+    ctx.addCollider(o.x, o.z, w + 0.14, d + 0.16, h + 0.12, 0, o.ry || 0);
+  }
+
+  function buildInteriorBed(o, g) {
+    const w = o.w ?? 1.15, d = o.d ?? 2.15;
+    addBox(g, w, 0.28, d, brownWoodMat, 0, 0.24, 0);
+    addBox(g, w - 0.12, 0.24, d - 0.16, canvasMat, 0, 0.5, 0);
+    addBox(g, w - 0.16, 0.09, d * 0.55, clothRedMat, 0, 0.63, d * 0.19, { cast: false });
+    addBox(g, w * 0.72, 0.16, 0.42, canvasMat, 0, 0.67, -d / 2 + 0.35, { cast: false });
+    addBox(g, w, 0.9, 0.12, darkWoodMat, 0, 0.55, -d / 2 + 0.05);
+    addBox(g, w, 0.5, 0.1, darkWoodMat, 0, 0.55, d / 2 - 0.05);
+    ctx.addCollider(o.x, o.z, w, d, 0.68, 0, o.ry || 0);
+  }
+
+  function buildInteriorLongTable(o, g) {
+    const w = o.w ?? 2.4, d = o.d ?? 1.0;
+    addBox(g, w, 0.12, d, darkWoodMat, 0, 0.88, 0);
+    for (const sx of [-w * 0.4, w * 0.4]) for (const sz of [-d * 0.34, d * 0.34]) {
+      addBox(g, 0.12, 0.82, 0.12, poleWoodMat, sx, 0.41, sz);
+    }
+    addBox(g, w * 0.78, 0.08, 0.14, poleWoodMat, 0, 0.3, 0);
+    addBox(g, 0.28, 0.06, 0.28, canvasMat, -w * 0.2, 0.97, 0, { cast: false });
+    addCyl(g, 0.08, 0.1, 0.22, clayMat, w * 0.22, 1.06, 0.08, 8);
+    ctx.addCollider(o.x, o.z, w, d, 0.94, 0, o.ry || 0);
+  }
+
+  function buildInteriorBench(o, g) {
+    const w = o.w ?? 1.8, d = o.d ?? 0.46;
+    addBox(g, w, 0.12, d, woodPropMat, 0, 0.48, 0);
+    for (const sx of [-w * 0.36, w * 0.36]) for (const sz of [-d * 0.3, d * 0.3]) {
+      addBox(g, 0.12, 0.44, 0.12, darkWoodMat, sx, 0.22, sz);
+    }
+    ctx.addCollider(o.x, o.z, w, d, 0.54, 0, o.ry || 0);
+  }
+
+  function buildInteriorStool(o, g) {
+    const w = o.w ?? 0.48, d = o.d ?? 0.48;
+    addCyl(g, w * 0.5, w * 0.44, 0.1, woodPropMat, 0, 0.48, 0, 10);
+    for (const sx of [-0.15, 0.15]) for (const sz of [-0.15, 0.15]) addBox(g, 0.08, 0.44, 0.08, darkWoodMat, sx, 0.22, sz);
+    ctx.addCircle(o.x, o.z, Math.max(w, d) * 0.52, 0.53);
+  }
+
+  function buildInteriorCupboard(o, g) {
+    const w = o.w ?? 1.3, d = o.d ?? 0.56, h = o.h ?? 2.05;
+    addBox(g, w, h, d, brownWoodMat, 0, h / 2, 0);
+    addBox(g, w * 0.42, h * 0.78, 0.06, darkWoodMat, -w * 0.24, h * 0.52, d / 2 + 0.035, { cast: false });
+    addBox(g, w * 0.42, h * 0.78, 0.06, darkWoodMat, w * 0.24, h * 0.52, d / 2 + 0.035, { cast: false });
+    addBox(g, 0.06, 0.28, 0.06, ironMat, -0.05, h * 0.52, d / 2 + 0.08, { cast: false });
+    addBox(g, 0.06, 0.28, 0.06, ironMat, 0.05, h * 0.52, d / 2 + 0.08, { cast: false });
+    addBox(g, w + 0.08, 0.1, d + 0.08, darkWoodMat, 0, h + 0.05, 0, { cast: false });
+    ctx.addCollider(o.x, o.z, w + 0.08, d + 0.06, h + 0.1, 0, o.ry || 0);
+  }
+
+  function buildInteriorBarrelShelf(o, g) {
+    const w = o.w ?? 1.65, d = o.d ?? 0.56, h = o.h ?? 1.8;
+    for (const sx of [-w / 2, w / 2]) addBox(g, 0.12, h, d, poleWoodMat, sx, h / 2, 0);
+    for (const y of [0.18, 0.86, h - 0.04]) addBox(g, w, 0.11, d, darkWoodMat, 0, y, 0);
+    for (const [x, r, sc] of [[-0.48, 0.24, 0.8], [0.38, 0.22, 0.72]]) {
+      addCyl(g, r, r * 0.92, 0.58 * sc, woodPropMat, x, 0.96 + 0.29 * sc, 0, 10);
+    }
+    addBox(g, w, 0.1, d, woodPropMat, 0, h - 0.06, 0);
+    ctx.addCollider(o.x, o.z, w, d, h, 0, o.ry || 0);
+  }
+
+  function buildInteriorCellarHatch(o, g) {
+    const w = o.w ?? 1.35, d = o.d ?? 1.35;
+    addBox(g, w, 0.12, d, brownWoodMat, 0, 0.14, 0);
+    addBox(g, w + 0.16, 0.08, 0.16, darkWoodMat, 0, 0.2, -d / 2);
+    addBox(g, w + 0.16, 0.08, 0.16, darkWoodMat, 0, 0.2, d / 2);
+    addBox(g, 0.16, 0.08, d + 0.16, darkWoodMat, -w / 2, 0.2, 0);
+    addBox(g, 0.16, 0.08, d + 0.16, darkWoodMat, w / 2, 0.2, 0);
+    for (const x of [-w * 0.28, w * 0.28]) addBox(g, 0.07, 0.06, d, ironMat, x, 0.22, 0, { cast: false });
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.03, 6, 14), ironMat);
+    ring.rotation.x = Math.PI / 2; ring.position.set(0, 0.24, 0); g.add(ring);
+    ctx.addCollider(o.x, o.z, w + 0.16, d + 0.16, 0.23, 0, o.ry || 0);
+  }
+
   // ============================================================ CATALOG TREE
   const tree = {
     buildings: {
@@ -1520,6 +1790,47 @@ export function createCatalog(ctx) {
         },
       },
     },
+    interior: {
+      label: 'Interior',
+      children: {
+        walls: {
+          label: 'Walls & Doorways',
+          children: {
+            timber: leaf('interior.wall.timber', 'Timber interior wall', { len: 3.0, h: 2.6, thick: 0.24, ry: 0 }, buildInteriorWall('timber', 'solid')),
+            plaster: leaf('interior.wall.plaster', 'Plaster interior wall', { len: 3.0, h: 2.6, thick: 0.24, ry: 0 }, buildInteriorWall('daub', 'solid')),
+            stone: leaf('interior.wall.stone', 'Stone interior wall', { len: 3.0, h: 2.6, thick: 0.28, ry: 0 }, buildInteriorWall('stone', 'solid')),
+            brick: leaf('interior.wall.brick', 'Brick interior wall', { len: 3.0, h: 2.6, thick: 0.24, ry: 0 }, buildInteriorWall('brick', 'solid')),
+            timberDoorway: leaf('interior.wall.timberDoorway', 'Timber wall with doorway', { len: 3.2, h: 2.6, thick: 0.24, ry: 0 }, buildInteriorWall('timber', 'door')),
+            plasterDoorway: leaf('interior.wall.plasterDoorway', 'Plaster wall with doorway', { len: 3.2, h: 2.6, thick: 0.24, ry: 0 }, buildInteriorWall('daub', 'door')),
+            stoneArch: leaf('interior.wall.stoneArch', 'Stone wall with archway', { len: 3.6, h: 2.8, thick: 0.32, ry: 0 }, buildInteriorWall('stone', 'arch')),
+            plasterWindow: leaf('interior.wall.plasterWindow', 'Wall with window opening', { len: 3.0, h: 2.6, thick: 0.24, ry: 0 }, buildInteriorWall('daub', 'window')),
+          },
+        },
+        floors: {
+          label: 'Floors, Stairs & Openings',
+          children: {
+            woodFloor: leaf('interior.floor.wood', 'Wood loft / floor platform', { w: 3.0, d: 3.0, thick: 0.18, baseY: 2.6, ry: 0 }, (o, g) => buildInteriorFloor(o, g, false)),
+            stoneFloor: leaf('interior.floor.stone', 'Stone floor / loft platform', { w: 3.0, d: 3.0, thick: 0.22, baseY: 2.6, ry: 0 }, (o, g) => buildInteriorFloor(o, g, true)),
+            stairs: leaf('interior.stairs.wood', 'Wood stairs (stepped, climbable)', { w: 1.2, len: 3.0, height: 2.4, steps: 8, ry: 0 }, (o, g) => buildInteriorStairs(o, g, false)),
+            ladder: leaf('interior.stairs.ladder', 'Wooden ladder-stair', { w: 0.9, len: 1.25, height: 2.4, steps: 8, ry: 0 }, (o, g) => buildInteriorStairs(o, g, true)),
+            railing: leaf('interior.railing.wood', 'Wood railing segment', { len: 2.4, h: 1.0, ry: 0 }, buildInteriorRailing),
+            cellarHatch: leaf('interior.furniture.cellarHatch', 'Cellar hatch (low platform)', { w: 1.35, d: 1.35, ry: 0 }, buildInteriorCellarHatch),
+          },
+        },
+        furniture: {
+          label: 'Furniture & Fixtures',
+          children: {
+            hearth: leaf('interior.hearth.fireplace', 'Stone hearth / fireplace', { w: 1.8, d: 0.8, h: 2.35, ry: 0 }, buildInteriorHearth),
+            bed: leaf('interior.furniture.bed', 'Wooden bed', { w: 1.15, d: 2.15, ry: 0 }, buildInteriorBed),
+            longTable: leaf('interior.furniture.longTable', 'Long table', { w: 2.4, d: 1.0, ry: 0 }, buildInteriorLongTable),
+            bench: leaf('interior.furniture.bench', 'Wood bench', { w: 1.8, d: 0.46, ry: 0 }, buildInteriorBench),
+            stool: leaf('interior.furniture.stool', 'Wooden stool', { w: 0.48, d: 0.48 }, buildInteriorStool),
+            cupboard: leaf('interior.furniture.cupboard', 'Wooden cupboard', { w: 1.3, d: 0.56, h: 2.05, ry: 0 }, buildInteriorCupboard),
+            barrelShelf: leaf('interior.furniture.barrelShelf', 'Barrel rack / shelf', { w: 1.65, d: 0.56, h: 1.8, ry: 0 }, buildInteriorBarrelShelf),
+          },
+        },
+      },
+    },
     props: {
       label: 'Props',
       children: {
@@ -1598,6 +1909,19 @@ export function createCatalog(ctx) {
       },
     },
   };
+
+  // Every buildHouse/buildTower building gets hollow-shell options; windmill
+  // is the only building prefab without the wall-shell builder.
+  const markBuildingInteriors = (node) => {
+    if (node.build) {
+      if (node.id !== 'buildings.farm.windmill') {
+        node.defaults = { hollow: false, doorSide: 'S', windows: true, ...node.defaults };
+      }
+      return;
+    }
+    if (node.children) Object.values(node.children).forEach(markBuildingInteriors);
+  };
+  markBuildingInteriors(tree.buildings);
 
   return tree;
 }

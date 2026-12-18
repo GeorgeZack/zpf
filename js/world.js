@@ -3,6 +3,7 @@ import { groundTexture, grassTexture, dirtTexture, mulberry32 } from './textures
 import { createCatalog } from './prefabs.js';
 import { MAPS, getMap } from './map.js';
 import { renderGroundPaint, paintRect } from './ground-paint.js';
+import { pointInCollider } from './collision.js';
 
 const std = (opts) => new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.0, ...opts });
 
@@ -38,7 +39,7 @@ export function buildVillage(scene, opts = {}) {
   const map = opts.map || getMap(mapKey, { ignoreDraft });
   const mapId = opts.mapId || Object.keys(MAPS).find((k) => MAPS[k] === map) || 'village';
   const rand = mulberry32(2026);
-  const colliders = [];        // AABBs {minX,maxX,minZ,maxZ,topY,minY}
+  const colliders = [];        // OBBs: {cx,cz,hw,hd,cos,sin,ry,minX..maxX,minZ..maxZ (broadphase),topY,minY}
   const circles = [];          // {x,z,r,topY}
   const buildingProfiles = []; // {x,z,w,d,wallH,roofH} — roof slopes are walkable
   const minimapRects = [];
@@ -52,7 +53,7 @@ export function buildVillage(scene, opts = {}) {
   worldRoot.name = 'World';
   scene.add(worldRoot);
   const roots = {};
-  for (const cat of ['buildings', 'structures', 'props', 'traversal', 'pickups']) {
+  for (const cat of ['buildings', 'structures', 'interior', 'props', 'traversal', 'pickups']) {
     const g = new THREE.Group();
     g.name = cat;
     roots[cat] = g;
@@ -60,8 +61,16 @@ export function buildVillage(scene, opts = {}) {
   }
 
   // ---------- builder context (world-space registration helpers) ----------
-  const addCollider = (x, z, w, d, topY = Infinity, minY = 0) => {
-    const c = { minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2, topY, minY };
+  const addCollider = (x, z, w, d, topY = Infinity, minY = 0, ry = 0) => {
+    const hw = w / 2, hd = d / 2;
+    const cos = Math.cos(ry), sin = Math.sin(ry);
+    const ex = Math.abs(cos) * hw + Math.abs(sin) * hd;
+    const ez = Math.abs(sin) * hw + Math.abs(cos) * hd;
+    const c = {
+      cx: x, cz: z, hw, hd, ry, cos, sin,
+      minX: x - ex, maxX: x + ex, minZ: z - ez, maxZ: z + ez,
+      topY, minY,
+    };
     colliders.push(c);
     return c;
   };
@@ -87,7 +96,7 @@ export function buildVillage(scene, opts = {}) {
       }
     }
     for (const c of colliders) {
-      if (Number.isFinite(c.topY) && x >= c.minX && x <= c.maxX && z >= c.minZ && z <= c.maxZ) g = Math.max(g, c.topY);
+      if (Number.isFinite(c.topY) && pointInCollider(c, x, z)) g = Math.max(g, c.topY);
     }
     for (const c of circles) {
       if (Number.isFinite(c.topY)) {
@@ -127,7 +136,7 @@ export function buildVillage(scene, opts = {}) {
   // ---------- instantiate the hand-authored map ----------
   // Build in category order so roofs exist before traversal prefabs auto-place
   // their bases on top of them, regardless of list order in map.js.
-  const CATEGORY_ORDER = { buildings: 0, structures: 1, props: 2, traversal: 3, pickups: 4 };
+  const CATEGORY_ORDER = { buildings: 0, structures: 1, interior: 2, props: 3, traversal: 4, pickups: 5 };
   const sorted = map.objects
     .map((obj, i) => ({ obj, i, cat: obj.prefab.split('.')[0] }))
     .sort((a, b) => (CATEGORY_ORDER[a.cat] ?? 9) - (CATEGORY_ORDER[b.cat] ?? 9) || a.i - b.i);
@@ -239,24 +248,22 @@ export function buildVillage(scene, opts = {}) {
   const solids3d = [];
   for (const c of colliders) {
     if (!Number.isFinite(c.topY)) continue;
-    solids3d.push({ minX: c.minX, maxX: c.maxX, minY: c.minY || 0, maxY: c.topY, minZ: c.minZ, maxZ: c.maxZ });
+    solids3d.push({
+      obb: true, cx: c.cx, cz: c.cz, hw: c.hw, hd: c.hd, cos: c.cos, sin: c.sin,
+      minY: c.minY || 0, maxY: c.topY,
+    });
   }
   for (const c of circles) {
     if (!Number.isFinite(c.topY)) continue;
     solids3d.push({ minX: c.x - c.r, maxX: c.x + c.r, minY: 0, maxY: c.topY, minZ: c.z - c.r, maxZ: c.z + c.r });
   }
   for (const pr of buildingProfiles) {
-    // Roof grapple volume spans the full overhanging roof width. For
-    // quarter-turned buildings the ridge (local X) runs along world Z.
-    const rw = pr.roofW ?? pr.w;
-    const oddTurn = Math.abs(Math.sin(pr.ry || 0)) > 0.5;
+    const rw = pr.roofW ?? pr.w, rd = pr.roofD ?? pr.d;
+    const ry = pr.ry || 0;
     solids3d.push({
-      minX: oddTurn ? pr.x - 0.35 : pr.x - rw / 2,
-      maxX: oddTurn ? pr.x + 0.35 : pr.x + rw / 2,
-      minY: pr.wallH,
-      maxY: pr.wallH + pr.roofH,
-      minZ: oddTurn ? pr.z - rw / 2 : pr.z - 0.35,
-      maxZ: oddTurn ? pr.z + rw / 2 : pr.z + 0.35,
+      obb: true, cx: pr.x, cz: pr.z, hw: rw / 2, hd: rd / 2,
+      cos: Math.cos(ry), sin: Math.sin(ry),
+      minY: pr.wallH, maxY: pr.wallH + pr.roofH,
     });
   }
 

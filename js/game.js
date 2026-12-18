@@ -3,6 +3,7 @@ import { buildVillage } from './world.js';
 import { makeZombieMaterials, fistTexture, kickFootTexture, glowMaterial } from './sprites.js';
 import { mulberry32 } from './textures.js';
 import { Sfx } from './audio.js';
+import { colliderLocalPoint, colliderLocalToWorldPoint, colliderLocalToWorldDir, pointInCollider, colliderCirclePush, segmentColliderT } from './collision.js';
 
 const params = new URLSearchParams(location.search);
 const DEMO = params.has('demo') || params.has('autostart');
@@ -65,6 +66,42 @@ scene.add(coolFill);
 // ---------------------------------------------------------------- world
 const world = buildVillage(scene);
 const sfx = new Sfx();
+
+// ---------------------------------------------------------------- distance culling + perf stats
+// Three.js frustum-culls every mesh/line/sprite by default. On top of that,
+// hide whole prefab instances once their bounding sphere is completely past
+// the fog far plane (they are already 100% fog-coloured at that distance).
+const instanceCullEntries = world.instances.map((inst) => {
+  const g = inst.group;
+  g.updateWorldMatrix(true, true);
+  const box = new THREE.Box3().setFromObject(g);
+  const sphere = new THREE.Sphere();
+  if (box.isEmpty()) {
+    sphere.center.set(g.position.x, 1, g.position.z);
+    sphere.radius = 1;
+  } else {
+    box.getBoundingSphere(sphere);
+  }
+  return { inst, center: sphere.center.clone(), radius: sphere.radius };
+});
+let cullTimer = 0;
+let visibleInstanceCount = instanceCullEntries.length;
+function updateDistanceCulling(dt, force = false) {
+  cullTimer -= dt;
+  if (!force && cullTimer > 0) return;
+  cullTimer = 0.16;
+  const cam = camera.position;
+  const limit = (scene.fog?.far ?? 120) + 4;
+  let visible = 0;
+  for (const e of instanceCullEntries) {
+    const dx = e.center.x - cam.x, dy = e.center.y - cam.y, dz = e.center.z - cam.z;
+    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const show = dist <= limit + e.radius;
+    if (e.inst.group.visible !== show) e.inst.group.visible = show;
+    if (show) visible++;
+  }
+  visibleInstanceCount = visible;
+}
 
 // ---------------------------------------------------------------- sky dome + distant silhouettes
 // A gradient overcast-dusk dome, a hazy low sun glow, and a ring of distant
@@ -189,8 +226,12 @@ scene.add(debugGroup);
     const top = Number.isFinite(c.topY) ? c.topY : 8;
     const minY = c.minY || 0;
     const h = Math.max(0.05, top - minY);
-    addEdges(new THREE.BoxGeometry(c.maxX - c.minX, h, c.maxZ - c.minZ), rectMat,
-      (c.minX + c.maxX) / 2, minY + h / 2, (c.minZ + c.maxZ) / 2);
+    const geo = new THREE.BoxGeometry(c.hw * 2, h, c.hd * 2);
+    const ls = new THREE.LineSegments(new THREE.EdgesGeometry(geo), rectMat);
+    ls.position.set(c.cx, minY + h / 2, c.cz);
+    ls.rotation.y = c.ry || 0;
+    ls.renderOrder = 30;
+    debugGroup.add(ls);
   }
   for (const c of world.circles) {
     const top = Number.isFinite(c.topY) ? c.topY : 8;
@@ -248,7 +289,7 @@ const _tpTarget = new THREE.Vector3();
 function pointBlockedForCamera(x, y, z, pad = 0.18) {
   if (y < 0.22) return true; // below ground
   for (const c of world.colliders) {
-    if (x > c.minX - pad && x < c.maxX + pad && z > c.minZ - pad && z < c.maxZ + pad) {
+    if (pointInCollider(c, x, z, pad)) {
       const top = Number.isFinite(c.topY) ? c.topY : 8;
       const minY = c.minY || 0;
       if (y > minY - pad && y < top + pad) return true;
@@ -496,22 +537,14 @@ const FALL_DAMAGE_PER_SPEED = 4.5; // HP per m/s above the safe landing speed
 const { colliders, circles, bounds } = world;
 
 function collideMove(pos, radius, dx, dz) {
-  if (dx !== 0) {
-    pos.x += dx;
+  if (dx === 0 && dz === 0) return;
+  pos.x += dx; pos.z += dz;
+  for (let pass = 0; pass < 2; pass++) {
     for (const c of colliders) {
       if ((c.minY || 0) > 1.5) continue; // overhead lintel — ground traffic passes under
-      if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
-        pos.x = dx > 0 ? c.minX - radius : c.maxX + radius;
-      }
-    }
-  }
-  if (dz !== 0) {
-    pos.z += dz;
-    for (const c of colliders) {
-      if ((c.minY || 0) > 1.5) continue;
-      if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
-        pos.z = dz > 0 ? c.minZ - radius : c.maxZ + radius;
-      }
+      if (pos.x < c.minX - radius || pos.x > c.maxX + radius || pos.z < c.minZ - radius || pos.z > c.maxZ + radius) continue;
+      const push = colliderCirclePush(c, pos.x, pos.z, radius);
+      if (push) { pos.x += push.nx * push.pen; pos.z += push.nz * push.pen; }
     }
   }
   for (const c of circles) {
@@ -544,7 +577,7 @@ function groundHeightAt(x, z, feetY = Infinity) {
     }
   }
   for (const c of colliders) {
-    if (Number.isFinite(c.topY) && x >= c.minX && x <= c.maxX && z >= c.minZ && z <= c.maxZ) consider(c.topY);
+    if (Number.isFinite(c.topY) && pointInCollider(c, x, z)) consider(c.topY);
   }
   for (const c of circles) {
     if (Number.isFinite(c.topY)) {
@@ -559,18 +592,15 @@ function groundHeightAt(x, z, feetY = Infinity) {
 // and circles (market stalls, lamp posts). Hang + shimmy works around both.
 const climbTargets = [
   ...colliders.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6)
-    .map(c => ({ kind: 'rect', topY: c.topY, minY: c.minY || 0, minX: c.minX, maxX: c.maxX, minZ: c.minZ, maxZ: c.maxZ })),
+    .map(c => ({ kind: 'rect', topY: c.topY, minY: c.minY || 0, cx: c.cx, cz: c.cz, hw: c.hw, hd: c.hd, cos: c.cos, sin: c.sin, ry: c.ry })),
   ...circles.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6)
     .map(c => ({ kind: 'circle', topY: c.topY, cx: c.x, cz: c.z, r: c.r })),
   // Overhanging roof EAVE lips (the two sloping-roof edges, local +/-Z faces).
   // Gable ends (local +/-X) are sheer sides and deliberately get no lip target.
   ...world.buildingProfiles.flatMap(pr => {
     const rw = pr.roofW ?? pr.w, rd = pr.roofD ?? pr.d;
-    // A profile only gets eave lips when the roof overhangs locally; detect
-    // overhang from the roof depth vs the world footprint on the slope axis.
+    if (rd <= (pr.d ?? rd) + 0.05) return [];
     const ry = pr.ry || 0;
-    const slopeFoot = Math.abs(Math.cos(ry)) > 0.5 ? pr.d : pr.w;
-    if (rd <= slopeFoot + 0.05) return [];
     const c = Math.cos(ry), s = Math.sin(ry);
     // local +X maps to world (c, -s); local +Z maps to world (s, c)
     return [1, -1].map(sign => {
@@ -592,40 +622,37 @@ const climbTargets = [
 function collideMove3(pos, radius, dx, dz) {
   const feet = pos.y;
   const stepUp = 0.55;
-  if (dx !== 0) {
-    pos.x += dx;
+  const step = (mx, mz) => {
+    if (mx === 0 && mz === 0) return;
+    pos.x += mx; pos.z += mz;
     const candG = groundHeightAt(pos.x, pos.z, feet);
-    for (const c of colliders) {
-      if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
+    for (let pass = 0; pass < 2; pass++) {
+      for (const c of colliders) {
+        if (pos.x < c.minX - radius || pos.x > c.maxX + radius || pos.z < c.minZ - radius || pos.z > c.maxZ + radius) continue;
+        if (feet + 1.62 <= (c.minY || 0)) continue;
         const barrier = Math.max(Number.isFinite(c.topY) ? c.topY : Infinity, candG);
-        if (feet + 1.62 > (c.minY || 0) && feet + stepUp < barrier) pos.x = dx > 0 ? c.minX - radius : c.maxX + radius;
+        if (feet + stepUp >= barrier) continue;
+        const push = colliderCirclePush(c, pos.x, pos.z, radius);
+        if (push) { pos.x += push.nx * push.pen; pos.z += push.nz * push.pen; }
       }
     }
-  }
-  if (dz !== 0) {
-    pos.z += dz;
-    const candG = groundHeightAt(pos.x, pos.z, feet);
-    for (const c of colliders) {
-      if (pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
-        const barrier = Math.max(Number.isFinite(c.topY) ? c.topY : Infinity, candG);
-        if (feet + 1.62 > (c.minY || 0) && feet + stepUp < barrier) pos.z = dz > 0 ? c.minZ - radius : c.maxZ + radius;
+    for (const c of circles) {
+      const ddx = pos.x - c.x, ddz = pos.z - c.z;
+      const rr = radius + c.r;
+      const d2 = ddx * ddx + ddz * ddz;
+      if (d2 < rr * rr && d2 > 1e-6) {
+        const barrier = Number.isFinite(c.topY) ? c.topY : Infinity;
+        if (feet + stepUp < barrier) {
+          const d = Math.sqrt(d2), push = (rr - d) / d;
+          pos.x += ddx * push; pos.z += ddz * push;
+        }
       }
     }
-  }
-  for (const c of circles) {
-    const ddx = pos.x - c.x, ddz = pos.z - c.z;
-    const rr = radius + c.r;
-    const d2 = ddx * ddx + ddz * ddz;
-    if (d2 < rr * rr && d2 > 1e-6) {
-      const barrier = Number.isFinite(c.topY) ? c.topY : Infinity;
-      if (feet + stepUp < barrier) {
-        const d = Math.sqrt(d2), push = (rr - d) / d;
-        pos.x += ddx * push; pos.z += ddz * push;
-      }
-    }
-  }
-  pos.x = Math.max(bounds.minX, Math.min(bounds.maxX, pos.x));
-  pos.z = Math.max(bounds.minZ, Math.min(bounds.maxZ, pos.z));
+    pos.x = Math.max(bounds.minX, Math.min(bounds.maxX, pos.x));
+    pos.z = Math.max(bounds.minZ, Math.min(bounds.maxZ, pos.z));
+  };
+  step(dx, 0);
+  step(0, dz);
 }
 
 // 2D segment vs AABB (slab test) — returns entry t in [0,1] or null
@@ -652,7 +679,7 @@ function segmentRectT(x1, z1, x2, z2, r) {
 function hasLOS(x1, z1, x2, z2) {
   for (const c of colliders) {
     if ((c.minY || 0) >= 2) continue; // overhead lintels don't block sight at eye level
-    if (segmentRectT(x1, z1, x2, z2, c) !== null) return false;
+    if (segmentColliderT(x1, z1, x2, z2, c) !== null) return false;
   }
   return true;
 }
@@ -661,7 +688,7 @@ function rayWallDist(x, z, dirX, dirZ, maxDist) {
   let best = null;
   for (const c of colliders) {
     if ((c.minY || 0) >= 2) continue;
-    const t = segmentRectT(x, z, x + dirX * maxDist, z + dirZ * maxDist, c);
+    const t = segmentColliderT(x, z, x + dirX * maxDist, z + dirZ * maxDist, c);
     if (t !== null && (best === null || t < best)) best = t;
   }
   return best === null ? null : best * maxDist;
@@ -702,13 +729,22 @@ function rayAABB3(o, d, b, maxT) {
   return t0;
 }
 
+function raySolid3(o, d, b, maxT) {
+  if (!b.obb) return rayAABB3(o, d, b, maxT);
+  const cos = b.cos ?? 1, sin = b.sin ?? 0;
+  const px = o.x - b.cx, pz = o.z - b.cz;
+  const lo = { x: px * cos - pz * sin, y: o.y, z: px * sin + pz * cos };
+  const ld = { x: d.x * cos - d.z * sin, y: d.y, z: d.x * sin + d.z * cos };
+  return rayAABB3(lo, ld, { minX: -b.hw, maxX: b.hw, minY: b.minY, maxY: b.maxY, minZ: -b.hd, maxZ: b.hd }, maxT);
+}
+
 function tryFireGrapple() {
   if (mode !== 'playing' || DEMO || grapple.active || grapple.cool > 0 || climb || hang) return;
   const o = _eye.set(player.pos.x, player.pos.y + 1.62, player.pos.z);
   const d = eyeDir();
   let bestT = 36, hit = false;
   for (const b of solids3d) {
-    const t = rayAABB3(o, d, b, 36);
+    const t = raySolid3(o, d, b, 36);
     if (t !== null && t < bestT) { bestT = t; hit = true; }
   }
   grapple.held = true;
@@ -818,12 +854,23 @@ function perimeterPoint(rect, s) {
     const c = Math.cos(theta), sn = Math.sin(theta);
     return { x: rect.cx + c * r, z: rect.cz + sn * r, nx: c, nz: sn, tx: -sn, tz: c };
   }
-  const W = rect.maxX - rect.minX, D = rect.maxZ - rect.minZ, P = 2 * (W + D);
+  const W = rect.hw * 2, D = rect.hd * 2, P = 2 * (W + D);
   let u = ((s % P) + P) % P;
-  if (u < W) return { x: rect.minX + u, z: rect.minZ, nx: 0, nz: -1, tx: 1, tz: 0 };
-  u -= W; if (u < D) return { x: rect.maxX, z: rect.minZ + u, nx: 1, nz: 0, tx: 0, tz: 1 };
-  u -= D; if (u < W) return { x: rect.maxX - u, z: rect.maxZ, nx: 0, nz: 1, tx: -1, tz: 0 };
-  u -= W; return { x: rect.minX, z: rect.maxZ - u, nx: -1, nz: 0, tx: 0, tz: -1 };
+  let lx, lz, nlx, nlz, tlx, tlz;
+  if (u < W) { lx = -rect.hw + u; lz = -rect.hd; nlx = 0; nlz = -1; tlx = 1; tlz = 0; }
+  else {
+    u -= W;
+    if (u < D) { lx = rect.hw; lz = -rect.hd + u; nlx = 1; nlz = 0; tlx = 0; tlz = 1; }
+    else {
+      u -= D;
+      if (u < W) { lx = rect.hw - u; lz = rect.hd; nlx = 0; nlz = 1; tlx = -1; tlz = 0; }
+      else { u -= W; lx = -rect.hw; lz = rect.hd - u; nlx = -1; nlz = 0; tlx = 0; tlz = -1; }
+    }
+  }
+  const wp = colliderLocalToWorldPoint(rect, lx, lz);
+  const wn = colliderLocalToWorldDir(rect, nlx, nlz);
+  const wt = colliderLocalToWorldDir(rect, tlx, tlz);
+  return { x: wp.x, z: wp.z, nx: wn.x, nz: wn.z, tx: wt.x, tz: wt.z };
 }
 function perimeterS(rect, px, pz) {
   if (rect.kind === 'eave') {
@@ -834,12 +881,13 @@ function perimeterS(rect, px, pz) {
     if (theta < 0) theta += Math.PI * 2;
     return theta * rect.r;
   }
-  const W = rect.maxX - rect.minX, D = rect.maxZ - rect.minZ;
+  const { lx, lz } = colliderLocalPoint(rect, px, pz);
+  const W = rect.hw * 2, D = rect.hd * 2;
   const cands = [
-    { s: px - rect.minX, d: Math.abs(pz - rect.minZ) },
-    { s: W + (pz - rect.minZ), d: Math.abs(px - rect.maxX) },
-    { s: W + D + (rect.maxX - px), d: Math.abs(pz - rect.maxZ) },
-    { s: 2 * W + D + (rect.maxZ - pz), d: Math.abs(px - rect.minX) },
+    { s: lx + rect.hw, d: Math.abs(lz + rect.hd) },
+    { s: W + (lz + rect.hd), d: Math.abs(lx - rect.hw) },
+    { s: W + D + (rect.hw - lx), d: Math.abs(lz - rect.hd) },
+    { s: 2 * W + D + (rect.hd - lz), d: Math.abs(lx + rect.hw) },
   ];
   cands.sort((a, b) => a.d - b.d);
   return cands[0].s;
@@ -875,12 +923,16 @@ function tryGrabLedge() {
       if (dist > (touchUI ? 0.85 : 0.62)) continue;
       ix = -ux; iz = -uz; // toward the surface
     } else {
-      bx = THREE.MathUtils.clamp(player.pos.x, c.minX, c.maxX);
-      bz = THREE.MathUtils.clamp(player.pos.z, c.minZ, c.maxZ);
-      const dx = player.pos.x - bx, dz = player.pos.z - bz;
-      dist = Math.hypot(dx, dz);
+      const loc = colliderLocalPoint(c, player.pos.x, player.pos.z);
+      const clx = THREE.MathUtils.clamp(loc.lx, -c.hw, c.hw);
+      const clz = THREE.MathUtils.clamp(loc.lz, -c.hd, c.hd);
+      const dlx = loc.lx - clx, dlz = loc.lz - clz;
+      dist = Math.hypot(dlx, dlz);
       if (dist < 0.05 || dist > (touchUI ? 0.85 : 0.62)) continue;
-      ix = -dx / dist; iz = -dz / dist;
+      const wp = colliderLocalToWorldPoint(c, clx, clz);
+      bx = wp.x; bz = wp.z;
+      const wd = colliderLocalToWorldDir(c, -dlx / dist, -dlz / dist);
+      ix = wd.x; iz = wd.z;
     }
     if (player.pos.y > c.topY + 0.35) continue;
     // Elevated colliders (gate lintel, rooftop poles): only grabbable once
@@ -928,8 +980,12 @@ function startClimbFromHang(P) {
     tx = tgt.ox + tgt.tx * u - tgt.nx * 0.55;
     tz = tgt.oz + tgt.tz * u - tgt.nz * 0.55;
   } else {
-    tx = THREE.MathUtils.clamp(tx, tgt.minX + 0.05, tgt.maxX - 0.05);
-    tz = THREE.MathUtils.clamp(tz, tgt.minZ + 0.05, tgt.maxZ - 0.05);
+    const loc = colliderLocalPoint(tgt, tx, tz);
+    const limX = Math.max(0.02, tgt.hw - 0.05), limZ = Math.max(0.02, tgt.hd - 0.05);
+    const clx = THREE.MathUtils.clamp(loc.lx, -limX, limX);
+    const clz = THREE.MathUtils.clamp(loc.lz, -limZ, limZ);
+    const wp = colliderLocalToWorldPoint(tgt, clx, clz);
+    tx = wp.x; tz = wp.z;
   }
   climb = {
     t: 0, dur: 0.55,
@@ -1275,14 +1331,17 @@ function detectWallRun(dt) {
   let best = null;
   for (const pr of world.buildingProfiles) {
     if (feet < 0.4 || feet > pr.wallH - 0.15) continue;
-    const minX = pr.x - pr.w / 2, maxX = pr.x + pr.w / 2, minZ = pr.z - pr.d / 2, maxZ = pr.z + pr.d / 2;
-    if (player.pos.x > minX && player.pos.x < maxX && player.pos.z > minZ && player.pos.z < maxZ) continue;
-    const cx = THREE.MathUtils.clamp(player.pos.x, minX, maxX);
-    const cz = THREE.MathUtils.clamp(player.pos.z, minZ, maxZ);
-    const dx = player.pos.x - cx, dz = player.pos.z - cz;
-    const dist = Math.hypot(dx, dz);
+    const ry = pr.ry || 0, c = Math.cos(ry), s = Math.sin(ry);
+    const dx0 = player.pos.x - pr.x, dz0 = player.pos.z - pr.z;
+    const lx = dx0 * c - dz0 * s, lz = dx0 * s + dz0 * c;
+    const hw = pr.w / 2, hd = pr.d / 2;
+    if (Math.abs(lx) < hw && Math.abs(lz) < hd) continue;
+    const clx = THREE.MathUtils.clamp(lx, -hw, hw), clz = THREE.MathUtils.clamp(lz, -hd, hd);
+    const dlx = lx - clx, dlz = lz - clz;
+    const dist = Math.hypot(dlx, dlz);
     if (dist < 0.05 || dist > 0.55) continue;
-    const nx = dx / dist, nz = dz / dist;
+    const nlx = dlx / dist, nlz = dlz / dist;
+    const nx = nlx * c + nlz * s, nz = -nlx * s + nlz * c;
     const tx = -nz, tz = nx;
     const par = player.vel.x * tx + player.vel.z * tz;
     if (Math.abs(par) < 2.4) continue;
@@ -1364,7 +1423,7 @@ const ZOMBIE_W = 0.95, ZOMBIE_H = 1.42;
 let zombies = [];
 
 function pointFree(x, z, r = 0.4) {
-  for (const c of colliders) if (x > c.minX - r && x < c.maxX + r && z > c.minZ - r && z < c.maxZ + r) return false;
+  for (const c of colliders) if (pointInCollider(c, x, z, r)) return false;
   for (const c of circles) { const dx = x - c.x, dz = z - c.z; if (dx * dx + dz * dz < (r + c.r) ** 2) return false; }
   return true;
 }
@@ -2288,6 +2347,7 @@ function animate() {
   skyAnchor.position.set(camera.position.x, 0, camera.position.z);
   sun.target.position.set(player.pos.x, 0, player.pos.z);
   sun.position.set(player.pos.x - 30, 24, player.pos.z - 18);
+  updateDistanceCulling(dt);
 
   // hitmarker + damage flash decay
   if (hitT > 0) { hitT -= dt; hitmarker.style.opacity = String(Math.max(0, hitT / 0.14)); }
@@ -2314,6 +2374,29 @@ window.__zpf = {
   setCollisionDebug, toggleCollisionDebug: () => setCollisionDebug(!debugBoxes),
   setThirdPerson, setThirdPersonDistance: (d) => { thirdPersonDist = THREE.MathUtils.clamp(d, 2.2, 9); },
   debugState: () => ({ boxes: debugBoxes, thirdPerson, thirdPersonDist }),
+  perf: () => {
+    let meshTotal = 0, frustumOff = 0, visibleMeshes = 0;
+    scene.traverse((o) => {
+      if (!o.isMesh && !o.isLine && !o.isSprite) return;
+      if (o.isMesh) meshTotal++;
+      if (o.frustumCulled === false) frustumOff++;
+      if (o.visible) visibleMeshes++;
+    });
+    return {
+      drawCalls: renderer.info.render.calls,
+      triangles: renderer.info.render.triangles,
+      lines: renderer.info.render.lines,
+      geometries: renderer.info.memory.geometries,
+      textures: renderer.info.memory.textures,
+      instancesTotal: instanceCullEntries.length,
+      instancesVisibleByDistance: visibleInstanceCount,
+      instancesHiddenByDistance: instanceCullEntries.length - visibleInstanceCount,
+      meshes: meshTotal,
+      renderablesVisible: visibleMeshes,
+      frustumCullingDisabled: frustumOff,
+      fogFar: scene.fog?.far ?? null,
+    };
+  },
   physics: () => ({
     y: player.pos.y, vy: player.vel.y, onGround,
     climbing: !!climb, hanging: !!hang, wallRunning: wallRun.active,
@@ -2322,7 +2405,7 @@ window.__zpf = {
     hangInfo: hang ? { kind: hang.rect.kind || 'rect', s: +hang.s.toFixed(2), topY: hang.rect.topY,
       ...(hang.rect.kind === 'circle' ? { cx: hang.rect.cx, cz: hang.rect.cz, r: hang.rect.r }
         : hang.rect.kind === 'eave' ? { ox: hang.rect.ox, oz: hang.rect.oz, tx: hang.rect.tx, tz: hang.rect.tz, nx: hang.rect.nx, nz: hang.rect.nz, width: hang.rect.width }
-        : { minX: hang.rect.minX, maxX: hang.rect.maxX, minZ: hang.rect.minZ, maxZ: hang.rect.maxZ }) } : null,
+        : { cx: hang.rect.cx, cz: hang.rect.cz, hw: hang.rect.hw, hd: hang.rect.hd, ry: hang.rect.ry }) } : null,
     grapple: { active: grapple.active, ropeLen: grapple.ropeLen, anchor: grapple.anchor.toArray() },
   }),
 };

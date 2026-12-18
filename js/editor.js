@@ -241,6 +241,8 @@ const CATEGORY_GLYPHS = {
   lampPost: 'LP', siege: 'SG', camp: 'CP',
   props: 'PR', containers: 'CN', workshop: 'WS',
   barrel: 'BR', crate: 'CR', sack: 'SK', hayBale: 'HY',
+  interior: 'IN', walls: 'WL', floor: 'FL', floors: 'FL', stairs: 'ST',
+  railing: 'RL', furniture: 'FR', hearth: 'HR',
   traversal: 'TR', tightrope: 'RP', flag: 'FL', pickups: 'PK', herb: 'HB',
 };
 
@@ -782,7 +784,8 @@ function revertMap() {
 
 // ---------------------------------------------------------------- object helpers
 function rotationRule(prefab) {
-  if (prefab.startsWith('buildings.')) return 'quarter';
+  if (prefab.startsWith('buildings.')) return 'fine';
+  if (prefab.startsWith('interior.')) return 'fine';
   if (prefab.startsWith('structures.fortification.')) {
     if (prefab === 'structures.fortification.wall' || prefab.endsWith('Wall')) return 'axis';
     return 'quarter';
@@ -855,6 +858,10 @@ function rotateObject(o, direction) {
     const step = Math.PI / 2;
     const q = Math.round((o.ry || 0) / step) + direction;
     o.ry = normAngle(((q % 4) + 4) % 4 * step);
+    return true;
+  }
+  if (rule === 'fine') {
+    o.ry = normAngle((o.ry || 0) + direction * rad(1));
     return true;
   }
   const step = rad(rotSnapDeg);
@@ -1085,6 +1092,9 @@ function optionKeysFor(o) {
   keys.delete('x'); keys.delete('z'); keys.delete('ry');
   keys.delete('x1'); keys.delete('z1'); keys.delete('x2'); keys.delete('z2');
   keys.delete('axis');
+  if (o.prefab.startsWith('buildings.')) {
+    keys.delete('hollow'); keys.delete('doorSide'); keys.delete('windows');
+  }
   return [...keys];
 }
 
@@ -1125,6 +1135,9 @@ function renderObjectInspector(idx) {
     if (rule === 'quarter') {
       const degVal = Math.round((((deg(o.ry ?? 0) % 360) + 360) % 360));
       html += `<div class="field"><label>Rotation (90° steps)</label><input type="number" step="90" data-prop="ry" data-type="rydeg" value="${degVal}"></div>`;
+    } else if (rule === 'fine') {
+      const degVal = Math.round((((deg(o.ry ?? 0) % 360) + 360) % 360) * 10) / 10;
+      html += `<div class="field"><label>Rotation (deg, 1° steps)</label><input type="number" step="1" data-prop="ry" data-type="rydeg" value="${degVal}"></div>`;
     } else if (rule === 'free') {
       const degVal = Math.round(deg(o.ry ?? 0) * 10) / 10;
       html += `<div class="field"><label>Rotation (deg)</label><input type="number" step="${rotSnapDeg}" data-prop="ry" data-type="rydeg" value="${degVal}"></div>`;
@@ -1133,8 +1146,10 @@ function renderObjectInspector(idx) {
     }
   }
   html += `</div>`;
-  if (rule === 'quarter' && o.prefab.startsWith('buildings.')) {
-    html += `<div class="field-note">Buildings rotate in 90° steps so colliders, roof slopes and eave climb lips stay aligned in-game.</div>`;
+  if (rule === 'fine' && o.prefab.startsWith('buildings.')) {
+    html += `<div class="field-note">Buildings rotate freely in 1° steps; oriented colliders, roof slopes and eave climb lips rotate with the mesh.</div>`;
+  } else if (rule === 'fine') {
+    html += `<div class="field-note">Interior pieces rotate in 1° steps with matching oriented colliders — align them to any rotated building.</div>`;
   } else if (rule === 'quarter') {
     html += `<div class="field-note">Rotates in 90° steps so the footprint collider stays aligned with the visual geometry.</div>`;
   } else if (rule === 'fence') {
@@ -1145,6 +1160,27 @@ function renderObjectInspector(idx) {
     html += `<div class="field-note">This prefab has no rotation.</div>`;
   }
   html += `</div>`;
+
+  if (o.prefab.startsWith('buildings.') && o.prefab !== 'buildings.farm.windmill') {
+    const doorSide = o.doorSide ?? def.doorSide ?? 'S';
+    const winOn = o.windows !== false;
+    html += `<div class="insp-section">
+      <div class="insp-section-title">Interior</div>
+      <div class="field-grid">
+        <div class="field wide"><label><input type="checkbox" data-prop="hollow" data-type="bool" ${o.hollow ? 'checked' : ''}> Hollow / enterable shell</label></div>`;
+    if (o.hollow) {
+      html += `<div class="field wide"><label>Door side</label><select data-prop="doorSide" data-type="text">
+        <option value="S"${doorSide === 'S' ? ' selected' : ''}>South (+Z)</option>
+        <option value="N"${doorSide === 'N' ? ' selected' : ''}>North (-Z)</option>
+        <option value="E"${doorSide === 'E' ? ' selected' : ''}>East (+X)</option>
+        <option value="W"${doorSide === 'W' ? ' selected' : ''}>West (-X)</option>
+      </select></div>
+      <div class="field wide"><label><input type="checkbox" data-prop="windows" data-type="bool" ${winOn ? 'checked' : ''}> Window openings</label></div>`;
+    }
+    html += `</div><div class="field-note">${o.hollow
+      ? 'Walls are built as separate colliders with a walk-through doorway and optional window openings. Place interior prefabs from the Interior palette inside.'
+      : 'Solid prefab. Enable to carve real wall segments, doorway and window openings with matching collision.'}</div></div>`;
+  }
 
   // prefab options
   const keys = optionKeysFor(o);
@@ -1332,6 +1368,7 @@ inspectorEl.addEventListener('change', (e) => {
     const rule = rotationRule(targetObj.prefab);
     let r = rad(v);
     if (rule === 'quarter') r = Math.round(r / (Math.PI / 2)) * (Math.PI / 2);
+    else if (rule === 'fine') r = rad(Math.round(v));
     targetObj.ry = normAngle(r);
   } else if (type === 'color') {
     targetObj[prop] = parseInt(el.value.slice(1), 16) || 0;
