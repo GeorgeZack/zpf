@@ -94,6 +94,10 @@ market-town map**, ignoring `?map=` and saved drafts):
   band** (all 8 yaw views) aligned to screen axes. Top-down billboards are
   lifted ~0.14 units above the ground to prevent z-fighting with the ground
   mesh, so sprites no longer flash in/out or pop between side/top bands.
+  Overlapping sprite depth is deterministic too: the zombie batch uses strict
+  `LessDepth` testing with stable instance order (equal-depth overlaps keep the
+  same winner every frame) and high/overhead bands skip vertical bob, which
+  could otherwise swap layer order in dense crowds.
 
 ## Level editor
 

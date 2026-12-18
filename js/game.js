@@ -1782,6 +1782,10 @@ function createBillboardBatch(map, cols, rows, cellW, cellH, capacity, name) {
   // writing depth in the opaque pass is much cheaper under heavy overdraw.
   const material = new THREE.MeshBasicMaterial({
     map, transparent: false, alphaTest: 0.35, depthWrite: true, depthTest: true,
+    // Strict depth: when several billboards sit on the same plane (crowded
+    // top-down or side-by-side sprites), the first stable instance wins
+    // instead of later equal-depth instances z-fighting/popping over it.
+    depthFunc: THREE.LessDepth,
   });
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uAtlasSize = { value: new THREE.Vector2(cols, rows) };
@@ -1849,16 +1853,13 @@ function syncZombieBatches() {
     // Skip zombies fully past the fog far plane or well behind the camera:
     // they wouldn't contribute pixels, but still cost instance upload/vertices.
     const dx = z.x - cam.x, dy = (z.renderY || 0) - cam.y, dz = z.z - cam.z;
-    const d2 = dx * dx + dy * dy + dz * dz;
     if (dx * dx + dz * dz > cullR2) continue;
     if (dx * _zCamFwd.x + dy * _zCamFwd.y + dz * _zCamFwd.z < -3.5) continue;
-    z._camD2 = d2;
+    // Stable array-order instance indices: equal-depth overlaps resolve to the
+    // same winner every frame instead of swapping sort order and flickering.
     vis.push(z);
     if (z.renderKind === 'corpse') corpseN++; else liveN++;
   }
-  // Draw nearest zombies first so heavy close-crowd overdraw can reject more
-  // hidden fragments via early depth testing.
-  if (vis.length > 1) vis.sort((a, b) => a._camD2 - b._camD2);
   zombieBatches.live = growBillboardBatch(zombieBatches.live, liveN);
   zombieBatches.corpse = growBillboardBatch(zombieBatches.corpse, corpseN);
   const live = zombieBatches.live, corpse = zombieBatches.corpse;
@@ -3511,7 +3512,11 @@ function updateZombieSprite(z, anim, frame, dt, realSpeed) {
   z.viewDir = dir;
 
   const flash = z.flashT > 0;
-  const bob = realSpeed > 0.2 ? Math.abs(Math.sin(z.animT * 2.1)) * 0.03 : Math.sin(elapsed * 1.5 + z.homeX) * 0.012;
+  // Only side-view sprites bob: for high/overhead bands the bob shifts depth
+  // against the downward camera and can swap overlapping-sprite order; keeping
+  // them level makes crowded overlaps depth-stable.
+  const bob = band !== 'low' ? 0
+    : (realSpeed > 0.2 ? Math.abs(Math.sin(z.animT * 2.1)) * 0.03 : Math.sin(elapsed * 1.5 + z.homeX) * 0.012);
   if (useZombieBatches) {
     z.renderKind = 'live';
     z.renderAnim = anim; z.renderFrame = frame;
