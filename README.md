@@ -343,7 +343,13 @@ chimneys, torches, trees or scenery left in the test area.
   `InstancedMesh` sampling the single zombie atlas texture (per-instance UV
   cell + tint/flash), and all corpses render in a second `InstancedMesh` over a
   packed 3-variant corpse strip. 1,000 zombies therefore add only ~3 draw calls
-  instead of ~1,000 sprite draw calls.
+  instead of ~1,000 sprite draw calls. **Aggro persistence & scatter:** once a
+  swarm engages it stays aggressive while the player is nearby even if line of
+  sight is lost (e.g. standing still on a roof/behind cover); it only gives up
+  after ~6 s unseen once the nearest zombie is more than 42 m away or the
+  player is more than 6.5 m above their reach. Zombies that lose interest
+  scatter outward and keep slowly wandering when idle rather than freezing in
+  a star-shaped clump, and separation keeps them spread out.
 - **Zombie sprites & behavior** — live zombies use a baked 3D Quaternius CC0
   zombie model (Poly Pizza) rendered into a 24-view directional sprite atlas:
   8 low-angle directions + 8 high-angle directions + 8 overhead directions,

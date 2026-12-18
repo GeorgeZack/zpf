@@ -1632,6 +1632,12 @@ const ZOMBIE_SEP_DIST = 1.28;   // preferred center-to-center spacing (was 0.72)
 const ZOMBIE_SEP_CELL = 2.0;    // spatial-hash cell for O(N) separation queries
 const ZOMBIE_SEP_MAX = 1.5;     // clamp summed separation displacement
 const ZOMBIE_SEP_FORCE = 1.8;
+// Aggro lock: once a swarm has engaged, it only gives up when the player has
+// genuinely escaped (far away or high out of vertical reach) for a sustained
+// period — never just because a stationary player is briefly out of sight.
+const ZOMBIE_GIVEUP_DIST = 42;
+const ZOMBIE_GIVEUP_HEIGHT = 6.5;
+const ZOMBIE_GIVEUP_TIME = 6.0;
 let zombies = [];
 let swarms = [];
 let swarmSeq = 1;
@@ -1832,6 +1838,7 @@ function createZombie(x, z, hpVal, swarm = null) {
     intriguedSpeed: 1.05 + rand() * 0.35,
     viewBand: 'low', viewDir: 0,
     animT: rand() * 10,
+    wanderT: rand() * 2.0, wanderX: 0, wanderZ: 0,
     renderKind: 'live', renderAnim: 'idle', renderFrame: 0, renderBand: 'low', renderDir: 0,
     renderFlash: false, renderY: startY, renderScaleX: ZOMBIE_W, renderScaleY: ZOMBIE_H,
     renderCenterY: zombieMats.meta.bandGroundCenter.low,
@@ -1840,6 +1847,8 @@ function createZombie(x, z, hpVal, swarm = null) {
     dead: false, deathT: 0, matKey: '',
     swarm,
   };
+  const wa = rand() * Math.PI * 2;
+  zb.wanderX = Math.cos(wa); zb.wanderZ = Math.sin(wa);
   zombies.push(zb);
   if (swarm) swarm.zombies.push(zb);
   return zb;
@@ -1852,7 +1861,7 @@ function createSwarm(opts = {}) {
     debug: !!opts.debug,
     zombies: [],
     state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
-    sawPlayer: false, nearestDist: Infinity, senseTimer: 0,
+    sawPlayer: false, nearestDist: Infinity, nearestY: 0, senseTimer: 0,
     lastSeenX: player.pos.x, lastSeenZ: player.pos.z,
     flowDist: null, flowDirX: null, flowDirZ: null,
     flowCols: 0, flowRows: 0,
@@ -1860,6 +1869,27 @@ function createSwarm(opts = {}) {
   };
   swarms.push(sw);
   return sw;
+}
+
+// When interest is lost, fan the crowd outward instead of leaving everyone
+// frozen in a central clump: each idle zombie gets a biased outward wander
+// direction (plus separation), then keeps slowly meandering and re-scattering.
+function scatterSwarmIdle(sw) {
+  let sx = 0, sz = 0, n = 0;
+  for (const z of sw.zombies) {
+    if (z.dead) continue;
+    sx += z.x; sz += z.z; n++;
+  }
+  const cx = n ? sx / n : 0, cz = n ? sz / n : 0;
+  for (const z of sw.zombies) {
+    if (z.dead) continue;
+    const dx = z.x - cx, dz = z.z - cz;
+    let a;
+    if (dx * dx + dz * dz > 0.25) a = Math.atan2(dz, dx) + (rand() - 0.5) * 1.05;
+    else a = rand() * Math.PI * 2;
+    z.wanderX = Math.cos(a); z.wanderZ = Math.sin(a);
+    z.wanderT = 1.2 + rand() * 2.8;
+  }
 }
 
 function setSwarmState(sw, state) {
@@ -1890,6 +1920,7 @@ function setSwarmState(sw, state) {
       z.lookT = 1.2 + rand() * 2.8;
       z.lookTarget = z.face + (rand() - 0.5) * 2.0;
     }
+    scatterSwarmIdle(sw);
   }
 }
 
@@ -2184,6 +2215,7 @@ function updateSwarms(dt) {
       }
       sw.sawPlayer = canSee;
       sw.nearestDist = nearest;
+      sw.nearestY = nearestZ ? (nearestZ.y || 0) : 0;
     }
 
     if (sw.state === 'idle') {
@@ -2209,7 +2241,15 @@ function updateSwarms(dt) {
         sw.lastSeenX = player.pos.x; sw.lastSeenZ = player.pos.z;
       } else {
         sw.loseT += dt;
-        if (sw.loseT > 7.5) { sw.alertT = 0; setSwarmState(sw, 'intrigued'); }
+        // Never give up just because a stationary/nearby player slipped out
+        // of sight (e.g. standing on a roof or behind cover). Only drop the
+        // chase once they are genuinely gone: far away or high out of reach.
+        const gone = sw.nearestDist > ZOMBIE_GIVEUP_DIST
+          || (player.pos.y - sw.nearestY) > ZOMBIE_GIVEUP_HEIGHT;
+        if (gone && sw.loseT > ZOMBIE_GIVEUP_TIME) {
+          sw.alertT = 0;
+          setSwarmState(sw, 'idle');
+        }
       }
     }
     if (sw.state === 'intrigued' || sw.state === 'aggressive') {
@@ -2570,6 +2610,14 @@ function updateZombie(z, dt, idx = -1) {
       z.lookT = 1.8 + rand() * 3.8;
       z.lookTarget = z.face + (rand() - 0.5) * 2.8;
     }
+    // Idle shamblers slowly meander so a disengaged horde dissipates/spreads
+    // instead of freezing into a star-shaped clump.
+    z.wanderT -= dt;
+    if (z.wanderT <= 0) {
+      z.wanderT = 1.8 + rand() * 3.0;
+      const a = rand() * Math.PI * 2;
+      z.wanderX = Math.cos(a); z.wanderZ = Math.sin(a);
+    }
   }
 
   // --- desired movement: swarm state + shared flow field direction ---
@@ -2597,6 +2645,9 @@ function updateZombie(z, dt, idx = -1) {
         speed = z.aggressiveSpeed;
       }
     }
+  } else if (state === 'idle') {
+    desX = z.wanderX; desZ = z.wanderZ;
+    speed = z.intriguedSpeed * 0.42;
   }
 
   // --- local separation from nearby zombies (spatial hash, O(N)) ---
@@ -2644,10 +2695,15 @@ function updateZombie(z, dt, idx = -1) {
 
   const kk = Math.exp(-5 * dt);
   z.kvx *= kk; z.kvz *= kk;
+  const preX = z.x, preZ = z.z;
   const holder = { x: z.x, z: z.z };
   collideMove(holder, ZOMBIE_COLLIDE_R, (z.vx + z.kvx) * dt, 0);
   collideMove(holder, ZOMBIE_COLLIDE_R, 0, (z.vz + z.kvz) * dt);
   z.x = holder.x; z.z = holder.z;
+  if (state === 'idle' && speed > 0.05) {
+    const moved = Math.hypot(z.x - preX, z.z - preZ);
+    if (moved < speed * dt * 0.35) z.wanderT = 0; // wall/bounds: turn next frame
+  }
 
   // follow terrain / floor height (works on sculpted heightfields)
   const gy = groundHeightAt(z.x, z.z, (z.y ?? 0) + 0.95);
