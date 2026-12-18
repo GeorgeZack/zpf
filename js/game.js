@@ -1464,8 +1464,9 @@ function updatePickups(dt) {
 }
 
 // ---------------------------------------------------------------- zombies
-const zombieMats = makeZombieMaterials();
-const ZOMBIE_W = 0.95, ZOMBIE_H = 1.42;
+const zombieMats = await makeZombieMaterials();
+const ZOMBIE_W = 1.366, ZOMBIE_H = 2.05;
+const ZOMBIE_CENTER_H = 0.86;
 let zombies = [];
 
 function pointFree(x, z, r = 0.4) {
@@ -1475,25 +1476,70 @@ function pointFree(x, z, r = 0.4) {
 }
 
 function createZombie(x, z, hpVal) {
-  const variant = (rand() * zombieMats.length) | 0;
-  const sprite = new THREE.Sprite(zombieMats[variant].idle);
-  sprite.center.set(0.5, 0);
-  sprite.position.set(x, 0, z);
+  const variants = zombieMats.meta.variantTints.length;
+  const variant = (rand() * variants) | 0;
+  const sprite = new THREE.Sprite(zombieMats.material('idle', 0, 'low', 0, variant, false));
+  sprite.center.set(0.5, zombieMats.meta.bandGroundCenter.low);
+  const gy = groundHeightAt(x, z, 1000);
+  const startY = Number.isFinite(gy) ? gy : 0;
+  sprite.position.set(x, startY, z);
   sprite.scale.set(ZOMBIE_W, ZOMBIE_H, 1);
   scene.add(sprite);
   const zb = {
     sprite, variant,
-    x, z, homeX: x, homeZ: z,
+    x, z, y: startY, homeX: x, homeZ: z,
     vx: 0, vz: 0, kvx: 0, kvz: 0,
     hp: hpVal, maxHp: hpVal,
-    animT: rand() * 10, speed: 1.7 + rand() * 0.45 + (wave - 1) * 0.06,
-    attackTimer: 0, attackCd: 0.4 + rand() * 0.8, attackHitDone: false,
+    face: rand() * Math.PI * 2,
+    lookTarget: rand() * Math.PI * 2, lookT: 1 + rand() * 3.5,
+    state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
+    lastSeenX: x, lastSeenZ: z,
+    aggressiveSpeed: 2.45 + rand() * 0.55 + Math.min(0.45, (wave - 1) * 0.05),
+    intriguedSpeed: 1.05 + rand() * 0.35,
+    viewBand: 'low', viewDir: 0,
+    animT: rand() * 10,
+    attackTimer: 0, attackCd: 0.7 + rand() * 1.0, attackHitDone: true,
     painT: 0, flashT: 0, groanT: 2 + rand() * 6,
-    wanderT: rand() * 2, tx: null, tz: null, idlePause: 0,
     dead: false, deathT: 0, matKey: '',
   };
   zombies.push(zb);
   return zb;
+}
+
+function setZombieState(z, state) {
+  if (z.state === state) return;
+  z.state = state;
+  z.stateT = 0;
+  if (state === 'intrigued') {
+    z.interest = Math.min(z.interest || 0, 0.15);
+    z.loseT = 0;
+  } else if (state === 'aggressive') {
+    z.interest = 1;
+    z.loseT = 0;
+  } else if (state === 'idle') {
+    z.interest = 0;
+    z.alertT = 0;
+    z.loseT = 0;
+    z.lookT = 1.2 + rand() * 2.8;
+    z.lookTarget = z.face + (rand() - 0.5) * 2.0;
+  }
+}
+
+// Noise/intrigue propagation: nearby idle zombies become intrigued; aggressive
+// alerts (attacks/hits) send them straight to the aggressive state.
+function alertZombies(x, z, radius, opts = {}) {
+  let any = false;
+  for (const zb of zombies) {
+    if (zb.dead) continue;
+    const d = Math.hypot(zb.x - x, zb.z - z);
+    if (d > radius) continue;
+    any = true;
+    zb.lastSeenX = x; zb.lastSeenZ = z;
+    zb.alertT = Math.max(zb.alertT, opts.duration ?? 5.5);
+    if (opts.aggressive) setZombieState(zb, 'aggressive');
+    else if (zb.state === 'idle') setZombieState(zb, 'intrigued');
+  }
+  return any;
 }
 
 function removeZombieSprites() {
@@ -1527,8 +1573,12 @@ function spawnWave(n, announce = true) {
   if (zombies.length) {
     const first = zombies[0];
     first.x = first.homeX = 2.3; first.z = first.homeZ = 5.0;
-    first.sprite.position.set(first.x, 0, first.z);
-    first.tx = null;
+    const gy = groundHeightAt(first.x, first.z, 1000);
+    first.y = Number.isFinite(gy) ? gy : 0;
+    first.sprite.position.set(first.x, first.y, first.z);
+    first.face = Math.atan2(player.pos.x - first.x, player.pos.z - first.z);
+    first.lastSeenX = player.pos.x; first.lastSeenZ = player.pos.z;
+    setZombieState(first, 'intrigued');
   }
   if (announce && !DEMO) sfx.waveHorn();
   waveAnnounced = announce;
@@ -1540,9 +1590,14 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
   z.hp -= amount * (0.9 + rand() * 0.3);
   z.flashT = 0.14;
   z.painT = 0.3;
-  if (z.attackTimer > 0) z.attackTimer = 0; // pain interrupts the lunge
+  if (z.attackTimer > 0) { z.attackTimer = 0; z.attackHitDone = true; } // pain interrupts the lunge
   z.kvx += dirX * knock;
   z.kvz += dirZ * knock;
+  if (!z.dead) {
+    z.alertT = 8;
+    z.lastSeenX = player.pos.x; z.lastSeenZ = player.pos.z;
+    setZombieState(z, 'aggressive');
+  }
   const bloodCols = [0x8f1d12, 0xa82514, 0x6e130c, 0xbf3520];
   burst(z.x + dirX * 0.35, 1.18, z.z + dirZ * 0.35, 18, bloodCols, 2.6, 0.7, 7.5, 1.8);
   burst(z.x, 0.9, z.z, 6, bloodCols, 1.2, 0.5, 7, 0.8);
@@ -1558,6 +1613,7 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
     burst(z.x, 1.0, z.z, 22, bloodCols, 3.2, 0.9, 7.5, 2.2);
     updateHUD(true);
   }
+  alertZombies(z.x, z.z, 8, { aggressive: false, duration: 4.5 });
 }
 
 function damagePlayer(amount, fromX, fromZ) {
@@ -1584,77 +1640,185 @@ function damagePlayer(amount, fromX, fromZ) {
   }
 }
 
-function pickWanderTarget(z) {
-  for (let i = 0; i < 10; i++) {
-    const a = rand() * Math.PI * 2, d = 1.5 + rand() * 4.5;
-    const x = z.homeX + Math.cos(a) * d, z2 = z.homeZ + Math.sin(a) * d;
-    if (pointFree(x, z2)) { z.tx = x; z.tz = z2; return; }
+const _zv = new THREE.Vector3();
+const _cup = new THREE.Vector3();
+
+function updateZombieSprite(z, anim, frame, dt, realSpeed) {
+  // View direction relative to the camera: vector from zombie centre to camera.
+  const centerY = z.y + ZOMBIE_CENTER_H;
+  _zv.set(camera.position.x - z.x, camera.position.y - centerY, camera.position.z - z.z);
+  const horiz = Math.hypot(_zv.x, _zv.z);
+  const elev = Math.atan2(_zv.y, horiz) * 180 / Math.PI;
+  const prev = z.viewBand || 'low';
+  let band = prev;
+  if (prev === 'low') band = elev > 70 ? 'overhead' : (elev > 25 ? 'high' : 'low');
+  else if (prev === 'high') band = elev > 72 ? 'overhead' : (elev < 20 ? 'low' : 'high');
+  else band = elev < 62 ? (elev > 25 ? 'high' : 'low') : 'overhead';
+  z.viewBand = band;
+
+  // Reference direction on the ground pointing from zombie toward the camera.
+  // For a camera directly overhead, use the direction of screen-down projected
+  // onto the ground so overhead sprites stay aligned with the camera yaw.
+  let refX = 0, refZ = 1;
+  if (horiz > 0.14) {
+    refX = _zv.x / horiz; refZ = _zv.z / horiz;
+  } else {
+    _cup.set(0, 1, 0).applyQuaternion(camera.quaternion);
+    const ul = Math.hypot(_cup.x, _cup.z);
+    if (ul > 0.05) { refX = -_cup.x / ul; refZ = -_cup.z / ul; }
   }
-  z.tx = null; z.tz = null; z.idlePause = 1 + rand() * 2;
+  const rel = angleDiff(z.face, Math.atan2(refX, refZ));
+  let dir = Math.round(rel / (Math.PI / 4));
+  dir = ((dir % 8) + 8) % 8;
+  z.viewDir = dir;
+
+  const flash = z.flashT > 0;
+  const mat = zombieMats.material(anim, frame, band, dir, z.variant, flash);
+  const key = `${anim}:${frame}:${band}:${dir}:${flash ? 1 : 0}`;
+  if (z.matKey !== key) { z.sprite.material = mat; z.matKey = key; }
+  const bob = realSpeed > 0.2 ? Math.abs(Math.sin(z.animT * 2.1)) * 0.03 : Math.sin(elapsed * 1.5 + z.homeX) * 0.012;
+  z.sprite.center.set(0.5, zombieMats.meta.bandGroundCenter[band]);
+  z.sprite.scale.set(ZOMBIE_W, ZOMBIE_H, 1);
+  z.sprite.position.set(z.x, z.y + (band === 'overhead' ? bob * 0.25 : bob), z.z);
 }
 
-const _sv = new THREE.Vector3();
 function updateZombie(z, dt) {
-  const mats = zombieMats[z.variant];
   if (z.dead) {
     z.deathT += dt;
     const p = Math.min(1, z.deathT / 0.5);
-    _sv.set(z.x, 0, z.z);
-    // knockback slide while collapsing
     const slide = Math.exp(-4 * dt);
     z.kvx *= slide; z.kvz *= slide;
     const holder = { x: z.x, z: z.z };
     collideMove(holder, 0.3, z.kvx * dt, z.kvz * dt);
     z.x = holder.x; z.z = holder.z;
     if (z.deathT < 0.5) {
-      z.sprite.material = mats.pain;
+      z.sprite.material = zombieMats.material('pain', 0, z.viewBand || 'low', z.viewDir || 0, z.variant, false);
+      z.sprite.center.set(0.5, zombieMats.meta.bandGroundCenter[z.viewBand || 'low']);
       z.sprite.scale.set(ZOMBIE_W * (1 + 0.22 * p), ZOMBIE_H * (1 - 0.6 * p), 1);
     } else {
-      z.sprite.material = mats.corpse;
-      z.sprite.scale.set(1.4, 0.62, 1);
+      z.sprite.material = zombieMats.corpse(z.variant);
+      z.sprite.center.set(0.5, 0.04);
+      z.sprite.scale.set(1.5, 0.78, 1);
     }
-    z.sprite.position.set(z.x, 0, z.z);
+    z.sprite.position.set(z.x, z.y || 0, z.z);
     return;
   }
 
   z.flashT = Math.max(0, z.flashT - dt);
   z.painT = Math.max(0, z.painT - dt);
   z.attackCd = Math.max(0, z.attackCd - dt);
+  z.alertT = Math.max(0, z.alertT - dt);
+  z.stateT += dt;
 
-  const distP = Math.hypot(player.pos.x - z.x, player.pos.z - z.z);
+  const dxP = player.pos.x - z.x, dzP = player.pos.z - z.z;
+  const distP = Math.hypot(dxP, dzP);
+  const dyP = player.pos.y - z.y;
+  const pSpeed = Math.hypot(player.vel.x, player.vel.z);
 
-  let desX = 0, desZ = 0, moving = false;
-  // Passive by design (for now): zombies are set dressing and punch/kick
-  // targets. They shamble around their home patch and never chase, grab,
-  // or attack — the rooftops are escape routes, not necessities.
-  if (z.painT <= 0) {
-    if (z.idlePause > 0) {
-      z.idlePause -= dt;
-    } else {
-      if (z.tx === null) pickWanderTarget(z);
-      if (z.tx !== null) {
-        const dx = z.tx - z.x, dz = z.tz - z.z;
-        const d = Math.hypot(dx, dz);
-        if (d < 0.35) { z.tx = null; z.idlePause = 0.5 + rand() * 2.5; }
-        else { desX = dx / d; desZ = dz / d; moving = true; }
-      }
-    }
-    z.wanderT -= dt;
-    if (z.wanderT <= 0) { z.wanderT = 5 + rand() * 5; if (rand() > 0.4) z.tx = null; }
+  // --- perception: sight (line-of-sight + range) and player movement noise ---
+  const verticalSense = dyP < 7.5 && dyP > -4.0;
+  const canSee = verticalSense && distP < (z.state === 'idle' ? 15 : 24)
+    && hasLOS(z.x, z.z, player.pos.x, player.pos.z);
+  const movementNoise = Math.abs(dyP) < 2.8 && pSpeed > 0.8 && distP < (pSpeed > 4.3 ? 8.5 : 4.2);
+  if (canSee || movementNoise) {
+    z.lastSeenX = player.pos.x; z.lastSeenZ = player.pos.z;
+    z.alertT = Math.max(z.alertT, 0.9);
   }
 
-  // separation from other zombies so they don't stack into one sprite
+  // --- attack timing ---
+  if (z.attackTimer > 0) {
+    z.attackTimer = Math.max(0, z.attackTimer - dt);
+    if (!z.attackHitDone && z.attackTimer <= 0.24) {
+      z.attackHitDone = true;
+      if (distP < 1.85 && Math.abs(dyP) < 1.8 && hasLOS(z.x, z.z, player.pos.x, player.pos.z)) {
+        damagePlayer(11, z.x, z.z);
+      }
+    }
+  }
+
+  // --- state transitions: idle -> intrigued -> aggressive ---
+  if (z.painT <= 0) {
+    if (z.state === 'idle') {
+      if (canSee || movementNoise || z.alertT > 0) {
+        setZombieState(z, 'intrigued');
+      } else {
+        z.lookT -= dt;
+        if (z.lookT <= 0) {
+          z.lookT = 1.8 + rand() * 3.8;
+          z.lookTarget = z.face + (rand() - 0.5) * 2.8;
+        }
+      }
+    } else if (z.state === 'intrigued') {
+      if (canSee) z.interest += dt * (distP < 8 ? 0.7 : 0.42);
+      else if (z.alertT > 0) z.interest += dt * 0.18;
+      else z.interest = Math.max(0, z.interest - dt * 0.28);
+      const ready = z.stateT > 0.65 && canSee && (distP < 5.5 || z.interest >= 0.78);
+      if (ready) {
+        setZombieState(z, 'aggressive');
+        if (distP < 15) sfx.groan(distP);
+      } else if (!canSee && z.alertT <= 0 && z.stateT > 4.5) {
+        setZombieState(z, 'idle');
+      }
+    } else if (z.state === 'aggressive') {
+      if (canSee) { z.loseT = 0; z.interest = 1; }
+      else {
+        z.loseT += dt;
+        if (z.loseT > 6.5) {
+          z.alertT = 0;
+          setZombieState(z, 'intrigued');
+          z.stateT = 0;
+        }
+      }
+      if (z.state === 'aggressive' && z.painT <= 0 && z.attackTimer <= 0 && z.attackCd <= 0
+        && distP < 1.45 && Math.abs(dyP) < 1.7) {
+        z.attackTimer = 0.5;
+        z.attackCd = 1.05 + rand() * 0.35;
+        z.attackHitDone = false;
+        z.face = Math.atan2(dxP, dzP);
+        if (distP < 12) sfx.groan(distP);
+      }
+    }
+  }
+
+  // --- desired movement per state ---
+  let desX = 0, desZ = 0, speed = 0;
+  if (z.painT > 0 || z.attackTimer > 0) {
+    // stunned or attacking: root in place and face the player
+    speed = 0;
+  } else {
+    if (z.state === 'intrigued') {
+      const tx = z.lastSeenX, tz = z.lastSeenZ;
+      const dx = tx - z.x, dz = tz - z.z, d = Math.hypot(dx, dz);
+      if (d > 0.05) { desX = dx / d; desZ = dz / d; }
+      if (d > 0.85 && (canSee || z.alertT > 0 || z.stateT < 8)) {
+        speed = z.intriguedSpeed;
+      } else if (!canSee && z.alertT <= 0) {
+        z.idleHereT = (z.idleHereT || 0) + dt;
+        if (z.idleHereT > 2.2) { setZombieState(z, 'idle'); z.idleHereT = 0; }
+      } else z.idleHereT = 0;
+    } else if (z.state === 'aggressive') {
+      const d = distP;
+      if (d > 0.05) { desX = dxP / d; desZ = dzP / d; }
+      const canReach = Math.abs(dyP) < 1.65;
+      if (!canReach) {
+        if (d > 1.5) speed = z.aggressiveSpeed * 0.55;
+      } else if (d > 1.05) {
+        speed = z.aggressiveSpeed;
+      }
+    }
+  }
+
+  // --- separation from other zombies so they don't stack into one sprite ---
   let sepX = 0, sepZ = 0;
   for (const o of zombies) {
     if (o === z || o.dead) continue;
     const ox = z.x - o.x, oz = z.z - o.z;
     const od = Math.hypot(ox, oz);
-    if (od > 0.01 && od < 0.7) { sepX += (ox / od) * (0.7 - od); sepZ += (oz / od) * (0.7 - od); }
+    if (od > 0.01 && od < 0.72) { sepX += (ox / od) * (0.72 - od); sepZ += (oz / od) * (0.72 - od); }
   }
 
-  const speedNow = z.speed * (moving ? 0.45 : 0);
-  const wishX = desX * speedNow + sepX * 1.4;
-  const wishZ = desZ * speedNow + sepZ * 1.4;
+  const wishX = desX * speed + sepX * 1.5;
+  const wishZ = desZ * speed + sepZ * 1.5;
   const blend = 1 - Math.exp(-6 * dt);
   z.vx += (wishX - z.vx) * blend;
   z.vz += (wishZ - z.vz) * blend;
@@ -1665,38 +1829,53 @@ function updateZombie(z, dt) {
   collideMove(holder, 0.34, (z.vx + z.kvx) * dt, 0);
   collideMove(holder, 0.34, 0, (z.vz + z.kvz) * dt);
   z.x = holder.x; z.z = holder.z;
-  z.sprite.position.set(z.x, 0, z.z);
 
-  const realSpeed = Math.hypot(z.vx, z.vz);
-  if (realSpeed > 0.15) z.animT += dt * (realSpeed / 1.5);
-  else z.animT += dt * 0.35; // idle sway
+  // follow terrain / floor height (works on sculpted heightfields)
+  const gy = groundHeightAt(z.x, z.z, (z.y ?? 0) + 0.95);
+  if (Number.isFinite(gy)) {
+    if (Math.abs(gy - z.y) < 1.3) z.y = gy;
+    else if (gy < z.y) z.y += (gy - z.y) * Math.min(1, dt * 5);
+  }
+
+  // --- facing ---
+  let turnTarget = null;
+  const moving = speed > 0.05 || Math.hypot(z.vx, z.vz) > 0.25;
+  if (z.attackTimer > 0) turnTarget = Math.atan2(dxP, dzP);
+  else if (moving && (desX !== 0 || desZ !== 0)) turnTarget = Math.atan2(desX, desZ);
+  else if (z.state === 'intrigued') turnTarget = Math.atan2(z.lastSeenX - z.x, z.lastSeenZ - z.z);
+  else if (z.state === 'aggressive') turnTarget = Math.atan2(dxP, dzP);
+  else turnTarget = z.lookTarget;
+  if (turnTarget !== null && Number.isFinite(turnTarget)) {
+    z.face += angleDiff(turnTarget, z.face) * Math.min(1, dt * (moving ? 7 : 2.2));
+  }
+
+  const realSpeed = Math.hypot(z.vx, z.vz) + Math.hypot(z.kvx, z.kvz) * 0.25;
+  // animation selection: pain > attack > walk > idle
+  let anim = 'idle', frame = 0;
+  if (z.painT > 0) {
+    anim = 'pain'; frame = 0;
+  } else if (z.attackTimer > 0) {
+    anim = 'attack';
+    const p = 1 - Math.min(1, z.attackTimer / 0.5);
+    frame = Math.min(2, Math.floor(p * 3));
+  } else if (realSpeed > 0.22) {
+    anim = 'walk';
+    const fps = Math.max(3.4, Math.min(9.0, realSpeed * 2.8));
+    z.animT += dt * fps;
+    frame = Math.floor(z.animT) % 6;
+  } else {
+    anim = 'idle';
+    z.animT += dt * 1.35;
+    frame = Math.floor(z.animT) % 2;
+  }
+  updateZombieSprite(z, anim, frame, dt, realSpeed);
 
   // groans drifting out of the fog
   z.groanT -= dt;
   if (z.groanT <= 0) {
-    z.groanT = 4 + rand() * 7;
-    if (distP < 11) sfx.groan(distP);
+    z.groanT = z.state === 'aggressive' ? (2.5 + rand() * 4) : (4 + rand() * 7);
+    if (distP < 12) sfx.groan(distP);
   }
-
-  // pick sprite frame
-  let key, mat;
-  const set = zombieMats[z.variant];
-  if (z.flashT > 0) {
-    if (z.painT > 0) { key = 'f-pain'; mat = set.flash.pain; }
-    else {
-      const wi = Math.floor(z.animT / 0.28) % 2;
-      key = 'f-walk' + wi; mat = realSpeed > 0.2 ? set.flash.walk[wi] : set.flash.idle;
-    }
-  } else if (z.painT > 0) { key = 'pain'; mat = set.pain; }
-  else if (realSpeed > 0.2) {
-    const wi = Math.floor(z.animT / 0.28) % 2;
-    key = 'walk' + wi; mat = set.walk[wi];
-  } else { key = 'idle'; mat = set.idle; }
-  if (z.matKey !== key) { z.sprite.material = mat; z.matKey = key; }
-  // subtle shambling bob
-  const bobY = realSpeed > 0.2 ? Math.abs(Math.sin(z.animT * 5.6)) * 0.045 : Math.sin(z.animT * 1.7) * 0.015;
-  z.sprite.position.y = bobY;
-  z.sprite.scale.set(ZOMBIE_W, ZOMBIE_H, 1);
 }
 
 // ---------------------------------------------------------------- punching
@@ -1709,6 +1888,7 @@ function tryPunch() {
   punchCooldown = 0.3;
   punchHitDone = false;
   sfx.swing();
+  alertZombies(player.pos.x, player.pos.z, 7, { aggressive: false, duration: 3.5 });
 }
 
 function tryKick() {
@@ -1720,6 +1900,7 @@ function tryKick() {
   punchCooldown = 0.55;
   punchHitDone = false;
   sfx.swing();
+  alertZombies(player.pos.x, player.pos.z, 9, { aggressive: false, duration: 4 });
 }
 
 function resolvePunchHit() {
@@ -1983,6 +2164,7 @@ function updatePlayer(dt) {
       // Soft tops (stall awnings, hay, tents, sacks, beds) reduce damage with
       // a surface multiplier, but hard falls always deal at least 1 damage.
       const impact = wasGround ? 0 : -player.vel.y;
+      if (!wasGround && impact > 6) alertZombies(player.pos.x, player.pos.z, 5 + impact * 0.45, { aggressive: false, duration: 4 });
       const softness = surfaceSoftnessAt(player.pos.x, player.pos.z, gY);
       if (!wasGround) landDip = Math.min(0.17, 0.025 + Math.max(0, impact) * 0.007);
       if (impact > FALL_SAFE_SPEED) {

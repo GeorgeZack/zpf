@@ -1,0 +1,12 @@
+Zombie model: "Zombie" by Quaternius
+Source: https://poly.pizza/m/VlXjG0N8Eg
+Author: Quaternius (https://quaternius.com)
+License: CC0 1.0 Universal (Public Domain Dedication)
+https://creativecommons.org/publicdomain/zero/1.0/
+
+CC0 waiver: no attribution required; free for personal, educational and
+commercial use, including modification and redistribution.
+
+File: quaternius_zombie_cc0.glb (downloaded from Poly Pizza static CDN)
+Contains baked animation clips: Idle, Walk, Run, Run_Arms, Punch, Idle_Attack,
+Run_Attack, HitReact, Death, Crawl, Wave, Jump, etc.

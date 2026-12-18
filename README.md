@@ -287,9 +287,18 @@ chimneys, torches, trees or scenery left in the test area.
   and drops under ~2.75 m are safe; falling from a roof costs HP (about 12 HP
   from 4 m, ~62 HP from 14 m) and can kill you. Health still regenerates after
   a few seconds out of trouble.
-- **Sprite zombies** — billboarded procedural canvas sprites with shambling,
-  pain flash and squash death; passive for now (punch/kick targets, ambient
-  groans) until the AI returns.
+- **Zombie sprites & behavior** — live zombies use a baked 3D Quaternius CC0
+  zombie model (Poly Pizza) rendered into a 24-view directional sprite atlas:
+  8 low-angle directions + 8 high-angle directions + 8 overhead directions,
+  with idle (2), walk (6), attack (3) and pain frames. A per-zombie state
+  machine runs **idle → intrigued → aggressive**: idle shamblers sway and look
+  around until they see/hear the player; intrigued zombies turn toward the
+  disturbance and walk over; aggressive zombies stumble forward at ~2.5–3.0 m/s,
+  hammer into melee range and attack with their reach animation. Sight is
+  line-of-sight based; movement, punches, kicks and hard landings make noise
+  that draws nearby idle zombies. Sprites pick low/high/overhead bands and one
+  of 8 facing views from the camera's relative direction, so rooftop views look
+  down on the actual top-down pose. Killing still uses the old corpse sprite.
 - **Fists and kick** — procedural sprite viewmodel punches plus kick with big
   knockback, blood/dust particles, hitmarkers, heal-on-kill.
 - **Waves** — clear the targets and a slightly larger group shambles in.
@@ -311,8 +320,11 @@ js/maps/market-town.js  large medieval market-town map (parkour showcase)
 js/world.js         map builder: instantiates catalog, registers colliders & traversal
 js/collision.js     shared 2D circle/OBB/ray collision helpers
 js/textures.js      procedural canvas textures (ground, grass, wood, moon...)
-js/sprites.js       procedural zombie frames, corpse, fists, flames...
+js/sprites.js       baked zombie sprite atlas lookup, corpse, fists, flames...
 js/audio.js         WebAudio synth SFX
+assets/zombies/     Quaternius CC0 zombie GLB + license + baked sprite atlas
+tools/bake-zombie.*  Three.js headless sprite baker (rebuilds the atlas)
+vendor/addons/      vendored Three.js GLTFLoader/BufferGeometryUtils for baking
 run.sh              python3 -m http.server 8317 (loopback)
 ```
 
@@ -320,7 +332,12 @@ run.sh              python3 -m http.server 8317 (loopback)
 
 - Copy prefab ids from `window.__zpf.catalog` into `js/map.js` to expand the
   map; add new prefabs as leaves in the catalog tree under the right category.
-- Weapons beyond fists; hostile zombie AI returns (keep roofs as escape routes).
+- Zombie swarms: group triggering + shared flow-field navigation instead of
+  individual direct steering/pathfinding (current individual state machine is
+  ready to consume a shared flow direction).
+- Weapons beyond fists; rooftop escape routes remain the counterplay to swarms.
+- Re-bake the zombie atlas after changing the model/bake script:
+  `node --experimental-websocket tools/bake-zombie.mjs` (local server on 8317).
 - Multi-storey interior lofts/ceilings and a grid-based interior wall-drawing mode.
 - Optional local voxel/SDF chunks for freeform cave digging; current terrain is a
   heightfield + modular tunnel cutouts (no arbitrary overhangs yet).

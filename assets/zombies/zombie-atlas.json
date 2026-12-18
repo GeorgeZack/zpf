@@ -1,0 +1,30 @@
+{
+  "source": "Quaternius Zombie (CC0) — https://poly.pizza/m/VlXjG0N8Eg",
+  "cellW": 128,
+  "cellH": 192,
+  "columns": 24,
+  "rows": 12,
+  "bands": {
+    "low": 0,
+    "high": 8,
+    "overhead": 16
+  },
+  "anims": {
+    "idle": {
+      "start": 0,
+      "count": 2
+    },
+    "walk": {
+      "start": 2,
+      "count": 6
+    },
+    "attack": {
+      "start": 8,
+      "count": 3
+    },
+    "pain": {
+      "start": 11,
+      "count": 1
+    }
+  }
+}
