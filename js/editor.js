@@ -139,7 +139,9 @@ let terrainState = null;
 
 let panX = 0, panZ = 0;
 let camYaw = 0.68, camPitch = 0.96, camDist = 95;
+let camTargetY = 0;
 let topView = false;
+let interiorFocus = null;
 let paintCtx = null, paintTexture = null, paintDirty = false;
 let brush = { tex: 'dirt', size: 2.4, opacity: 0.85 };
 
@@ -478,6 +480,14 @@ function rebuildWorld() {
   rebuildSpawnMarkers();
   buildGrid();
   refreshSelectionOutline();
+  if (interiorFocus) {
+    const fo = map.objects[interiorFocus.idx];
+    if (!isHollowBuilding(fo)) exitInteriorFocus(true);
+    else {
+      applyInteriorFocusVisibility();
+      updateInteriorFocusCutaway();
+    }
+  }
 }
 
 function selectedMarkerGroup() {
@@ -495,6 +505,7 @@ function refreshSelectionOutline() {
   for (const idx of selection) {
     const g = groupByIndex.get(idx);
     if (!g) continue;
+    if (interiorFocus && idx === interiorFocus.idx) continue; // cutaway shell: skip bulky roof AABB outline
     g.updateWorldMatrix(true, true);
     const box = new THREE.Box3().setFromObject(g);
     if (box.isEmpty()) continue;
@@ -640,6 +651,7 @@ function refreshMapSelect() {
 }
 
 function loadMap(id, opts = {}) {
+  if (interiorFocus) exitInteriorFocus(true);
   const key = normalizeMapId(id);
   const builtin = resolveBuiltinMapId(key);
   const canonical = builtin || key;
@@ -701,6 +713,7 @@ function exportJson() {
 }
 
 function importText(text, filename) {
+  if (interiorFocus) exitInteriorFocus(true);
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -739,6 +752,7 @@ function playMap() {
 }
 
 function newMap() {
+  if (interiorFocus) exitInteriorFocus(true);
   const raw = prompt('New map id (letters, numbers, dashes):', 'my-market');
   if (raw == null) return;
   const id = normalizeMapId(raw);
@@ -1187,8 +1201,12 @@ function renderObjectInspector(idx) {
       </select></div>
       <div class="field wide"><label><input type="checkbox" data-prop="windows" data-type="bool" ${winOn ? 'checked' : ''}> Window openings</label></div>`;
     }
+    if (o.hollow) {
+      const active = interiorFocus && interiorFocus.idx === idx;
+      html += `<div class="insp-actions"><button data-action="focus-interior" class="primary">${active ? 'Exit interior focus' : 'Edit interior (dollhouse)'}</button></div>`;
+    }
     html += `</div><div class="field-note">${o.hollow
-      ? 'Walls are built as separate colliders with a walk-through doorway and optional window openings. Place interior prefabs from the Interior palette inside.'
+      ? 'Walls are built as separate colliders with a walk-through doorway and optional window openings. Interior focus hides exterior objects and cuts away the roof/camera-facing walls.'
       : 'Solid prefab. Enable to carve real wall segments, doorway and window openings with matching collision.'}</div></div>`;
   }
 
@@ -1448,6 +1466,11 @@ inspectorEl.addEventListener('click', (e) => {
   else if (action === 'delete') deleteSelection();
   else if (action === 'rotate-left') rotateSelection(1);
   else if (action === 'rotate-right') rotateSelection(-1);
+  else if (action === 'focus-interior') {
+    const idx = selection.size === 1 ? [...selection][0] : interiorFocus?.idx;
+    if (interiorFocus) exitInteriorFocus();
+    else if (idx !== undefined) enterInteriorFocus(idx);
+  }
   else if (action === 'clear-paint') clearGroundPaint();
   else if (action === 'export-json') exportJson();
   else if (action === 'delete-draft') {
@@ -1480,16 +1503,18 @@ function updateCamera() {
   const cp = Math.cos(camPitch), sp = Math.sin(camPitch);
   camera.position.set(
     panX + camDist * cp * Math.sin(camYaw),
-    camDist * sp,
+    camTargetY + camDist * sp,
     panZ + camDist * cp * Math.cos(camYaw),
   );
   camera.up.set(0, 1, 0);
-  camera.lookAt(panX, 0, panZ);
+  camera.lookAt(panX, camTargetY, panZ);
   camera.updateMatrixWorld();
   updateZoomLabel();
 }
 
 function fitView() {
+  if (interiorFocus) { frameInteriorFocus(); return; }
+  camTargetY = 0;
   const b = map.bounds;
   const bw = Math.max(1, b.maxX - b.minX), bd = Math.max(1, b.maxZ - b.minZ);
   const w = viewport.clientWidth || 1, h = viewport.clientHeight || 1;
@@ -1515,6 +1540,196 @@ function toggleTopView(force) {
   fitView();
 }
 
+// ---------------------------------------------------------------- interior focus / dollhouse cutaway
+function isHollowBuilding(o) {
+  return !!o && typeof o.prefab === 'string' && o.prefab.startsWith('buildings.')
+    && o.prefab !== 'buildings.farm.windmill' && o.hollow === true;
+}
+
+function buildingDims(o) {
+  const def = catalogIndex[o.prefab]?.defaults || {};
+  return {
+    w: Number(o.w ?? def.w ?? 8),
+    d: Number(o.d ?? def.d ?? 6),
+    h: Number(o.h ?? def.h ?? 3.6),
+    ry: o.ry ?? def.ry ?? 0,
+  };
+}
+
+function objectInsideBuildingFootprint(obj, b, idx, buildingIdx) {
+  if (idx === buildingIdx) return true;
+  if (!Number.isFinite(obj.x) || !Number.isFinite(obj.z)) return false;
+  const dx = obj.x - b.x, dz = obj.z - b.z;
+  const c = Math.cos(b.ry), s = Math.sin(b.ry);
+  const lx = dx * c - dz * s, lz = dx * s + dz * c;
+  return Math.abs(lx) <= b.w / 2 + 0.65 && Math.abs(lz) <= b.d / 2 + 0.65;
+}
+
+function interiorObjectSet(idx) {
+  const o = map.objects[idx];
+  const d = buildingDims(o);
+  const b = { x: o.x ?? 0, z: o.z ?? 0, w: d.w, d: d.d, ry: d.ry };
+  const set = new Set([idx]);
+  map.objects.forEach((obj, i) => {
+    if (i !== idx && objectInsideBuildingFootprint(obj, b, i, idx)) set.add(i);
+  });
+  return set;
+}
+
+function updateFocusBanner() {
+  const el = $('focusBanner');
+  if (!el) return;
+  if (interiorFocus) {
+    const o = map.objects[interiorFocus.idx];
+    $('focusLabel').textContent = `Interior focus · ${o?.prefab || 'building'} · orbit/WASD · wheel zoom · PgUp/PgDn height`;
+    el.classList.remove('hidden');
+  } else {
+    el.classList.add('hidden');
+  }
+}
+
+function frameInteriorFocus() {
+  if (!interiorFocus) return;
+  const idx = interiorFocus.idx;
+  const o = map.objects[idx];
+  if (!o) return;
+  const d = buildingDims(o);
+  const g = groupByIndex.get(idx);
+  const elev = g ? g.position.y : 0;
+  panX = o.x ?? 0;
+  panZ = o.z ?? 0;
+  camTargetY = elev + Math.min(1.4, d.h * 0.38);
+  const lx = 0.65, lz = 1.0;
+  const wx = lx * Math.cos(d.ry) + lz * Math.sin(d.ry);
+  const wz = -lx * Math.sin(d.ry) + lz * Math.cos(d.ry);
+  camYaw = Math.atan2(wx, wz);
+  camPitch = 0.72;
+  camDist = clamp(Math.max(d.w, d.d) * 1.28, 6.5, 42);
+  topView = false;
+  const btn = $('viewBtn');
+  if (btn) btn.textContent = 'Top';
+  updateCamera();
+  updateInteriorFocusCutaway();
+}
+
+function enterInteriorFocus(idx) {
+  const o = map.objects[idx];
+  if (!isHollowBuilding(o)) {
+    showToast('Enable Hollow / enterable shell first, then select the building', true);
+    return;
+  }
+  if (interiorFocus && interiorFocus.idx === idx) { exitInteriorFocus(); return; }
+  if (interiorFocus) exitInteriorFocus(true);
+  interiorFocus = {
+    idx,
+    entry: { panX, panZ, camYaw, camPitch, camDist, camTargetY, topView },
+  };
+  applyInteriorFocusVisibility();
+  frameInteriorFocus();
+  refreshSelectionOutline();
+  refreshInspector();
+  updateStatus();
+  showToast('Interior focus: roof + camera-facing walls cut away. I or Esc exits.');
+}
+
+function exitInteriorFocus(silent = false) {
+  if (!interiorFocus) return;
+  const entry = interiorFocus.entry;
+  interiorFocus = null;
+  if (entry) {
+    panX = entry.panX; panZ = entry.panZ;
+    camYaw = entry.camYaw; camPitch = entry.camPitch; camDist = entry.camDist;
+    camTargetY = entry.camTargetY; topView = entry.topView;
+    const btn = $('viewBtn');
+    if (btn) btn.textContent = topView ? '3D' : 'Top';
+  }
+  applyInteriorFocusVisibility();
+  updateCamera();
+  refreshSelectionOutline();
+  refreshInspector();
+  updateStatus();
+  if (!silent) showToast('Exited interior focus');
+}
+
+function applyInteriorFocusVisibility() {
+  if (!container) return;
+  if (interiorFocus) {
+    const o = map.objects[interiorFocus.idx];
+    if (!isHollowBuilding(o)) { exitInteriorFocus(true); return; }
+    const set = interiorObjectSet(interiorFocus.idx);
+    interiorFocus.indices = set;
+    for (const [i, g] of groupByIndex) g.visible = set.has(i);
+    for (const ch of container.children) {
+      if (ch.isMesh || ch.isLine) ch.visible = false;
+    }
+    markersRoot.visible = false;
+    herbRoot.visible = false;
+    gridGroup.visible = false;
+    scene.background.setHex(0x10141c);
+    const fg = groupByIndex.get(interiorFocus.idx);
+    if (fg) {
+      fg.visible = true;
+      for (const ch of fg.children) {
+        if (ch.userData.cutawayRoof || ch.userData.cutawayGuides) ch.visible = false;
+      }
+    }
+  } else {
+    for (const [, g] of groupByIndex) {
+      g.visible = true;
+      for (const ch of g.children) {
+        if (ch.userData.cutawayRoof || ch.userData.cutawayGuides || ch.userData.interiorWallSide) ch.visible = true;
+      }
+    }
+    for (const ch of container.children) {
+      if (ch.isMesh || ch.isLine) ch.visible = true;
+    }
+    markersRoot.visible = true;
+    herbRoot.visible = true;
+    gridGroup.visible = showGrid;
+    scene.background.setHex(0x1b232c);
+    brushGroup.visible = false;
+  }
+  updateFocusBanner();
+}
+
+function updateInteriorFocusCutaway() {
+  if (!interiorFocus) return;
+  const idx = interiorFocus.idx;
+  const o = map.objects[idx];
+  const fg = groupByIndex.get(idx);
+  if (!o || !fg) return;
+  const d = buildingDims(o);
+  const c = Math.cos(d.ry), s = Math.sin(d.ry);
+  const dx = camera.position.x - fg.position.x;
+  const dz = camera.position.z - fg.position.z;
+  const lx = dx * c - dz * s;
+  const lz = dx * s + dz * c;
+  const insideFoot = Math.abs(lx) < d.w / 2 - 0.15 && Math.abs(lz) < d.d / 2 - 0.15;
+  const horiz = Math.hypot(lx, lz);
+  for (const ch of fg.children) {
+    const side = ch.userData.interiorWallSide;
+    if (!side) continue;
+    let hide = false;
+    if (!insideFoot && horiz > 0.05) {
+      const nx = lx / horiz, nz = lz / horiz;
+      if (side === 'S') hide = nz > 0.18;
+      else if (side === 'N') hide = -nz > 0.18;
+      else if (side === 'E') hide = nx > 0.18;
+      else if (side === 'W') hide = -nx > 0.18;
+    }
+    ch.visible = !hide;
+  }
+}
+
+function isVisibleChain(obj) {
+  let o = obj;
+  while (o) {
+    if (o.visible === false) return false;
+    o = o.parent;
+  }
+  return true;
+}
+
 function eventNDC(e) {
   const r = canvas.getBoundingClientRect();
   pointerNDC.x = ((e.clientX - r.left) / r.width) * 2 - 1;
@@ -1526,11 +1741,18 @@ function eventWorld(e) {
   eventNDC(e);
   raycaster.setFromCamera(pointerNDC, camera);
   if (world?.groundPickMeshes?.length) {
-    for (const m of world.groundPickMeshes) m.updateWorldMatrix(true, false);
-    const hits = raycaster.intersectObjects(world.groundPickMeshes, false);
-    if (hits.length) {
-      const h = hits[0].point;
-      return { x: h.x, y: h.y, z: h.z };
+    const picks = [];
+    for (const m of world.groundPickMeshes) {
+      if (!isVisibleChain(m)) continue;
+      m.updateWorldMatrix(true, false);
+      picks.push(m);
+    }
+    if (picks.length) {
+      const hits = raycaster.intersectObjects(picks, false);
+      if (hits.length) {
+        const h = hits[0].point;
+        return { x: h.x, y: h.y, z: h.z };
+      }
     }
   }
   const hit = new THREE.Vector3();
@@ -1637,7 +1859,7 @@ function pickAt(e) {
   const roots = [markersRoot, herbRoot, container];
   const hits = raycaster.intersectObjects(roots, true);
   for (const h of hits) {
-    if (!h.object.visible) continue;
+    if (!isVisibleChain(h.object)) continue;
     const handle = findHandle(h.object);
     if (handle) return { handle };
     const idx = findMapIndex(h.object);
@@ -2043,6 +2265,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!$('helpModal').classList.contains('hidden')) { $('helpModal').classList.add('hidden'); return; }
     if (typing) { e.target.blur(); return; }
+    if (interiorFocus) { exitInteriorFocus(); return; }
     selection.clear(); selectedHandle = null;
     refreshSelectionOutline(); refreshInspector(); updateStatus();
     return;
@@ -2084,6 +2307,19 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'f' || e.key === 'F') { fitView(); return; }
   if (e.key === 't' || e.key === 'T') { toggleTopView(); return; }
+  if (e.key === 'i' || e.key === 'I') {
+    if (interiorFocus) exitInteriorFocus();
+    else if (selection.size === 1) enterInteriorFocus([...selection][0]);
+    else showToast('Select a hollow building to edit its interior', true);
+    return;
+  }
+  if (e.key === 'PageUp' || e.key === 'PageDown') {
+    e.preventDefault();
+    camTargetY += e.key === 'PageUp' ? 1 : -1;
+    camTargetY = clamp(camTargetY, -8, 60);
+    updateCamera();
+    return;
+  }
   if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
     $('helpModal').classList.toggle('hidden');
     return;
@@ -2157,6 +2393,7 @@ $('dupBtn').addEventListener('click', duplicateSelection);
 $('delBtn').addEventListener('click', deleteSelection);
 $('fitBtn').addEventListener('click', fitView);
 $('viewBtn').addEventListener('click', () => toggleTopView());
+$('exitFocusBtn').addEventListener('click', () => exitInteriorFocus());
 
 $('gridToggle').addEventListener('change', (e) => {
   showGrid = e.target.checked;
@@ -2239,6 +2476,7 @@ function animate() {
     }
   }
   if (terrainState) applyTerrainBrush(dt);
+  if (interiorFocus) updateInteriorFocusCutaway();
   if (paintDirty && paintTexture) {
     paintTexture.needsUpdate = true;
     paintDirty = false;
@@ -2276,7 +2514,8 @@ window.__editor = {
   addPrefabAt, rotateSelection, translateObject, rotateObject, objectCenter,
   undo, redo, saveCurrent, loadMap, setTool, rebuildWorld, refreshInspector,
   fitView, exportJs, exportJson, importText, clearGroundPaint,
-  brush, terrainBrush, toggleTopView, clearTerrain, get camera() { return camera; }, get scene() { return scene; },
+  brush, terrainBrush, toggleTopView, clearTerrain, enterInteriorFocus, exitInteriorFocus,
+  get interiorFocus() { return interiorFocus; }, get camera() { return camera; }, get scene() { return scene; },
   get viewState() { return { panX, panZ, camYaw, camPitch, camDist, topView }; },
   get container() { return container; },
   get paintState() { return paintState; },

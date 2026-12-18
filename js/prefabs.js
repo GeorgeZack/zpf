@@ -123,9 +123,11 @@ export function createCatalog(ctx) {
     mesh.position.set(0, baseY, 0);
     mesh.rotation.y = Math.PI / 2; // ridge along local/world X
     mesh.castShadow = true; mesh.receiveShadow = true;
+    mesh.userData.cutawayRoof = true;
     g.add(mesh);
     const ridge = addBox(g, rw, 0.14, 0.16, darkWoodMat, 0, baseY + roofH + 0.02, 0);
     ridge.castShadow = false;
+    ridge.userData.cutawayRoof = true;
   }
 
   // Purple climb markings. When the roof overhangs (overhang > 0) the lip
@@ -133,25 +135,30 @@ export function createCatalog(ctx) {
   // gable-end strips stay on the sheer gable walls and are not overhang grabs.
   // Purple zigzag handholds stay on the south & east wall faces.
   function addClimbGuidesLocal(g, w, d, h, overhang = ROOF_OVERHANG) {
+    const guide = (bw, bh, bd, mat, x, y, z, opts = {}) => {
+      const m = addBox(g, bw, bh, bd, mat, x, y, z, opts);
+      m.userData.cutawayGuides = true;
+      return m;
+    };
     const rw = w + overhang * 2, rd = d + overhang * 2;
     if (overhang > 0.01) {
       // Eave overhang grip lips (south / north)
-      addBox(g, rw * 0.94, 0.08, 0.1, climbGuideMat, 0, h - 0.05, rd / 2 + 0.03, { cast: false });
-      addBox(g, rw * 0.94, 0.08, 0.1, climbGuideMat, 0, h - 0.05, -rd / 2 - 0.03, { cast: false });
+      guide(rw * 0.94, 0.08, 0.1, climbGuideMat, 0, h - 0.05, rd / 2 + 0.03, { cast: false });
+      guide(rw * 0.94, 0.08, 0.1, climbGuideMat, 0, h - 0.05, -rd / 2 - 0.03, { cast: false });
     } else {
       // No overhang (e.g. flat tower cap): strips sit on the wall faces.
-      addBox(g, w * 0.98, 0.13, 0.1, climbGuideMat, 0, h - 0.1, d / 2 + 0.05, { cast: false });
-      addBox(g, w * 0.98, 0.13, 0.1, climbGuideMat, 0, h - 0.1, -d / 2 - 0.05, { cast: false });
+      guide(w * 0.98, 0.13, 0.1, climbGuideMat, 0, h - 0.1, d / 2 + 0.05, { cast: false });
+      guide(w * 0.98, 0.13, 0.1, climbGuideMat, 0, h - 0.1, -d / 2 - 0.05, { cast: false });
     }
     // Gable-wall top strips (sheer sides)
-    addBox(g, 0.1, 0.13, d * 0.98, climbGuideMat, w / 2 + 0.05, h - 0.1, 0, { cast: false });
-    addBox(g, 0.1, 0.13, d * 0.98, climbGuideMat, -w / 2 - 0.05, h - 0.1, 0, { cast: false });
+    guide(0.1, 0.13, d * 0.98, climbGuideMat, w / 2 + 0.05, h - 0.1, 0, { cast: false });
+    guide(0.1, 0.13, d * 0.98, climbGuideMat, -w / 2 - 0.05, h - 0.1, 0, { cast: false });
     // Purple handholds on the south & east wall faces
     const offS = Math.min(w * 0.25, 1.8), offE = Math.min(d * 0.25, 1.8);
     for (let y = 0.75, i = 0; y < h - 0.3; y += 0.55, i++) {
       const zig = (i % 2) ? 0.2 : -0.2;
-      addBox(g, 0.38, 0.13, 0.09, climbGuideMat, offS + zig, y, d / 2 + 0.06, { cast: false, rz: zig });
-      addBox(g, 0.09, 0.13, 0.38, climbGuideMat, w / 2 + 0.06, y, offE + zig, { cast: false, rx: zig });
+      guide(0.38, 0.13, 0.09, climbGuideMat, offS + zig, y, d / 2 + 0.06, { cast: false, rz: zig });
+      guide(0.09, 0.13, 0.38, climbGuideMat, w / 2 + 0.06, y, offE + zig, { cast: false, rx: zig });
     }
   }
 
@@ -201,13 +208,13 @@ export function createCatalog(ctx) {
     const rd = o.d + ROOF_OVERHANG * 2;
     const t = Math.max(0, 1 - Math.abs(lz) / (rd / 2));
     const top = o.h + o.roofH * t;
-    addBox(g, 0.55, 1.5, 0.55, greyStoneMat, lx, top + 0.35, lz);
-    addBox(g, 0.72, 0.15, 0.72, stoneDarkMat, lx, top + 1.15, lz, { cast: false });
+    addBox(g, 0.55, 1.5, 0.55, greyStoneMat, lx, top + 0.35, lz).userData.cutawayRoof = true;
+    addBox(g, 0.72, 0.15, 0.72, stoneDarkMat, lx, top + 1.15, lz, { cast: false }).userData.cutawayRoof = true;
   }
   function addRoofCross(g, o, lx = 0, lz = 0) {
     const top = o.h + o.roofH;
-    addBox(g, 0.12, 1.1, 0.12, bronzeMat, lx, top + 0.55, lz);
-    addBox(g, 0.55, 0.12, 0.12, bronzeMat, lx, top + 0.65, lz);
+    addBox(g, 0.12, 1.1, 0.12, bronzeMat, lx, top + 0.55, lz).userData.cutawayRoof = true;
+    addBox(g, 0.55, 0.12, 0.12, bronzeMat, lx, top + 0.65, lz).userData.cutawayRoof = true;
   }
   // Simple facade read: dark door + shuttered/slit windows in solid colours.
   function addFacadeDetails(g, w, d, h, style) {
@@ -258,6 +265,7 @@ export function createCatalog(ctx) {
     const floorMat = std({ color: 0x6b5238, roughness: 1 });
     // Floor slab (top 0.08 m; walkable step)
     const floorMesh = addBox(g, w - t * 2, 0.08, d - t * 2, floorMat, 0, 0.04, 0, { cast: false });
+    floorMesh.userData.interiorFloor = true;
     ctx.addGroundPick(floorMesh);
     addLocalObbCollider(o, 0, 0, w - t * 2, d - t * 2, 0.08, 0);
 
@@ -301,7 +309,9 @@ export function createCatalog(ctx) {
           lx = side.sgn * (w / 2 - t / 2); lz = midT;
           bw = t; bd = pieceLen;
         }
-        addBox(g, bw, pieceH, bd, wallM, lx, midY, lz);
+        const wallMesh = addBox(g, bw, pieceH, bd, wallM, lx, midY, lz);
+        wallMesh.userData.interiorWallSide = side.key;
+        wallMesh.userData.interiorShell = true;
         addLocalObbCollider(o, lx, lz, bw, bd, y1, y0);
       };
       let cursor = -len / 2;
@@ -364,7 +374,7 @@ export function createCatalog(ctx) {
     }
     addClimbGuidesLocal(g, w, d, h, 0);
     // flat roof cap (no decorative spire: the top is the playable platform)
-    addBox(g, w, 0.12, d, roofMat(), 0, h + 0.03, 0);
+    addBox(g, w, 0.12, d, roofMat(), 0, h + 0.03, 0).userData.cutawayRoof = true;
     if (o.hollow) {
       // overhead roof slab so hollow tower interiors keep a ceiling/platform
       ctx.addCollider(o.x, o.z, w, d, h + 0.09, h - 0.06, ry);

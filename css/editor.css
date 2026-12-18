@@ -201,6 +201,17 @@ select option { background: #20252e; color: var(--text); }
 .brush-actions button { height: 26px; font-size: 11px; flex: 1; justify-content: center; }
 .hint { margin-top: 8px; font-size: 10px; line-height: 1.4; color: var(--muted); }
 
+.focus-banner {
+  position: absolute; left: 50%; bottom: 36px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px;
+  padding: 7px 10px 7px 14px; border-radius: 9px;
+  background: rgba(30, 24, 46, 0.94); border: 1px solid #6d50a5;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); z-index: 7;
+  font-size: 11px; color: #e9ddff; white-space: nowrap;
+}
+.focus-banner button { height: 24px; font-size: 11px; padding: 0 8px; }
+.focus-banner.hidden { display: none; }
+
 .drop-hint {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   padding: 10px 18px; border-radius: 9px; pointer-events: none;

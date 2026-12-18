@@ -68,6 +68,13 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
   in-game. Stalls, gates and siege engines use 90° steps; props and flags use
   configurable steps; walls toggle axis; fence runs and tightrope endpoints
   rotate around their midpoint.
+- **Interior focus (dollhouse cutaway)**: with a hollow building selected, press
+  `I`, the **Edit interior (dollhouse)** Inspector button, or pick it from the
+  toolbar flow. Exterior objects/ground/markers are hidden, the roof and
+  camera-facing walls are cut away dynamically as you orbit (`right-drag`), and
+  the camera frames the interior; `WASD` moves, wheel zooms in/out, `PageUp` /
+  `PageDown` raise/lower the camera target, and `I` / `Esc` / **Exit** restores
+  the full map and previous camera.
 - **Hollow / enterable buildings**: select any building (except the windmill)
   and tick **Hollow / enterable shell** in the Inspector, then choose the door
   side (`S/N/E/W`) and optional window openings. The builder emits real-thickness
