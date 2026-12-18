@@ -30,25 +30,37 @@ parkour showcase map is available at:
 http://localhost:8317/?map=market-town     # aliases: ?map=town, ?map=market
 ```
 
-**Market town of Highcross** is a 112 × 90 m walled medieval town built to
-exercise every traversal mechanic:
+**Market town of Highcross** is a sprawling **176 × 158 m** medieval market town
+(the old 112 × 90 m walled core plus extramural districts and an under-city
+tunnel) built to exercise every traversal mechanic and prefab family:
 
-- **Market square** — flooded with ten climbable stall booths (quarter-turn
-  `ry` so their rectangular colliders match), a well, carts, tables, barrel /
-  crate / hay stepping lines, five swinging banner poles and two ceremonial
-  gate arches.
-- **Church close** — a 6.2 m nave and 9.2 m flat-topped tower, a fenced
-  graveyard of gravestone hop-platforms around a banner, and the highest herb
-  stash in town.
-- **Rooftop network** — 40 building profiles and 11 tightropes, including two
-  long ropes spanning the high street and main street, two watchtower-to-roof
-  ropes, and sloped alley crossings. Two rooftop flags swing out over the
-  tavern and north row.
-- **Districts & yards** — artisans' hopping yard, fenced livery corral with
-  cart and hay, narrow alleys, four climbable corner watchtowers, and a
-  continuous wall-top walk around the whole town.
-- **Route rewards** — 46 herbs on roofs, awnings, gate lintels and wall tops;
-  38 ground zombie spawns spread across every quarter.
+- **Old walled core** — market square with ten climbable stall booths, well,
+  carts, tables, church close, artisans' yard, livery corral, craft props, 11
+  tightropes, four corner watchtowers, and four gates (N/S plus new E/W
+  high-street gates).
+- **South fairground** — rows of stalls and goods, market cross, two fountains,
+  camp of tents/pavilion/campfires/cauldron/supply wagon, longhouses, cottages,
+  manor, barns, stable, and a civic justice corner (gallows, gibbet, stocks,
+  pillory, execution block, bell frame).
+- **North-west cathedral & abbey close** — cathedral, abbey, monastery, chapel,
+  tall tower, bell tower, crypt, wooden grave crosses and fenced graveyard.
+- **North-east castle & siege yard** — walled bailey with four corner towers,
+  gatehouse and drawbridge, keep, great hall, castle tower, barbican, armory,
+  guardhouse, watchtower, plus a siege yard with trebuchet, mangonel, bombard,
+  scorpion, battering ram, siege tower and mantlet.
+- **East guild quarter** — siege workshop, barracks, archery range, a hollow
+  enterable guildhall furnished with interior pieces, university, bathhouse,
+  merchant exchange, blacksmith, townhouses, workshops and market clutter.
+- **West farm quarter** — windmill, parish church, barn, silo, dovecote,
+  stables, farmhouse, cottage, hovel, longhouse, palisade gate, troughs, plow,
+  scarecrow, beehives, haystacks, quern, millstone and firewood.
+- **Under-city tunnel** — two surface slope portals at `x = -30` (south `z=63`,
+  north `z=-57`, drop 3.58 m) connected by 18 straight galleries, timber
+  supports, lanterns and a treasure chamber beneath the old town; built on the
+  flat terrain heightfield so ground meshes are cut cleanly at the entrances.
+- **Route rewards** — 86 herbs on roofs, awnings, towers, gate lintels and wall
+  tops; 92 ground zombie spawns spread across every district; 18 flags and 11
+  tightropes. **550 objects total.**
 
 Map selection lives in `js/map.js` (`MAPS`, `getMap`) and wire-up in
 `js/world.js` reads `?map=` (unknown names fall back to the village). Maps can
