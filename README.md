@@ -79,6 +79,20 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
 - **Inspector** (right) edits position, rotation and every prefab option
   (building `w/d/h/roofH`, hollow/door/windows, wall length/axis, flag
   colour/pole height, tightrope endpoints, spawn positions, map bounds/name).
+- **Terrain sculpting**: press `R` (or the Terrain button) for a heightfield
+  sculpt tool. The first stroke creates a 1 m grid covering the map bounds
+  (`map.terrain`); use Raise, Lower, Smooth or Flatten brushes with adjustable
+  size/strength. The ground mesh updates live during the stroke, and prefabs
+  snap to the terrain height at their position (use the Inspector **Elevation**
+  field for an explicit override, e.g. tunnel/furniture floors). Base ground,
+  overlays and the ground-paint layer are draped over the heightfield. Reset
+  with **Reset terrain flat**.
+- **Tunnels**: the Tunnels palette contains earth-covered masonry pieces
+  (`portal`, `straight`, `corner`, `junction`, `chamber`, `support`) that cut an
+  opening in the terrain heightfield and provide their own floor/wall/ceiling
+  colliders. Connect portal/straight pieces for a passage, use corners/junctions
+  to branch, or a chamber for a larger room. Flatten terrain under a tunnel
+  footprint first for clean entrances.
 - **Ground texture painting**: press `P` (or the Paint button) and brush
   Cobble, Dirt, Grass, Mud, Ash, Blood or Eraser onto the ground with adjustable
   size and opacity. Strokes are stored in world space in `map.groundPaint` and
@@ -294,6 +308,8 @@ run.sh              python3 -m http.server 8317 (loopback)
   map; add new prefabs as leaves in the catalog tree under the right category.
 - Weapons beyond fists; hostile zombie AI returns (keep roofs as escape routes).
 - Multi-storey interior lofts/ceilings and a grid-based interior wall-drawing mode.
+- Optional local voxel/SDF chunks for freeform cave digging; current terrain is a
+  heightfield + modular tunnel cutouts (no arbitrary overhangs yet).
 - Day/night cycle and weather; save high scores to `localStorage`.
 
 ## License

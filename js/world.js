@@ -47,13 +47,48 @@ export function buildVillage(scene, opts = {}) {
   const flags = [];            // {x,z,baseY,poleH,anchor,clothPivot,clothMesh,...}
   const pickupsXZ = [];
   const instances = [];        // {prefab, group, options}
+  const groundPickExtra = [];  // walkable meshes registered by prefabs (floors, tunnel decks)
+  let currentBaseY = 0;
+
+  // ---------- heightfield terrain ----------
+  const terrain = (map.terrain && Array.isArray(map.terrain.heights)
+    && map.terrain.nx > 1 && map.terrain.nz > 1) ? map.terrain : null;
+  const terrainOpenings = [];
+  function rawTerrainHeightAt(x, z) {
+    if (!terrain) return 0;
+    const cell = terrain.cell || 1;
+    const fx = Math.max(0, Math.min(terrain.nx - 1, (x - terrain.minX) / cell));
+    const fz = Math.max(0, Math.min(terrain.nz - 1, (z - terrain.minZ) / cell));
+    const ix = Math.floor(fx), iz = Math.floor(fz);
+    const ix1 = Math.min(terrain.nx - 1, ix + 1), iz1 = Math.min(terrain.nz - 1, iz + 1);
+    const tx = fx - ix, tz = fz - iz;
+    const h = terrain.heights;
+    const at = (a, b) => { const v = h[b * terrain.nx + a]; return Number.isFinite(v) ? v : 0; };
+    const h00 = at(ix, iz), h10 = at(ix1, iz), h01 = at(ix, iz1), h11 = at(ix1, iz1);
+    return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
+  }
+  function pointInTerrainOpening(x, z) {
+    for (const op of terrainOpenings) {
+      const dx = x - op.cx, dz = z - op.cz;
+      const lx = dx * op.cos - dz * op.sin;
+      const lz = dx * op.sin + dz * op.cos;
+      if (Math.abs(lx) <= op.hw && Math.abs(lz) <= op.hd) return true;
+    }
+    return false;
+  }
+  // Public terrain sampler: returns null inside a tunnel/terrain opening.
+  function terrainHeightAt(x, z) {
+    if (!terrain) return 0;
+    if (pointInTerrainOpening(x, z)) return null;
+    return rawTerrainHeightAt(x, z);
+  }
 
   // ---------- scene hierarchy: World -> category roots -> prefab instance groups
   const worldRoot = new THREE.Group();
   worldRoot.name = 'World';
   scene.add(worldRoot);
   const roots = {};
-  for (const cat of ['buildings', 'structures', 'interior', 'props', 'traversal', 'pickups']) {
+  for (const cat of ['buildings', 'structures', 'tunnels', 'interior', 'props', 'traversal', 'pickups']) {
     const g = new THREE.Group();
     g.name = cat;
     roots[cat] = g;
@@ -66,16 +101,19 @@ export function buildVillage(scene, opts = {}) {
     const cos = Math.cos(ry), sin = Math.sin(ry);
     const ex = Math.abs(cos) * hw + Math.abs(sin) * hd;
     const ez = Math.abs(sin) * hw + Math.abs(cos) * hd;
+    const by = currentBaseY || 0;
     const c = {
       cx: x, cz: z, hw, hd, ry, cos, sin,
       minX: x - ex, maxX: x + ex, minZ: z - ez, maxZ: z + ez,
-      topY, minY,
+      topY: Number.isFinite(topY) ? topY + by : topY,
+      minY: (minY || 0) + by,
     };
     colliders.push(c);
     return c;
   };
   const addCircle = (x, z, r, topY = Infinity) => {
-    const c = { x, z, r, topY };
+    const by = currentBaseY || 0;
+    const c = { x, z, r, topY: Number.isFinite(topY) ? topY + by : topY };
     circles.push(c);
     return c;
   };
@@ -83,7 +121,7 @@ export function buildVillage(scene, opts = {}) {
   // Highest standable surface at (x,z) using everything registered so far.
   // Used by roof-aware prefabs (flags / tightrope anchors) to find their base.
   function surfaceHeightAt(x, z) {
-    let g = 0;
+    let g = rawTerrainHeightAt(x, z);
     for (const pr of buildingProfiles) {
       const ry = pr.ry || 0;
       const dx = x - pr.x, dz = z - pr.z;
@@ -111,6 +149,10 @@ export function buildVillage(scene, opts = {}) {
     scene, rand, roots,
     colliders, circles, buildingProfiles, minimapRects, ropes, flags, pickupsXZ, instances,
     addCollider, addCircle, surfaceHeightAt,
+    addTerrainOpening(x, z, w, d, ry = 0) {
+      terrainOpenings.push({ cx: x, cz: z, hw: w / 2, hd: d / 2, ry, cos: Math.cos(ry), sin: Math.sin(ry) });
+    },
+    addGroundPick(mesh) { if (mesh) groundPickExtra.push(mesh); return mesh; },
     addRope(a, b, length, dir) {
       const line = {
         a: { x: a.x, y: a.y, z: a.z },
@@ -136,7 +178,7 @@ export function buildVillage(scene, opts = {}) {
   // ---------- instantiate the hand-authored map ----------
   // Build in category order so roofs exist before traversal prefabs auto-place
   // their bases on top of them, regardless of list order in map.js.
-  const CATEGORY_ORDER = { buildings: 0, structures: 1, interior: 2, props: 3, traversal: 4, pickups: 5 };
+  const CATEGORY_ORDER = { buildings: 0, structures: 1, tunnels: 2, interior: 3, props: 4, traversal: 5, pickups: 6 };
   const sorted = map.objects
     .map((obj, i) => ({ obj, i, cat: obj.prefab.split('.')[0] }))
     .sort((a, b) => (CATEGORY_ORDER[a.cat] ?? 9) - (CATEGORY_ORDER[b.cat] ?? 9) || a.i - b.i);
@@ -147,18 +189,180 @@ export function buildVillage(scene, opts = {}) {
     const o = { ...def.defaults, ...obj };
     const g = new THREE.Group();
     g.name = obj.prefab;
-    g.position.set(o.x ?? 0, 0, o.z ?? 0);
+    const elevated = cat !== 'traversal' && cat !== 'pickups';
+    const elev = elevated
+      ? (Number.isFinite(o.elev) ? o.elev : rawTerrainHeightAt(o.x ?? 0, o.z ?? 0))
+      : 0;
+    currentBaseY = elev;
+    g.position.set(o.x ?? 0, elev, o.z ?? 0);
     g.rotation.y = o.ry ?? 0;
     g.userData = { prefab: obj.prefab, category: cat, options: o, mapIndex: i };
     (roots[cat] || roots.props).add(g);
     def.build(o, g);
+    currentBaseY = 0;
     instances.push({ prefab: obj.prefab, group: g, options: o, mapIndex: i });
   }
 
-  // ---------- ground / backdrop (terrain context for the test area) ----------
-  if (map.ground) {
-    // Data-driven ground for larger maps: grass outer circle + cobble base
-    // plane + arbitrary dirt/grass overlays. Texture repeats scale with size.
+  // ---------- ground / backdrop (flat planes or displaced heightfield) ----------
+  const terrainMeshes = [];
+  const groundPickMeshes = [];
+  const terrainCell = terrain ? (terrain.cell || 1) : 1;
+
+  function makeTerrainMeshGeometry(x0, z0, x1, z1, yOff, skipOpenings) {
+    const step = Math.max(0.5, terrainCell);
+    const nx = Math.max(2, Math.ceil((x1 - x0) / step) + 1);
+    const nz = Math.max(2, Math.ceil((z1 - z0) / step) + 1);
+    const stepX = (x1 - x0) / (nx - 1), stepZ = (z1 - z0) / (nz - 1);
+    const pos = new Float32Array(nx * nz * 3);
+    const uv = new Float32Array(nx * nz * 2);
+    let p = 0, u = 0;
+    for (let iz = 0; iz < nz; iz++) {
+      const wz = z0 + iz * stepZ;
+      for (let ix = 0; ix < nx; ix++) {
+        const wx = x0 + ix * stepX;
+        pos[p++] = wx;
+        pos[p++] = rawTerrainHeightAt(wx, wz) + yOff;
+        pos[p++] = wz;
+        uv[u++] = ix / (nx - 1);
+        uv[u++] = iz / (nz - 1);
+      }
+    }
+    const idx = [];
+    for (let iz = 0; iz < nz - 1; iz++) {
+      for (let ix = 0; ix < nx - 1; ix++) {
+        if (skipOpenings) {
+          const cx = x0 + (ix + 0.5) * stepX, cz = z0 + (iz + 0.5) * stepZ;
+          if (pointInTerrainOpening(cx, cz)) continue;
+        }
+        const a = iz * nx + ix, b = a + 1, c = a + nx, d = c + 1;
+        idx.push(a, c, b, b, c, d);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    geo.computeBoundingSphere();
+    geo.computeBoundingBox();
+    return { geo, nx, nz, stepX, stepZ };
+  }
+
+  function addTerrainDrapedMesh(spec) {
+    const built = makeTerrainMeshGeometry(spec.x0, spec.z0, spec.x1, spec.z1, spec.yOff, spec.skipOpenings);
+    if (!built.geo.index || built.geo.index.count === 0) return null;
+    const mesh = new THREE.Mesh(built.geo, spec.mat);
+    mesh.receiveShadow = true;
+    if (spec.name) mesh.name = spec.name;
+    if (spec.renderOrder !== undefined) mesh.renderOrder = spec.renderOrder;
+    scene.add(mesh);
+    terrainMeshes.push({
+      mesh, x0: spec.x0, z0: spec.z0, yOff: spec.yOff,
+      nx: built.nx, nz: built.nz, stepX: built.stepX, stepZ: built.stepZ,
+    });
+    groundPickMeshes.push(mesh);
+    return mesh;
+  }
+
+  function updateTerrainMeshes() {
+    if (!terrain) return;
+    for (const entry of terrainMeshes) {
+      const pos = entry.mesh.geometry.attributes.position;
+      let p = 0;
+      for (let iz = 0; iz < entry.nz; iz++) {
+        const wz = entry.z0 + iz * entry.stepZ;
+        for (let ix = 0; ix < entry.nx; ix++) {
+          const wx = entry.x0 + ix * entry.stepX;
+          pos.array[p++] = wx;
+          pos.array[p++] = rawTerrainHeightAt(wx, wz) + entry.yOff;
+          pos.array[p++] = wz;
+        }
+      }
+      pos.needsUpdate = true;
+      entry.mesh.geometry.computeVertexNormals();
+      entry.mesh.geometry.computeBoundingSphere();
+      entry.mesh.geometry.computeBoundingBox();
+    }
+  }
+
+  if (terrain) {
+    const b = map.bounds;
+    let minH = 0;
+    for (const v of terrain.heights) if (Number.isFinite(v) && v < minH) minH = v;
+    const makeMat = (tex, w, d) => {
+      if (tex === 'grass') {
+        const t = grassTexture(); t.repeat.set(Math.max(1, w / 2.1), Math.max(1, d / 2.1));
+        return std({ map: t, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 });
+      }
+      if (tex === 'dirt') {
+        const t = dirtTexture(); t.repeat.set(Math.max(1, w / 2.8), Math.max(1, d / 2.8));
+        return std({ map: t, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 });
+      }
+      const t = groundTexture(); t.repeat.set(Math.max(1, w / 2.05), Math.max(1, d / 2.0));
+      return std({ map: t, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 });
+    };
+    const outerTex = grassTexture();
+    outerTex.repeat.setScalar((map.ground && map.ground.outerRepeat) || 50);
+    const outer = new THREE.Mesh(
+      new THREE.CircleGeometry((map.ground && map.ground.outerRadius) || 80, 64),
+      std({ map: outerTex, roughness: 1 }),
+    );
+    outer.rotation.x = -Math.PI / 2;
+    outer.position.y = Math.min(-0.05, minH - 0.2);
+    outer.receiveShadow = true;
+    outer.name = 'ground-outer';
+    scene.add(outer);
+    groundPickMeshes.push(outer);
+
+    // Grass terrain sheet covering the whole map bounds (also fills spaces
+    // between cobbled town/overlay pieces).
+    const bw = b.maxX - b.minX, bd = b.maxZ - b.minZ;
+    addTerrainDrapedMesh({
+      name: 'ground-terrain', x0: b.minX, z0: b.minZ, x1: b.maxX, z1: b.maxZ,
+      mat: makeMat('grass', bw, bd), yOff: 0.0, skipOpenings: true,
+    });
+    if (map.ground) {
+      const g = map.ground;
+      if (g.base) {
+        const base = g.base, bh = base.h ?? base.d;
+        addTerrainDrapedMesh({
+          name: 'ground-town',
+          x0: (base.x ?? 0) - base.w / 2, z0: (base.z ?? 0) - bh / 2,
+          x1: (base.x ?? 0) + base.w / 2, z1: (base.z ?? 0) + bh / 2,
+          mat: makeMat(base.tex, base.w, bh), yOff: 0.015, skipOpenings: true,
+        });
+      }
+      (g.overlays || []).forEach((ov, i) => {
+        const oh = ov.h ?? ov.d;
+        addTerrainDrapedMesh({
+          x0: (ov.x ?? 0) - ov.w / 2, z0: (ov.z ?? 0) - oh / 2,
+          x1: (ov.x ?? 0) + ov.w / 2, z1: (ov.z ?? 0) + oh / 2,
+          mat: makeMat(ov.tex, ov.w, oh), yOff: 0.03 + i * 0.004, skipOpenings: true,
+        });
+      });
+    } else {
+      addTerrainDrapedMesh({
+        name: 'ground-town', x0: -20.5, z0: -14, x1: 20.5, z1: 14,
+        mat: makeMat('cobble', 41, 28), yOff: 0.015, skipOpenings: true,
+      });
+      addTerrainDrapedMesh({
+        x0: -1.7, z0: -13, x1: 1.7, z1: 14,
+        mat: std({ map: cloneTex(dirtTexture(), 1.2, 9), roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }),
+        yOff: 0.03, skipOpenings: true,
+      });
+      addTerrainDrapedMesh({
+        x0: -19.5, z0: -0.6, x1: 19.5, z1: 2.6,
+        mat: std({ map: cloneTex(dirtTexture(), 13, 1.2), roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }),
+        yOff: 0.03, skipOpenings: true,
+      });
+      addTerrainDrapedMesh({
+        x0: -10.05, z0: -12.25, x1: -3.55, z1: -6.75,
+        mat: std({ map: cloneTex(grassTexture(), 3, 3), roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }),
+        yOff: 0.03, skipOpenings: true,
+      });
+    }
+  } else if (map.ground) {
+    // Flat maps retain the original lightweight planar ground path.
     const g = map.ground;
     const groundMat = (tex, w, d) => {
       if (tex === 'grass') {
@@ -178,6 +382,7 @@ export function buildVillage(scene, opts = {}) {
     outer.rotation.x = -Math.PI / 2; outer.position.y = -0.02; outer.receiveShadow = true;
     outer.name = 'ground-outer';
     scene.add(outer);
+    groundPickMeshes.push(outer);
     if (g.base) {
       const b = g.base;
       const bh = b.h ?? b.d;
@@ -185,6 +390,7 @@ export function buildVillage(scene, opts = {}) {
       base.rotation.x = -Math.PI / 2; base.position.set(b.x ?? 0, 0.01, b.z ?? 0); base.receiveShadow = true;
       base.name = 'ground-town';
       scene.add(base);
+      groundPickMeshes.push(base);
     }
     (g.overlays || []).forEach((ov, i) => {
       const oh = ov.h ?? ov.d;
@@ -193,27 +399,33 @@ export function buildVillage(scene, opts = {}) {
       m.position.set(ov.x ?? 0, 0.03 + i * 0.004, ov.z ?? 0);
       m.receiveShadow = true;
       scene.add(m);
+      groundPickMeshes.push(m);
     });
   } else {
     const outer = new THREE.Mesh(new THREE.CircleGeometry(80, 48), std({ map: grassTexture(), roughness: 1 }));
     outer.rotation.x = -Math.PI / 2; outer.position.y = -0.02; outer.receiveShadow = true;
     outer.name = 'ground-outer';
     scene.add(outer);
+    groundPickMeshes.push(outer);
 
     const town = new THREE.Mesh(new THREE.PlaneGeometry(41, 28), std({ map: groundTexture(), roughness: 1 }));
     town.rotation.x = -Math.PI / 2; town.position.y = 0.01; town.receiveShadow = true;
     town.name = 'ground-town';
     scene.add(town);
+    groundPickMeshes.push(town);
 
     const dirtTexNS = cloneTex(dirtTexture(), 1.2, 9);
     const dirtTexEW = cloneTex(dirtTexture(), 13, 1.2);
     const pathNS = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 27), std({ map: dirtTexNS, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
     pathNS.rotation.x = -Math.PI / 2; pathNS.position.set(0, 0.03, 0.5); pathNS.receiveShadow = true; scene.add(pathNS);
+    groundPickMeshes.push(pathNS);
     const pathEW = new THREE.Mesh(new THREE.PlaneGeometry(39, 3.2), std({ map: dirtTexEW, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
     pathEW.rotation.x = -Math.PI / 2; pathEW.position.set(0, 0.03, 1); pathEW.receiveShadow = true; scene.add(pathEW);
+    groundPickMeshes.push(pathEW);
 
     const yard = new THREE.Mesh(new THREE.PlaneGeometry(6.5, 5.5), std({ map: cloneTex(grassTexture(), 3, 3), roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 }));
     yard.rotation.x = -Math.PI / 2; yard.position.set(-6.8, 0.03, -9.5); yard.receiveShadow = true; scene.add(yard);
+    groundPickMeshes.push(yard);
   }
 
   // ---------- editor-painted ground layer (optional world-space paint strokes) ----------
@@ -231,18 +443,28 @@ export function buildVillage(scene, opts = {}) {
       map: texture, roughness: 1, transparent: true, depthWrite: false,
       polygonOffset: true, polygonOffsetFactor: -2,
     });
-    const mesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(rect.maxX - rect.minX, rect.maxZ - rect.minZ),
-      material,
-    );
-    mesh.rotation.x = -Math.PI / 2;
-    mesh.position.set((rect.minX + rect.maxX) / 2, 0.06, (rect.minZ + rect.maxZ) / 2);
-    mesh.receiveShadow = true;
-    mesh.renderOrder = 1;
-    mesh.name = 'ground-paint';
-    scene.add(mesh);
+    let mesh;
+    if (terrain) {
+      mesh = addTerrainDrapedMesh({
+        name: 'ground-paint', x0: rect.minX, z0: rect.minZ, x1: rect.maxX, z1: rect.maxZ,
+        mat: material, yOff: 0.07, skipOpenings: true, renderOrder: 1,
+      });
+    } else {
+      mesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(rect.maxX - rect.minX, rect.maxZ - rect.minZ),
+        material,
+      );
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set((rect.minX + rect.maxX) / 2, 0.06, (rect.minZ + rect.maxZ) / 2);
+      mesh.receiveShadow = true;
+      mesh.renderOrder = 1;
+      mesh.name = 'ground-paint';
+      scene.add(mesh);
+      groundPickMeshes.push(mesh);
+    }
     paint = { canvas, texture, material, mesh, rect };
   }
+  for (const m of groundPickExtra) groundPickMeshes.push(m);
 
   // ---------- grapple solids: every standable box/cylinder top + roof ridges ----------
   const solids3d = [];
@@ -282,6 +504,13 @@ export function buildVillage(scene, opts = {}) {
     flameMats: [],
     minimapRects,
     catalog: publicCatalog,
+    terrain,
+    terrainHeightAt,
+    rawTerrainHeightAt,
+    terrainOpenings,
+    terrainMeshes: terrainMeshes.map(e => e.mesh),
+    updateTerrainMeshes,
+    groundPickMeshes,
     mapName: map.name,
     mapId,
     bounds: map.bounds,

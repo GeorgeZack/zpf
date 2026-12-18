@@ -257,7 +257,8 @@ export function createCatalog(ctx) {
     const doorSide = ['S', 'N', 'E', 'W'].includes(o.doorSide) ? o.doorSide : 'S';
     const floorMat = std({ color: 0x6b5238, roughness: 1 });
     // Floor slab (top 0.08 m; walkable step)
-    addBox(g, w - t * 2, 0.08, d - t * 2, floorMat, 0, 0.04, 0, { cast: false });
+    const floorMesh = addBox(g, w - t * 2, 0.08, d - t * 2, floorMat, 0, 0.04, 0, { cast: false });
+    ctx.addGroundPick(floorMesh);
     addLocalObbCollider(o, 0, 0, w - t * 2, d - t * 2, 0.08, 0);
 
     const sides = [
@@ -341,7 +342,7 @@ export function createCatalog(ctx) {
     ctx.buildingProfiles.push({
       x: o.x, z: o.z, w, d,
       roofW: w + ROOF_OVERHANG * 2, roofD: d + ROOF_OVERHANG * 2,
-      wallH: h, roofH, ry,
+      wallH: g.position.y + h, roofH, ry,
     });
     const fp = rotatedFootprint(o, w, d);
     ctx.minimapRects.push({ x: o.x, z: o.z, w: fp.w, d: fp.d, color: MINIMAP_COLORS[style] || '#aa9' });
@@ -1489,7 +1490,8 @@ export function createCatalog(ctx) {
 
   function buildInteriorFloor(o, g, stone = false) {
     const w = o.w ?? 3.0, d = o.d ?? 3.0, th = o.thick ?? 0.18, baseY = o.baseY ?? 2.6;
-    addBox(g, w, th, d, stone ? greyStoneMat : brownWoodMat, 0, baseY + th / 2, 0);
+    const m = addBox(g, w, th, d, stone ? greyStoneMat : brownWoodMat, 0, baseY + th / 2, 0);
+    ctx.addGroundPick(m);
     ctx.addCollider(o.x, o.z, w, d, baseY + th, baseY, o.ry || 0);
   }
 
@@ -1618,6 +1620,129 @@ export function createCatalog(ctx) {
     const ring = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.03, 6, 14), ironMat);
     ring.rotation.x = Math.PI / 2; ring.position.set(0, 0.24, 0); g.add(ring);
     ctx.addCollider(o.x, o.z, w + 0.16, d + 0.16, 0.23, 0, o.ry || 0);
+  }
+
+  // ============================================================ MODULAR TUNNEL KIT
+  // Earth-covered masonry galleries that cut holes in the terrain heightfield
+  // (ctx.addTerrainOpening) and provide their own floor/walls/ceiling colliders.
+  const tunnelEarthMat = std({ color: 0x566147, roughness: 1 });
+  const tunnelStoneMat = std({ color: 0x86837b, roughness: 1 });
+  const tunnelInnerMat = std({ color: 0x969184, roughness: 0.95, emissive: 0x2b261d, emissiveIntensity: 0.45 });
+  const tunnelFloorMat = std({ color: 0x7e796e, roughness: 1, emissive: 0x1c1914, emissiveIntensity: 0.35 });
+  const tunnelLampMat = std({ color: 0xffd28a, emissive: 0xffa64a, emissiveIntensity: 1.5, roughness: 0.6 });
+
+  function tunnelDims(o) {
+    const w = o.w ?? 3.2, d = o.d ?? w, h = o.h ?? 2.8;
+    const wallT = 0.42, floorT = 0.16, roofT = 0.34, capT = 0.28, cover = 0.7;
+    const outerW = w + wallT * 2, outerD = d + wallT * 2;
+    const clearTop = floorT + h;
+    const totalH = clearTop + roofT + capT;
+    return { w, d, h, wallT, floorT, roofT, capT, cover, outerW, outerD, clearTop, totalH };
+  }
+
+  function buildTunnelStraight(o, g, portal = false) {
+    const dim = tunnelDims(o);
+    const { w, h, len: rawLen, wallT, floorT, roofT, capT, cover, outerW, clearTop, totalH } = { ...dim, len: o.len ?? 6 };
+    const len = rawLen;
+    // exterior earth/berm shell (covers the ragged heightfield opening)
+    addBox(g, outerW + cover * 2, capT, len + cover * 2, tunnelEarthMat, 0, clearTop + roofT + capT / 2, 0);
+    for (const sx of [-1, 1]) {
+      addBox(g, cover, totalH, len + cover * 2, tunnelEarthMat, sx * (outerW / 2 + cover / 2), totalH / 2, 0);
+    }
+    // floor
+    const floorMesh = addBox(g, outerW, floorT, len, tunnelFloorMat, 0, floorT / 2, 0);
+    ctx.addGroundPick(floorMesh);
+    addLocalObbCollider(o, 0, 0, outerW, len, floorT, 0);
+    // interior side walls
+    for (const sx of [-1, 1]) {
+      const x = sx * (w / 2 + wallT / 2);
+      addBox(g, wallT, h, len, tunnelInnerMat, x, floorT + h / 2, 0);
+      addLocalObbCollider(o, x, 0, wallT, len, clearTop, 0);
+      addBox(g, wallT * 0.55, 0.28, len, tunnelStoneMat, sx * (outerW / 2 + 0.02), 0.14, 0, { cast: false });
+    }
+    // small emissive lantern strips along the walls so tunnels stay readable
+    for (const sx of [-1, 1]) for (const lz of [-len * 0.28, len * 0.28]) {
+      addBox(g, 0.1, 0.22, 0.3, tunnelLampMat, sx * (w / 2 - 0.07), floorT + 1.85, lz, { cast: false });
+      addBox(g, 0.06, 0.08, 0.44, ironMat, sx * (w / 2 - 0.11), floorT + 1.98, lz, { cast: false });
+    }
+    // ceiling slab
+    addBox(g, outerW, roofT, len, tunnelInnerMat, 0, clearTop + roofT / 2, 0);
+    // ceiling + earth cap overhead collider, plus berm side colliders
+    addLocalObbCollider(o, 0, 0, outerW + cover * 2, len + cover * 2, totalH, clearTop);
+    for (const sx of [-1, 1]) {
+      addLocalObbCollider(o, sx * (outerW / 2 + cover / 2), 0, cover, len + cover * 2, totalH, 0);
+    }
+    if (portal) {
+      const zFace = len / 2 + 0.2;
+      const pillarW = 0.8, pillarX = w / 2 + pillarW / 2 - 0.02;
+      for (const sx of [-1, 1]) {
+        addBox(g, pillarW, totalH + 0.25, 0.8, tunnelStoneMat, sx * pillarX, (totalH + 0.25) / 2, zFace);
+        addBox(g, pillarW + 0.18, 0.22, 0.95, stoneDarkMat, sx * pillarX, totalH + 0.3, zFace, { cast: false });
+        addLocalObbCollider(o, sx * pillarX, zFace, pillarW, 0.8, totalH + 0.25, 0);
+      }
+      addBox(g, w + pillarW * 2 + 0.8, 0.72, 0.9, tunnelStoneMat, 0, clearTop + 0.34, zFace);
+      addBox(g, w + pillarW * 2 + 1.0, 0.16, 1.05, stoneDarkMat, 0, clearTop + 0.73, zFace, { cast: false });
+      addLocalObbCollider(o, 0, zFace, w + pillarW * 2 + 0.8, 0.9, totalH + 0.1, clearTop);
+    }
+    ctx.addTerrainOpening(o.x, o.z, outerW, len, o.ry || 0);
+  }
+
+  function buildTunnelCorner(o, g) {
+    const dim = tunnelDims(o);
+    const { w, h, wallT, floorT, roofT, capT, cover, outerW, clearTop, totalH } = dim;
+    addBox(g, outerW + cover * 2, capT, outerW + cover * 2, tunnelEarthMat, 0, clearTop + roofT + capT / 2, 0);
+    addBox(g, cover, totalH, outerW + cover * 2, tunnelEarthMat, -(outerW / 2 + cover / 2), totalH / 2, 0);
+    addBox(g, outerW + cover * 2, totalH, cover, tunnelEarthMat, 0, totalH / 2, -(outerW / 2 + cover / 2));
+    const floorMesh = addBox(g, outerW, floorT, outerW, tunnelFloorMat, 0, floorT / 2, 0);
+    ctx.addGroundPick(floorMesh);
+    addLocalObbCollider(o, 0, 0, outerW, outerW, floorT, 0);
+    // closed sides: -X and -Z; open toward +X and +Z
+    const wx = -(w / 2 + wallT / 2), wz = -(w / 2 + wallT / 2);
+    addBox(g, wallT, h, outerW, tunnelInnerMat, wx, floorT + h / 2, 0);
+    addLocalObbCollider(o, wx, 0, wallT, outerW, clearTop, 0);
+    addBox(g, outerW, h, wallT, tunnelInnerMat, 0, floorT + h / 2, wz);
+    addLocalObbCollider(o, 0, wz, outerW, wallT, clearTop, 0);
+    addBox(g, outerW, roofT, outerW, tunnelInnerMat, 0, clearTop + roofT / 2, 0);
+    addBox(g, 0.12, 0.24, 0.12, tunnelLampMat, -w / 2 + 0.08, floorT + 1.85, w / 2 - 0.08, { cast: false });
+    addLocalObbCollider(o, 0, 0, outerW + cover * 2, outerW + cover * 2, totalH, clearTop);
+    addLocalObbCollider(o, -(outerW / 2 + cover / 2), 0, cover, outerW + cover * 2, totalH, 0);
+    addLocalObbCollider(o, 0, -(outerW / 2 + cover / 2), outerW + cover * 2, cover, totalH, 0);
+    ctx.addTerrainOpening(o.x, o.z, outerW, outerW, o.ry || 0);
+  }
+
+  function buildTunnelJunction(o, g) {
+    const dim = tunnelDims(o);
+    const { d, w, h, wallT, floorT, roofT, capT, cover, outerW, outerD, clearTop, totalH } = dim;
+    addBox(g, outerW + cover * 2, capT, outerD + cover * 2, tunnelEarthMat, 0, clearTop + roofT + capT / 2, 0);
+    const floorMesh = addBox(g, outerW, floorT, outerD, tunnelFloorMat, 0, floorT / 2, 0);
+    ctx.addGroundPick(floorMesh);
+    addLocalObbCollider(o, 0, 0, outerW, outerD, floorT, 0);
+    // corner piers (open on all four sides)
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      const px = sx * (outerW / 2 - wallT / 2);
+      const pz = sz * (outerD / 2 - wallT / 2);
+      addBox(g, wallT, h, wallT, tunnelInnerMat, px, floorT + h / 2, pz);
+      addLocalObbCollider(o, px, pz, wallT, wallT, clearTop, 0);
+      addBox(g, wallT + 0.2, totalH - clearTop, wallT + 0.2, tunnelStoneMat, px, clearTop + (totalH - clearTop) / 2, pz, { cast: false });
+    }
+    addBox(g, outerW, roofT, outerD, tunnelInnerMat, 0, clearTop + roofT / 2, 0);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      addBox(g, 0.12, 0.22, 0.12, tunnelLampMat, sx * (w / 2 - 0.04), floorT + 1.85, sz * (d / 2 - 0.04), { cast: false });
+    }
+    addLocalObbCollider(o, 0, 0, outerW + cover * 2, outerD + cover * 2, totalH, clearTop);
+    ctx.addTerrainOpening(o.x, o.z, outerW, outerD, o.ry || 0);
+  }
+
+  function buildTunnelSupport(o, g) {
+    const w = o.w ?? 3.0, h = o.h ?? 2.6;
+    for (const sx of [-1, 1]) {
+      addBox(g, 0.24, h, 0.24, darkWoodMat, sx * w / 2, h / 2, 0);
+      addLocalObbCollider(o, sx * w / 2, 0, 0.28, 0.28, h, 0);
+    }
+    addBox(g, w + 0.5, 0.24, 0.28, darkWoodMat, 0, h + 0.12, 0);
+    addBox(g, w + 0.1, 0.16, 0.2, poleWoodMat, 0, h - 0.12, 0.04, { cast: false });
+    addLocalObbCollider(o, 0, 0, w + 0.5, 0.32, h + 0.24, h);
+    addBox(g, 0.12, 0.9, 0.12, poleWoodMat, w / 2 + 0.18, h - 0.45, 0, { rz: -0.55, cast: false });
   }
 
   // ============================================================ CATALOG TREE
@@ -1791,6 +1916,17 @@ export function createCatalog(ctx) {
             hitchingPost: leaf('structures.camp.hitchingPost', 'Hitching post', {}, buildHitchingPost),
           },
         },
+      },
+    },
+    tunnels: {
+      label: 'Tunnels',
+      children: {
+        portal: leaf('tunnels.portal', 'Tunnel portal (stone arch, open both ends)', { w: 3.2, len: 3.6, h: 2.8 }, (o, g) => buildTunnelStraight(o, g, true)),
+        straight: leaf('tunnels.straight', 'Tunnel straight (earth-covered gallery)', { w: 3.2, len: 6.0, h: 2.8 }, (o, g) => buildTunnelStraight(o, g, false)),
+        corner: leaf('tunnels.corner', 'Tunnel corner (open +X / +Z sides)', { w: 3.2, h: 2.8 }, buildTunnelCorner),
+        junction: leaf('tunnels.junction', 'Tunnel junction (4-way)', { w: 3.2, d: 3.2, h: 2.8 }, buildTunnelJunction),
+        chamber: leaf('tunnels.chamber', 'Tunnel chamber (6 m, open all sides)', { w: 6.0, d: 6.0, h: 3.0 }, buildTunnelJunction),
+        support: leaf('tunnels.support', 'Timber tunnel support frame', { w: 3.0, h: 2.6 }, buildTunnelSupport),
       },
     },
     interior: {

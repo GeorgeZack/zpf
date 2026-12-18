@@ -564,6 +564,10 @@ function collideMove(pos, radius, dx, dz) {
 // crates, stall awnings, well rim — whatever you can land on.
 function groundHeightAt(x, z, feetY = Infinity) {
   let g = 0;
+  if (world.terrainHeightAt) {
+    const th = world.terrainHeightAt(x, z);
+    g = th === null ? -Infinity : th;
+  }
   const consider = (h) => { if (h <= feetY + 0.6 && h > g) g = h; };
   // Walkable roof slopes cover the full roof footprint including the overhang;
   // only surfaces at/below your feet (+ a small step) count, so the eave
@@ -1926,7 +1930,14 @@ function updatePlayer(dt) {
 
     // land / stick to slopes (never snap UP through a surface from below)
     const gY = groundHeightAt(player.pos.x, player.pos.z, prevY);
-    if (player.pos.y <= gY) {
+    if (player.pos.y < -30) {
+      // Fell through an unfloored terrain opening: recover at the spawn point.
+      const sy = groundHeightAt(world.playerSpawn.x, world.playerSpawn.z, 1000);
+      player.pos.set(world.playerSpawn.x, Number.isFinite(sy) ? sy : 0, world.playerSpawn.z);
+      player.vel.set(0, 0, 0);
+      onGround = true; climbArmed = false;
+      damagePlayer(10, player.pos.x, player.pos.z);
+    } else if (player.pos.y <= gY) {
       if (!wasGround && player.vel.y < -7) {
         shakeAmt = Math.min(1, shakeAmt + 0.25);
         sfx.land(true);
@@ -1982,7 +1993,9 @@ function updatePlayer(dt) {
     const curSin = Math.sin(bobPhase * 2);
     if (prevSin > 0 && curSin <= 0 && speed > 1) {
       stepAlt = !stepAlt;
-      sfx.footstep(stepAlt, player.pos.y > 0.35 ? 'wood' : 'stone');
+      const th = world.terrainHeightAt ? world.terrainHeightAt(player.pos.x, player.pos.z) : 0;
+      const onTerrain = th !== null && Math.abs(player.pos.y - th) < 0.14;
+      sfx.footstep(stepAlt, onTerrain ? 'grass' : (player.pos.y > 0.35 ? 'wood' : 'stone'));
     }
   }
 
@@ -2097,7 +2110,8 @@ function drawMinimap() {
 function resetGame() {
   removeZombieSprites();
   hp = 100; lastHurtT = 99; kills = 0; wave = 1;
-  player.pos.set(world.playerSpawn.x, 0, world.playerSpawn.z);
+  const spawnY = groundHeightAt(world.playerSpawn.x, world.playerSpawn.z, 1000);
+  player.pos.set(world.playerSpawn.x, Number.isFinite(spawnY) ? spawnY : 0, world.playerSpawn.z);
   player.vel.set(0, 0, 0);
   onGround = true; coyoteT = 0; jumpBufT = 0;
   climb = null; climbCooldown = 0;
@@ -2388,6 +2402,8 @@ window.__zpf = {
   scene, camera, player, zombies: () => zombies, damageZombie, tryPunch, tryKick, resetGame,
   setMode: (m) => { mode = m; },
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, surfaceSoftnessAt, tryFireGrapple, releaseGrapple,
+  terrainHeightAt: (x, z) => (world.terrainHeightAt ? world.terrainHeightAt(x, z) : 0),
+  rawTerrainHeightAt: (x, z) => (world.rawTerrainHeightAt ? world.rawTerrainHeightAt(x, z) : 0),
   jump: () => { jumpBufT = 0.12; },
   catalog: world.catalog || {}, instances: world.instances || [], ropes, flags,
   setCollisionDebug, toggleCollisionDebug: () => setCollisionDebug(!debugBoxes),

@@ -61,6 +61,7 @@
       <div id="toolbar" class="floating-bar">
         <button id="toolSelect" class="tool active" title="Select / move / rotate (V)">Select</button>
         <button id="toolPaint" class="tool" title="Paint ground textures (P)">Paint</button>
+        <button id="toolTerrain" class="tool" title="Sculpt heightfield terrain (R)">Terrain</button>
         <span class="bar-sep"></span>
         <button id="rotLBtn" title="Rotate left (Q)">Rot L</button>
         <button id="rotRBtn" title="Rotate right (E)">Rot R</button>
@@ -84,6 +85,28 @@
         <span class="bar-sep"></span>
         <button id="fitBtn" title="Zoom to fit (F)">Fit</button>
         <button id="viewBtn" title="Toggle top-down / 3D orbit view (T)">Top</button>
+      </div>
+
+      <div id="terrainPanel" class="floating-panel hidden">
+        <div class="panel-title">Terrain sculpt</div>
+        <div class="terrain-modes">
+          <button id="terrain_raise" class="tool active" title="Raise terrain">Raise</button>
+          <button id="terrain_lower" class="tool" title="Lower terrain">Lower</button>
+          <button id="terrain_smooth" class="tool" title="Smooth terrain">Smooth</button>
+          <button id="terrain_flatten" class="tool" title="Flatten to height at stroke start">Flatten</button>
+        </div>
+        <div class="slider-row">
+          <label for="terrainSize">Brush size <span id="terrainSizeVal">6.0 m</span></label>
+          <input id="terrainSize" type="range" min="1" max="24" step="0.5" value="6">
+        </div>
+        <div class="slider-row">
+          <label for="terrainStrength">Strength <span id="terrainStrengthVal">3.0 m/s</span></label>
+          <input id="terrainStrength" type="range" min="0.5" max="10" step="0.1" value="3">
+        </div>
+        <div class="brush-actions">
+          <button id="clearTerrainBtn" class="danger-ghost">Reset terrain flat</button>
+        </div>
+        <div class="hint">Left-drag sculpt · right-drag orbits · WASD moves · flatten levels to the height where the stroke starts.</div>
       </div>
 
       <div id="brushPanel" class="floating-panel hidden">
@@ -126,6 +149,7 @@
       <div class="shortcut-grid">
         <div><kbd>V</kbd> Select / move tool</div>
         <div><kbd>P</kbd> Ground paint tool</div>
+        <div><kbd>R</kbd> Terrain sculpt tool (Raise / Lower / Smooth / Flatten)</div>
         <div><kbd>Left-drag</kbd> Move selected object / paint</div>
         <div><kbd>W A S D</kbd> Move camera (<kbd>Shift</kbd> faster)</div>
         <div><kbd>Right-drag</kbd> Orbit 3D camera</div>

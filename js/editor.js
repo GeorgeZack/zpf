@@ -134,6 +134,8 @@ let snapToGrid = true;
 let gridSize = 0.5;
 let showGrid = true;
 let rotSnapDeg = 15;
+const terrainBrush = { mode: 'raise', size: 6, strength: 3 };
+let terrainState = null;
 
 let panX = 0, panZ = 0;
 let camYaw = 0.68, camPitch = 0.96, camDist = 95;
@@ -155,6 +157,7 @@ let shiftHeld = false;
 let dragState = null;
 let paintState = null;
 let paletteDragActive = false;
+const TERRAIN_MIN = -8, TERRAIN_MAX = 30;
 
 // shared marker geometries / materials (owned by the editor)
 const markerGeos = {
@@ -217,6 +220,7 @@ function ensureMapShape(m) {
   if (!m.playerSpawn) m.playerSpawn = { x: 0, z: 8, yaw: 0 };
   if (!m.groundPaint) m.groundPaint = { strokes: [] };
   if (!Array.isArray(m.groundPaint.strokes)) m.groundPaint.strokes = [];
+  if (m.terrain && (!Array.isArray(m.terrain.heights) || !(m.terrain.nx > 1) || !(m.terrain.nz > 1))) delete m.terrain;
   return m;
 }
 
@@ -244,6 +248,7 @@ const CATEGORY_GLYPHS = {
   props: 'PR', containers: 'CN', workshop: 'WS',
   barrel: 'BR', crate: 'CR', sack: 'SK', hayBale: 'HY',
   interior: 'IN', walls: 'WL', floor: 'FL', floors: 'FL', stairs: 'ST',
+  tunnels: 'TN', tunnel: 'TN', portal: 'TN', straight: 'TN', corner: 'TN', junction: 'TN',
   railing: 'RL', furniture: 'FR', hearth: 'HR',
   traversal: 'TR', tightrope: 'RP', flag: 'FL', pickups: 'PK', herb: 'HB',
 };
@@ -788,6 +793,7 @@ function revertMap() {
 function rotationRule(prefab) {
   if (prefab.startsWith('buildings.')) return 'fine';
   if (prefab.startsWith('interior.')) return 'fine';
+  if (prefab.startsWith('tunnels.')) return 'fine';
   if (prefab.startsWith('structures.fortification.')) {
     if (prefab === 'structures.fortification.wall' || prefab.endsWith('Wall')) return 'axis';
     return 'quarter';
@@ -1093,7 +1099,7 @@ function optionKeysFor(o) {
   keys.delete('prefab');
   keys.delete('x'); keys.delete('z'); keys.delete('ry');
   keys.delete('x1'); keys.delete('z1'); keys.delete('x2'); keys.delete('z2');
-  keys.delete('axis');
+  keys.delete('axis'); keys.delete('elev');
   if (o.prefab.startsWith('buildings.')) {
     keys.delete('hollow'); keys.delete('doorSide'); keys.delete('windows');
   }
@@ -1127,6 +1133,8 @@ function renderObjectInspector(idx) {
   if (hasXY) {
     html += fieldNumber('X', 'x', o.x ?? 0, { step: 0.5 });
     html += fieldNumber('Z', 'z', o.z ?? 0, { step: 0.5 });
+    const elevVal = Number.isFinite(o.elev) ? round3(o.elev) : '';
+    html += `<div class="field wide"><label>Elevation (m, blank = terrain)</label><input type="number" step="0.5" data-prop="elev" data-type="elev" value="${elevVal}"></div>`;
   } else if (o.prefab === 'structures.yard.fence') {
     html += fieldNumber('X1', 'x1', o.x1 ?? 0, { step: 0.5 });
     html += fieldNumber('Z1', 'z1', o.z1 ?? 0, { step: 0.5 });
@@ -1415,6 +1423,14 @@ inspectorEl.addEventListener('change', (e) => {
     targetObj[prop] = parseInt(el.value.slice(1), 16) || 0;
   } else if (type === 'bool') {
     targetObj[prop] = !!el.checked;
+  } else if (type === 'elev') {
+    const raw = el.value.trim();
+    if (raw === '') delete targetObj[prop];
+    else {
+      const v = parseFloat(raw);
+      if (!Number.isFinite(v)) { refreshInspector(); return; }
+      targetObj[prop] = round3(v);
+    }
   } else {
     targetObj[prop] = el.value;
   }
@@ -1509,9 +1525,85 @@ function eventNDC(e) {
 function eventWorld(e) {
   eventNDC(e);
   raycaster.setFromCamera(pointerNDC, camera);
+  if (world?.groundPickMeshes?.length) {
+    for (const m of world.groundPickMeshes) m.updateWorldMatrix(true, false);
+    const hits = raycaster.intersectObjects(world.groundPickMeshes, false);
+    if (hits.length) {
+      const h = hits[0].point;
+      return { x: h.x, y: h.y, z: h.z };
+    }
+  }
   const hit = new THREE.Vector3();
   if (raycaster.ray.intersectPlane(groundPlane, hit)) return { x: hit.x, y: hit.y, z: hit.z };
   return { x: panX, y: 0, z: panZ };
+}
+
+// ---------------------------------------------------------------- heightfield terrain
+function ensureTerrain() {
+  ensureMapShape(map);
+  if (map.terrain) return false;
+  const b = map.bounds;
+  const cell = 1;
+  const nx = Math.max(2, Math.round((b.maxX - b.minX) / cell) + 1);
+  const nz = Math.max(2, Math.round((b.maxZ - b.minZ) / cell) + 1);
+  map.terrain = {
+    minX: b.minX, minZ: b.minZ,
+    maxX: b.minX + (nx - 1) * cell, maxZ: b.minZ + (nz - 1) * cell,
+    cell, nx, nz,
+    heights: new Array(nx * nz).fill(0),
+  };
+  return true;
+}
+
+function rawTerrainH(x, z) {
+  if (world?.rawTerrainHeightAt) return world.rawTerrainHeightAt(x, z);
+  return 0;
+}
+
+function applyTerrainBrush(dt) {
+  if (!terrainState || !map.terrain) return;
+  const t = map.terrain;
+  const { nx, nz, cell, minX, minZ, heights } = t;
+  const r = Math.max(0.5, terrainBrush.size / 2);
+  const x = terrainState.x, z = terrainState.z;
+  const ix0 = Math.max(0, Math.floor((x - r - minX) / cell));
+  const ix1 = Math.min(nx - 1, Math.ceil((x + r - minX) / cell));
+  const iz0 = Math.max(0, Math.floor((z - r - minZ) / cell));
+  const iz1 = Math.min(nz - 1, Math.ceil((z + r - minZ) / cell));
+  const mode = terrainBrush.mode;
+  const strength = terrainBrush.strength;
+  let touched = false;
+  for (let iz = iz0; iz <= iz1; iz++) {
+    const wz = minZ + iz * cell;
+    for (let ix = ix0; ix <= ix1; ix++) {
+      const wx = minX + ix * cell;
+      const d = Math.hypot(wx - x, wz - z);
+      if (d >= r) continue;
+      const f = 1 - d / r;
+      const w = f * f * (3 - 2 * f);
+      const idx = iz * nx + ix;
+      let h = heights[idx] || 0;
+      if (mode === 'raise') h += strength * dt * w;
+      else if (mode === 'lower') h -= strength * dt * w;
+      else if (mode === 'flatten') h += ((terrainState.flattenTarget ?? 0) - h) * Math.min(1, dt * 4 * w);
+      else if (mode === 'smooth') {
+        let sum = 0, n = 0;
+        for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+          const jx = ix + dx, jz = iz + dz;
+          if (jx < 0 || jz < 0 || jx >= nx || jz >= nz) continue;
+          sum += heights[jz * nx + jx] || 0; n++;
+        }
+        const avg = n ? sum / n : h;
+        h += (avg - h) * Math.min(1, dt * 5 * w);
+      }
+      heights[idx] = Math.max(TERRAIN_MIN, Math.min(TERRAIN_MAX, h));
+      touched = true;
+    }
+  }
+  if (touched) {
+    terrainState.dirty = true;
+    if (world?.updateTerrainMeshes) world.updateTerrainMeshes();
+  }
 }
 
 function resize() {
@@ -1652,16 +1744,18 @@ function endDrag() {
 function brushRadius() { return brush.size / 2; }
 
 function updateBrushRing(worldPt) {
-  if (tool !== 'paint') { brushGroup.visible = false; return; }
+  if (tool !== 'paint' && tool !== 'terrain') { brushGroup.visible = false; return; }
   const b = map.bounds;
   if (worldPt.x < b.minX || worldPt.x > b.maxX || worldPt.z < b.minZ || worldPt.z > b.maxZ) {
     brushGroup.visible = false;
     return;
   }
   brushGroup.visible = true;
-  brushGroup.position.set(worldPt.x, 0.24, worldPt.z);
-  brushRing.scale.setScalar(brushRadius());
-  brushRingMat.color.set(brush.tex === 'erase' ? 0xffb4a0 : 0xf2e8d0);
+  brushGroup.position.set(worldPt.x, rawTerrainH(worldPt.x, worldPt.z) + 0.24, worldPt.z);
+  brushRing.scale.setScalar(tool === 'terrain' ? Math.max(0.5, terrainBrush.size / 2) : brushRadius());
+  brushRingMat.color.set(tool === 'terrain'
+    ? (terrainBrush.mode === 'lower' ? 0xffb4a0 : terrainBrush.mode === 'flatten' ? 0xf2c14e : 0x9be3b4)
+    : (brush.tex === 'erase' ? 0xffb4a0 : 0xf2e8d0));
 }
 
 function setupBrushSwatches() {
@@ -1686,6 +1780,16 @@ function setupBrushSwatches() {
     add(key, info.label, texturePreviewDataUrl(key));
   }
   add('erase', 'Erase', null);
+}
+
+function clearTerrain() {
+  if (!map.terrain) { showToast('Terrain is already flat'); return; }
+  map.terrain.heights = new Array(map.terrain.nx * map.terrain.nz).fill(0);
+  if (world?.updateTerrainMeshes) world.updateTerrainMeshes();
+  rebuildWorld();
+  refreshInspector();
+  pushHistory('Reset terrain');
+  showToast('Terrain reset to flat');
 }
 
 function clearGroundPaint() {
@@ -1780,6 +1884,15 @@ canvas.addEventListener('pointerdown', (e) => {
     return;
   }
   if (e.button !== 0) return;
+  if (tool === 'terrain') {
+    if (ensureTerrain()) rebuildWorld();
+    const w = eventWorld(e);
+    pointerWorld = w;
+    terrainState = { x: w.x, z: w.z, flattenTarget: rawTerrainH(w.x, w.z), dirty: false };
+    updateBrushRing(w);
+    e.preventDefault();
+    return;
+  }
   if (tool === 'paint') {
     startPaint(e);
     e.preventDefault();
@@ -1819,6 +1932,7 @@ canvas.addEventListener('pointerdown', (e) => {
 canvas.addEventListener('pointermove', (e) => {
   const w = eventWorld(e);
   pointerWorld = w;
+  if (terrainState) { terrainState.x = w.x; terrainState.z = w.z; }
   if (orbitState) {
     const dx = e.clientX - orbitState.lastX, dy = e.clientY - orbitState.lastY;
     orbitState.lastX = e.clientX; orbitState.lastY = e.clientY;
@@ -1845,7 +1959,8 @@ canvas.addEventListener('pointermove', (e) => {
   if (!dragState && !paintState) {
     const b = map?.bounds;
     if (b && w.x >= b.minX && w.x <= b.maxX && w.z >= b.minZ && w.z <= b.maxZ) {
-      statusCursor.textContent = `x ${w.x.toFixed(2)} · z ${w.z.toFixed(2)}`;
+      const thTxt = map?.terrain ? ` · h ${rawTerrainH(w.x, w.z).toFixed(2)}` : '';
+      statusCursor.textContent = `x ${w.x.toFixed(2)} · z ${w.z.toFixed(2)}${thTxt}`;
     } else {
       statusCursor.textContent = 'outside map bounds';
     }
@@ -1857,6 +1972,16 @@ canvas.addEventListener('pointermove', (e) => {
 
 function finishPointer(e) {
   try { canvas.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+  if (terrainState) {
+    const st = terrainState;
+    terrainState = null;
+    if (st.dirty && map.terrain) {
+      map.terrain.heights = map.terrain.heights.map(v => Math.round(v * 1000) / 1000);
+      rebuildWorld();
+      refreshInspector();
+      pushHistory('Sculpt terrain');
+    }
+  }
   if (panState) {
     panState = null;
     canvas.classList.remove('panning');
@@ -1950,6 +2075,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'e' || e.key === 'E') { rotateSelection(-1); e.preventDefault(); return; }
   if (e.key === 'v' || e.key === 'V') { setTool('select'); return; }
   if (e.key === 'p' || e.key === 'P') { setTool('paint'); return; }
+  if (e.key === 'r' || e.key === 'R') { setTool('terrain'); return; }
   if (e.key === 'g' || e.key === 'G') {
     showGrid = !showGrid;
     $('gridToggle').checked = showGrid;
@@ -1991,17 +2117,40 @@ window.addEventListener('blur', () => { spaceHeld = false; shiftHeld = false; mo
 
 // ---------------------------------------------------------------- tool / topbar UI
 function setTool(next) {
-  tool = next === 'paint' ? 'paint' : 'select';
+  tool = next === 'paint' ? 'paint' : next === 'terrain' ? 'terrain' : 'select';
   $('toolSelect').classList.toggle('active', tool === 'select');
   $('toolPaint').classList.toggle('active', tool === 'paint');
+  $('toolTerrain').classList.toggle('active', tool === 'terrain');
   $('brushPanel').classList.toggle('hidden', tool !== 'paint');
+  $('terrainPanel').classList.toggle('hidden', tool !== 'terrain');
   canvas.classList.toggle('tool-paint', tool === 'paint');
-  if (tool !== 'paint') brushGroup.visible = false;
+  canvas.classList.toggle('tool-terrain', tool === 'terrain');
+  if (tool !== 'paint' && tool !== 'terrain') brushGroup.visible = false;
   else updateBrushRing(pointerWorld);
 }
 
 $('toolSelect').addEventListener('click', () => setTool('select'));
 $('toolPaint').addEventListener('click', () => setTool('paint'));
+$('toolTerrain').addEventListener('click', () => setTool('terrain'));
+for (const id of ['raise', 'lower', 'smooth', 'flatten']) {
+  $(`terrain_${id}`).addEventListener('click', () => {
+    terrainBrush.mode = id;
+    for (const m of ['raise', 'lower', 'smooth', 'flatten']) {
+      $(`terrain_${m}`).classList.toggle('active', m === id);
+    }
+    updateBrushRing(pointerWorld);
+  });
+}
+$('terrainSize').addEventListener('input', (e) => {
+  terrainBrush.size = parseFloat(e.target.value) || 6;
+  $('terrainSizeVal').textContent = `${terrainBrush.size.toFixed(1)} m`;
+  updateBrushRing(pointerWorld);
+});
+$('terrainStrength').addEventListener('input', (e) => {
+  terrainBrush.strength = parseFloat(e.target.value) || 3;
+  $('terrainStrengthVal').textContent = `${terrainBrush.strength.toFixed(1)} m/s`;
+});
+$('clearTerrainBtn').addEventListener('click', clearTerrain);
 $('rotLBtn').addEventListener('click', () => rotateSelection(1));
 $('rotRBtn').addEventListener('click', () => rotateSelection(-1));
 $('dupBtn').addEventListener('click', duplicateSelection);
@@ -2089,6 +2238,7 @@ function animate() {
       updateCamera();
     }
   }
+  if (terrainState) applyTerrainBrush(dt);
   if (paintDirty && paintTexture) {
     paintTexture.needsUpdate = true;
     paintDirty = false;
@@ -2126,7 +2276,7 @@ window.__editor = {
   addPrefabAt, rotateSelection, translateObject, rotateObject, objectCenter,
   undo, redo, saveCurrent, loadMap, setTool, rebuildWorld, refreshInspector,
   fitView, exportJs, exportJson, importText, clearGroundPaint,
-  brush, toggleTopView, get camera() { return camera; }, get scene() { return scene; },
+  brush, terrainBrush, toggleTopView, clearTerrain, get camera() { return camera; }, get scene() { return scene; },
   get viewState() { return { panX, panZ, camYaw, camPitch, camDist, topView }; },
   get container() { return container; },
   get paintState() { return paintState; },
