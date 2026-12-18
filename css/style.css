@@ -134,6 +134,56 @@ html, body {
   background: rgba(18, 14, 10, 0.82);
 }
 
+/* F1 debug stats overlay */
+#debugPanel {
+  display: none;
+  position: absolute; left: 50%; top: 14px;
+  transform: translateX(-50%);
+  min-width: 290px;
+  max-width: calc(100vw - 24px);
+  padding: 8px 11px 9px;
+  background: rgba(14, 11, 9, 0.86);
+  border: 1px solid #8a734f;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.55);
+  color: #e8dcc0;
+  pointer-events: none;
+  user-select: text;
+  -webkit-user-select: text;
+  z-index: 30;
+}
+#debugPanel.visible { display: block; }
+.dbg-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  margin-bottom: 5px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(138, 115, 79, 0.55);
+  color: #d8b98a;
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+.dbg-key {
+  padding: 1px 4px;
+  border: 1px solid #8a734f;
+  border-radius: 3px;
+  color: #f0dfb2;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+#debugText {
+  white-space: pre;
+  overflow-x: auto;
+  font: 11px/1.58 ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  color: #f0dfb2;
+  text-shadow: 0 1px 2px #000;
+  font-variant-numeric: tabular-nums;
+}
+body.touch-ui #debugPanel { left: 12px; top: 66px; transform: none; }
+@media (max-width: 480px) {
+  #debugText { font-size: 10px; }
+  #debugPanel { min-width: 0; width: calc(100vw - 24px); }
+}
+
 #swarmDebugBtn {
   position: absolute; left: 18px; bottom: 96px; z-index: 25;
   pointer-events: auto; cursor: pointer;

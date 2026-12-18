@@ -482,6 +482,7 @@ const hitmarker = $('hitmarker'), damageFlash = $('damageFlash');
 const overlay = $('overlay'), overlayTitle = $('overlayTitle'), overlayText = $('overlayText'), overlayBtn = $('overlayBtn');
 const minimapCanvas = $('minimap');
 const mctx = minimapCanvas.getContext('2d');
+const debugPanel = $('debugPanel'), debugText = $('debugText');
 
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
@@ -500,6 +501,9 @@ let bobPhase = 0, bobBlend = 0, shakeAmt = 0, hitT = 0, damageFlashAmt = 0, land
 let waveClearT = 0, waveAnnounced = false;
 let stepAlt = false, elapsed = 0;
 let minimapOn = true;
+// F1 debug overlay (hidden by default; cheap counters only accumulate while on).
+let debugInfoOn = false;
+let dbgFrames = 0, dbgTime = 0, dbgFps = 0, dbgMs = 0;
 
 const player = {
   pos: new THREE.Vector3(world.playerSpawn.x, 0, world.playerSpawn.z), // pos.y = feet height
@@ -2862,6 +2866,70 @@ function drawMinimap() {
   mctx.restore();
 }
 
+// ---------------------------------------------------------------- F1 debug overlay
+const fmtStatInt = (n) => Math.round(n).toLocaleString('en-US');
+function renderDebugInfo() {
+  if (!debugInfoOn || !debugText) return;
+  const info = renderer.info;
+  let alive = 0;
+  for (const z of zombies) if (!z.dead) alive++;
+  let activeSwarms = 0, aggressiveSwarms = 0, flowReadySwarms = 0;
+  for (const sw of swarms) {
+    let hasAlive = false;
+    for (const z of sw.zombies) if (!z.dead) { hasAlive = true; break; }
+    if (!hasAlive) continue;
+    activeSwarms++;
+    if (sw.state === 'aggressive') aggressiveSwarms++;
+    if (sw.flowReady) flowReadySwarms++;
+  }
+  let motion = onGround ? 'grounded' : 'airborne';
+  if (hang) motion = 'hanging';
+  else if (climb) motion = 'climbing';
+  else if (ropeWalk) motion = 'tightrope';
+  else if (ropeHang) motion = 'rope-hang';
+  else if (flagSwing) motion = 'flag-swing';
+  else if (wallRun.active) motion = 'wall-run';
+  else if (grapple.active) motion = 'grapple';
+  const spd = Math.hypot(player.vel.x, player.vel.z);
+  const yawDeg = THREE.MathUtils.radToDeg(player.yaw);
+  const pitchDeg = THREE.MathUtils.radToDeg(player.pitch);
+  const row = (label, value) => label.padEnd(9) + value;
+  const fpsLine = dbgFps > 0 ? `${dbgFps.toFixed(1)} fps (${dbgMs.toFixed(1)} ms)` : 'measuring…';
+  debugText.textContent = [
+    row('FPS', fpsLine),
+    row('Render', `${info.render.calls} calls · ${fmtStatInt(info.render.triangles)} tris`),
+    row('Memory', `${fmtStatInt(info.memory.geometries)} geo · ${info.memory.textures} tex · ${renderer.getPixelRatio().toFixed(2)}x`),
+    row('Batch', `${batchInfo.batches} chunks · ${fmtStatInt(batchInfo.sourceMeshes)} src meshes`),
+    row('Zombies', `${alive} alive / ${zombies.length} total`),
+    row('Swarms', `${activeSwarms} active · ${aggressiveSwarms} aggressive · ${flowReadySwarms} flow-ready`),
+    row('Player', `${player.pos.x.toFixed(1)}, ${player.pos.y.toFixed(2)}, ${player.pos.z.toFixed(1)} · ${spd.toFixed(2)} m/s`),
+    row('Motion', `${motion} · vy ${player.vel.y.toFixed(2)} · yaw ${yawDeg.toFixed(0)}° · pitch ${pitchDeg.toFixed(0)}°`),
+    row('Status', `${mode}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · wave ${wave} · HP ${Math.ceil(hp)} · kills ${kills}`),
+    row('Map', `${world.mapName || world.mapId || 'unknown'} · ${innerWidth}×${innerHeight}`),
+  ].join('\n');
+}
+function setDebugInfo(on) {
+  debugInfoOn = !!on;
+  if (debugPanel) {
+    debugPanel.classList.toggle('visible', debugInfoOn);
+    debugPanel.setAttribute('aria-hidden', String(!debugInfoOn));
+  }
+  dbgFrames = 0; dbgTime = 0; dbgFps = 0; dbgMs = 0;
+  if (debugInfoOn) renderDebugInfo();
+  else if (debugText) debugText.textContent = '';
+}
+function updateDebugInfo(rawDt) {
+  if (!debugInfoOn) return;
+  if (!(rawDt > 0) || rawDt > 1) { dbgFrames = 0; dbgTime = 0; return; }
+  dbgFrames++;
+  dbgTime += rawDt;
+  if (dbgTime < 0.25) return;
+  dbgFps = dbgFrames / dbgTime;
+  dbgMs = 1000 / dbgFps;
+  dbgFrames = 0; dbgTime = 0;
+  renderDebugInfo();
+}
+
 // ---------------------------------------------------------------- reset / waves
 function resetGame() {
   removeZombieSprites();
@@ -2964,6 +3032,11 @@ canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('contextmenu', (e) => { if (locked) e.preventDefault(); });
 
 addEventListener('keydown', (e) => {
+  if (e.code === 'F1') {
+    e.preventDefault();
+    if (!e.repeat) setDebugInfo(!debugInfoOn);
+    return;
+  }
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
   keys.add(e.code);
   if (e.repeat) return;
@@ -3110,7 +3183,8 @@ if (DEMO) {
 const clock = new THREE.Clock();
 function animate() {
   requestAnimationFrame(animate);
-  const dt = Math.min(0.05, clock.getDelta());
+  const rawDt = clock.getDelta();
+  const dt = Math.min(0.05, rawDt);
   elapsed += dt;
 
   if (mode === 'playing') {
@@ -3167,6 +3241,7 @@ function animate() {
 
   drawMinimap();
   renderer.render(scene, camera);
+  updateDebugInfo(rawDt);
 }
 animate();
 
@@ -3188,7 +3263,8 @@ window.__zpf = {
   catalog: world.catalog || {}, instances: world.instances || [], ropes, flags,
   setCollisionDebug, toggleCollisionDebug: () => setCollisionDebug(!debugBoxes),
   setThirdPerson, setThirdPersonDistance: (d) => { thirdPersonDist = THREE.MathUtils.clamp(d, 2.2, 9); },
-  debugState: () => ({ boxes: debugBoxes, thirdPerson, thirdPersonDist }),
+  setDebugInfo, toggleDebugInfo: () => setDebugInfo(!debugInfoOn),
+  debugState: () => ({ boxes: debugBoxes, thirdPerson, thirdPersonDist, info: debugInfoOn }),
   perf: () => {
     let meshTotal = 0, frustumOff = 0, visibleMeshes = 0;
     scene.traverse((o) => {

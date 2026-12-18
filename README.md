@@ -158,6 +158,7 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
 | `M` / `R` / `Esc` | minimap / reset / pause |
 | `B` | toggle collision wireframes (debug) |
 | `T` | toggle third-person debug camera (`Esc`-friendly; wheel zooms) |
+| `F1` | toggle the live debug stats overlay (FPS, frame ms, draw calls, memory, batches, zombies/swarms, player motion, wave/HP, map) |
 
 **Traversal — purple means usable.** Jump into a purple-marked surface heading
 toward it to catch it; running or falling past never snags you.
@@ -212,9 +213,18 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   with a gold facing nose and the player's collision cylinder (radius `0.34`,
   height `1.62`) as a green wireframe. Camera pulls in automatically when
   blocked by colliders/roofs; mouse wheel zooms 2.2–9 m. Fists hide in this view.
+- **`F1`** — toggles the live debug stats overlay (hidden by default) updated
+  four times a second: FPS + frame ms, render draw calls/triangles, geometry/
+  texture memory and pixel ratio, static batch chunks/source meshes, live/total
+  zombies, active/aggressive/flow-ready swarms, player position + speed,
+  motion state (`grounded`, `airborne`, `hanging`, `climbing`, `wall-run`,
+  `rope-hang`, `flag-swing`, `grapple`, `tightrope`), velocity/yaw/pitch,
+  mode/invincible/wave/HP/kills and map/viewport size. The overlay is purely
+  observational (`pointer-events: none`) and F1 is suppressed from browser help.
 - **From the console** (`window.__zpf`):
   - `setCollisionDebug(true)`, `toggleCollisionDebug()`
   - `setThirdPerson(true)`, `setThirdPersonDistance(6)`
+  - `setDebugInfo(true)`, `toggleDebugInfo()`
   - `debugState()`, `physics()`, `catalog`, `instances`, `ropes`, `flags`
   - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
   - `perf()`, `invincible()`

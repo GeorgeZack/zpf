@@ -44,7 +44,11 @@
 </div>
 
 <canvas id="minimap" width="184" height="128"></canvas>
-<div id="controlsHint">WASD move · SPACE jump/climb · RMB/G hook · LMB punch · E kick · SHIFT sprint · B boxes · T 3rd-person · M map · H +100 swarm</div>
+<div id="debugPanel" aria-hidden="true">
+  <div class="dbg-head"><span>Debug Stats</span><span class="dbg-key">F1</span></div>
+  <div id="debugText"></div>
+</div>
+<div id="controlsHint">WASD move · SPACE jump/climb · RMB/G hook · LMB punch · E kick · SHIFT sprint · B boxes · T 3rd-person · M map · H +100 swarm · F1 stats</div>
 <button id="swarmDebugBtn" type="button" title="Debug: add 100 more flow-field zombies (H) — press repeatedly to stack">Swarm +100</button>
 
 <div id="touchControls">
@@ -79,6 +83,7 @@
       <span><b>Jump at a flag banner</b> wrap &amp; swing — steer with WASD, Space flies off</span>
       <span><b>On a ledge</b> toward wall climbs · sideways shimmies · away drops · Space leaps</span>
       <span><b>B</b> collision wireframes · <b>T</b> third-person debug (wheel zooms)</span>
+      <span><b>F1</b> toggle debug stats overlay (FPS, draw calls, zombies, movement)</span>
       <span><b>M</b> minimap · <b>R</b> reset</span>
     </div>
     <div class="flavour">Purple marks everything you can use: handholds, pole rungs, stall grips, tightropes and flag trim. Jump to commit.<br>Debug: press B for collision wireframes, T for third-person, H (or the Swarm +100 button) to add 100 flow-field zombies to the horde — press repeatedly to stack more. `?demo=1` runs an autopilot scene.</div>
