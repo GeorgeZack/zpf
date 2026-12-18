@@ -67,6 +67,30 @@ Map selection lives in `js/map.js` (`MAPS`, `getMap`) and wire-up in
 optionally define a `ground` block (base cobble plane + dirt/grass overlays) for
 larger footprints; the village keeps its original hard-coded ground.
 
+### Observation test mode (`?test=1`)
+
+Open `http://localhost:8317/?test=1` (it **always forces the built-in
+market-town map**, ignoring `?map=` and saved drafts):
+
+- Fixed **top-down camera 20 game units above the map centre**, looking down
+  (FOV 78) with the normal HUD hidden; a small top-left test status panel shows
+  the bait countdown, zombie/horde/loner counts. Press `F1` for the normal
+  debug stats overlay.
+- Spawns a **1,000-zombie natural horde** (not a debug horde) around the map; it
+  converges on the centre.
+- A visible **bait avatar** (the normal player body rig, with **no camera
+  attached**) holds at the centre for 8 s, then drifts around a wide **12 m
+  circle** (~72 s per orbit) to attract the horde; the horde's flow field and
+  steering are observable from above.
+- At **90 s** the bait disappears (rig hidden, removed from zombie
+  senses/attacks). Hordes then search the last bait spot, lose interest after
+  the search timeout, and go through the normal idle split/dissolve lifecycle
+  until they are independent loners again.
+- Console helpers: `__zpf.testInfo()` and `__zpf.setTestTime(seconds)` for
+  scripting/skipping time in tests.
+- Top-down camera is independent of the bait and stays fixed; the sun/shadow
+  frustum also stays centred on the map.
+
 ## Level editor
 
 Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town`).
@@ -231,6 +255,7 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
   - `perf()`, `invincible()`, `stealth()`, `swarmInfo()`, `hordeCheck()`
   - `flowGridInfo()`, `flowProbe(tx,tz,ty, x,z,y)` (layer/doorway path diagnostics)
+  - `testInfo()`, `setTestTime(seconds)` (`?test=1` observation mode)
 
 ## Catalog & hand-authored map
 

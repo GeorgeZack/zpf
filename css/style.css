@@ -168,6 +168,31 @@ html, body {
   background: rgba(18, 14, 10, 0.82);
 }
 
+/* ?test observation mode: top-down camera, minimal overlay */
+#testHud {
+  display: none;
+  position: absolute; left: 14px; top: 14px;
+  z-index: 35;
+  pointer-events: none;
+  white-space: pre;
+  padding: 8px 11px;
+  background: rgba(14, 11, 9, 0.82);
+  border: 1px solid #8a734f;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35);
+  color: #f0dfb2;
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-shadow: 0 1px 2px #000;
+}
+body.test-mode #testHud { display: block; }
+body.test-mode #hud,
+body.test-mode #minimap,
+body.test-mode #crosshair,
+body.test-mode #hitmarker,
+body.test-mode #controlsHint,
+body.test-mode #swarmDebugBtn,
+body.test-mode #touchControls,
+body.test-mode #overlay { display: none !important; }
+
 /* F1 debug stats overlay */
 #debugPanel {
   display: none;

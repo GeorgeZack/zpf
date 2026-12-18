@@ -8,6 +8,7 @@ import { colliderLocalPoint, colliderLocalToWorldPoint, colliderLocalToWorldDir,
 
 const params = new URLSearchParams(location.search);
 const DEMO = params.has('demo') || params.has('autostart');
+const TEST_MODE = params.get('test') !== null && params.get('test') !== '0';
 // Debug tools: collision wireframes (B / ?boxes=1) and third-person camera (T / ?tp=1).
 let debugBoxes = params.get('boxes') === '1' || params.get('debug') === '1';
 let thirdPerson = params.get('tp') === '1' || params.get('thirdperson') === '1';
@@ -65,7 +66,7 @@ coolFill.position.set(24, 20, 22);
 scene.add(coolFill);
 
 // ---------------------------------------------------------------- world
-const world = buildVillage(scene);
+const world = buildVillage(scene, TEST_MODE ? { mapKey: 'market-town', ignoreDraft: true } : undefined);
 // Merge static prefab meshes into spatial chunks for the game runtime (the
 // editor keeps loose meshes for picking/selection). Flag cloth pivots remain
 // dynamic and are excluded from batching.
@@ -349,8 +350,9 @@ function updateThirdPersonCamera(dt) {
 }
 
 function updatePlayerRig() {
-  playerRig.visible = thirdPerson;
-  if (!thirdPerson) return;
+  const show = thirdPerson || (TEST_MODE && testBaitActive);
+  playerRig.visible = show;
+  if (!show) return;
   playerRig.position.copy(player.pos);
   playerRig.rotation.y = player.yaw;
 }
@@ -485,6 +487,78 @@ const mctx = minimapCanvas.getContext('2d');
 const debugPanel = $('debugPanel'), debugText = $('debugText');
 const soundFill = $('soundFill'), soundState = $('soundState');
 const interestFill = $('interestFill'), interestState = $('interestState');
+const testHud = $('testHud');
+
+// ---------------------------------------------------------------- ?test=1 observation mode
+const TEST_CENTER = { x: (world.bounds.minX + world.bounds.maxX) / 2, z: (world.bounds.minZ + world.bounds.maxZ) / 2 };
+const TEST_CAM_HEIGHT = 20;      // ~20 game units overhead (~65 ft)
+const TEST_CAM_FOV = 78;
+const TEST_BAIT_LIFETIME = 90;   // bait disappears after 90 s
+const TEST_HOLD = 8;             // linger at the map centre before circling
+const TEST_CIRCLE_RADIUS = 12;
+const TEST_CIRCLE_PERIOD = 72;   // seconds per wide circle
+let testBaitActive = false;
+let testTime = 0;
+let testHudTimer = 0;
+function applyTestCamera() {
+  camera.up.set(0, 0, -1);
+  camera.position.set(TEST_CENTER.x, TEST_CAM_HEIGHT, TEST_CENTER.z);
+  camera.lookAt(TEST_CENTER.x, 0, TEST_CENTER.z);
+  camera.fov = TEST_CAM_FOV;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+function updateTestHud() {
+  if (!testHud || !TEST_MODE) return;
+  let alive = 0, hordes = 0, loners = 0;
+  for (const z of zombies) if (!z.dead) { alive++; if (!z.swarm) loners++; }
+  for (const sw of swarms) if (swarmAliveCount(sw) > 0) hordes++;
+  const left = Math.max(0, TEST_BAIT_LIFETIME - testTime);
+  const mm = Math.floor(left / 60), ss = String(Math.floor(left % 60)).padStart(2, '0');
+  const status = testBaitActive ? `BAIT ACTIVE · disappears in ${mm}:${ss}` : 'BAIT GONE · observing dispersal';
+  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${hordes} horde(s) · ${loners} loner(s)\nTop-down camera · F1 stats`;
+}
+function setupTestMode() {
+  document.body.classList.add('test-mode');
+  overlay.style.display = 'none';
+  mode = 'playing';
+  minimapOn = false;
+  testBaitActive = true; testTime = 0; testHudTimer = 0;
+  player.pos.set(TEST_CENTER.x, 0, TEST_CENTER.z);
+  player.vel.set(0, 0, 0); player.yaw = 0; player.pitch = 0;
+  fistL.group.visible = false; fistR.group.visible = false; footGroup.visible = false;
+  removeZombieSprites();
+  // A pre-formed natural horde (not a debug horde) so it naturally splits and
+  // dissolves after the bait vanishes.
+  triggerDebugSwarm(1000, { debug: false, natural: true });
+  applyTestCamera();
+  updateHUD(true);
+  updateTestHud();
+}
+function updateTestMode(dt) {
+  testTime += dt;
+  if (testBaitActive) {
+    if (testTime >= TEST_BAIT_LIFETIME) {
+      testBaitActive = false;
+      // Hide bait from surface senses/attacks while keeping its last XZ so
+      // hordes search around that spot before giving up.
+      player.pos.y = -3;
+    } else {
+      const t = Math.max(0, testTime - TEST_HOLD);
+      const ang = t * (Math.PI * 2 / TEST_CIRCLE_PERIOD);
+      const ramp = Math.min(1, t / 10);
+      const r = TEST_CIRCLE_RADIUS * (ramp * ramp * (3 - 2 * ramp));
+      player.pos.set(
+        TEST_CENTER.x + Math.cos(ang) * r,
+        0,
+        TEST_CENTER.z + Math.sin(ang) * r,
+      );
+      player.yaw = Math.PI - ang;
+    }
+  }
+  testHudTimer -= dt;
+  if (testHudTimer <= 0) { testHudTimer = 0.1; updateTestHud(); }
+}
 
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
@@ -2604,6 +2678,14 @@ function updateSwarms(dt) {
           if ((pSpeed > 4.3 && nearest < 10.5) || (pSpeed > 0.8 && nearest < 6.2)) canSee = true;
         }
       }
+      if (TEST_MODE && testBaitActive) {
+        // In the observation scene the invisible-camera bait deliberately
+        // holds the whole horde's attention, even through buildings.
+        canSee = true;
+        sw.lastSeenX = player.pos.x; sw.lastSeenY = player.pos.y; sw.lastSeenZ = player.pos.z;
+      } else if (TEST_MODE && !testBaitActive) {
+        canSee = false;
+      }
       sw.sawPlayer = canSee;
       sw.nearestDist = nearest;
       sw.nearestY = nearestZ ? (nearestZ.y || 0) : 0;
@@ -3036,11 +3118,13 @@ function triggerSwarmDebugUI() {
   return r;
 }
 
-function triggerDebugSwarm(count = 100) {
+function triggerDebugSwarm(count = 100, opts = {}) {
   // Additive stress-test swarm: each call adds `count` more zombies to the
   // existing horde (nothing cleared/set) so the button can be pressed
   // repeatedly to keep piling on pressure.
-  const swarm = createSwarm({ debug: true });
+  const debug = opts.debug !== false;
+  const natural = opts.natural ?? !debug;
+  const swarm = createSwarm({ debug, natural });
   const spots = (world.zombieSpawns && world.zombieSpawns.length) ? world.zombieSpawns : [{ x: player.pos.x, z: player.pos.z }];
   const hpVal = 100;
   const spotCount = Math.max(1, spots.length);
@@ -3067,7 +3151,7 @@ function triggerDebugSwarm(count = 100) {
     // Don't spawn a new wave on top of existing bodies; fan it out instead.
     if (!zombieSpotFree(x, z, ZOMBIE_SEP_DIST * 0.82)) continue;
     const zb = createZombie(x, z, hpVal, swarm);
-    zb.debug = true;
+    zb.debug = debug;
     created++;
   }
   assignHordeSlots(swarm);
@@ -4376,9 +4460,10 @@ addEventListener('wheel', (e) => {
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
-  camera.fov = BASE_FOV();
+  camera.fov = TEST_MODE ? TEST_CAM_FOV : BASE_FOV();
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
+  if (TEST_MODE) applyTestCamera();
 });
 
 // ---------------------------------------------------------------- touch controls
@@ -4476,7 +4561,9 @@ bindTouchBtn('btnPause', () => {
 
 // ---------------------------------------------------------------- main loop
 resetGame();
-if (DEMO) {
+if (TEST_MODE) {
+  setupTestMode();
+} else if (DEMO) {
   overlay.style.display = 'none';
   mode = 'playing';
 } else {
@@ -4491,7 +4578,17 @@ function animate() {
   const dt = Math.min(0.05, rawDt);
   elapsed += dt;
 
-  if (mode === 'playing') {
+  if (TEST_MODE) {
+    // Observation scene: camera is detached overhead; bait moves on its own.
+    updateTestMode(dt);
+    updateSwarms(dt);
+    updateSoloFlow(dt);
+    rebuildSepGrid();
+    for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
+    updateHordeOrganization(dt);
+    updateHUD();
+    updateStealthHUD();
+  } else if (mode === 'playing') {
     updatePlayer(dt);
     updatePunch(dt);
     updateSwarms(dt);
@@ -4533,10 +4630,16 @@ function animate() {
   updateParticles(dt);
   syncZombieBatches();
 
-  // Sky dome follows the camera; key light + shadow frustum follow the player.
+  // Sky dome follows the camera; key light + shadow frustum follow the player
+  // (or stay on the map centre in top-down ?test mode).
   skyAnchor.position.set(camera.position.x, 0, camera.position.z);
-  sun.target.position.set(player.pos.x, 0, player.pos.z);
-  sun.position.set(player.pos.x - 30, 24, player.pos.z - 18);
+  if (TEST_MODE) {
+    sun.target.position.set(TEST_CENTER.x, 0, TEST_CENTER.z);
+    sun.position.set(TEST_CENTER.x - 30, 24, TEST_CENTER.z - 18);
+  } else {
+    sun.target.position.set(player.pos.x, 0, player.pos.z);
+    sun.position.set(player.pos.x - 30, 24, player.pos.z - 18);
+  }
   updateDistanceCulling(dt);
 
   // hitmarker + damage flash decay
@@ -4561,6 +4664,18 @@ window.__zpf = {
   setMode: (m) => { mode = m; },
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, surfaceSoftnessAt, tryFireGrapple, releaseGrapple,
   invincible: () => PLAYER_INVINCIBLE,
+  testInfo: () => {
+    let alive = 0, hordes = 0, loners = 0;
+    for (const z of zombies) if (!z.dead) { alive++; if (!z.swarm) loners++; }
+    for (const sw of swarms) if (swarmAliveCount(sw) > 0) hordes++;
+    return {
+      testMode: TEST_MODE, time: +testTime.toFixed(1), baitActive: testBaitActive,
+      bait: player.pos.toArray().map((v) => +v.toFixed(2)),
+      camera: camera.position.toArray().map((v) => +v.toFixed(2)),
+      alive, hordes, loners,
+    };
+  },
+  setTestTime: (t) => { testTime = Math.max(0, Number(t) || 0); },
   triggerSwarm: (n = 100) => { const r = triggerDebugSwarm(n); return { created: r.created, swarmId: r.swarm.id, total: r.total }; },
   swarmInfo: () => swarms.map(sw => ({
     id: sw.id, debug: sw.debug, natural: sw.natural, state: sw.state, stateT: +sw.stateT.toFixed(2),
