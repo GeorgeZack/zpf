@@ -46,9 +46,33 @@ export function createCatalog(ctx) {
   const ironMat = std({ color: 0x232329, roughness: 0.55, metalness: 0.6 });
   const stoneDarkMat = std({ color: 0x4c463e, roughness: 1 });
   const capMat = std({ color: 0x241a12, roughness: 1 });
+  // Extra solid-colour materials for the medieval catalog (no new textures).
+  const clayMat = std({ color: 0x9a6d4f, roughness: 1 });
+  const canvasMat = std({ color: 0xb8ad8e, roughness: 1 });
+  const strawMat = std({ color: 0xa89355, roughness: 1 });
+  const waterMat = std({ color: 0x2f4f58, roughness: 0.25, metalness: 0.1 });
+  const clothRedMat = std({ color: 0x8e332c, roughness: 0.95 });
+  const clothBlueMat = std({ color: 0x394b66, roughness: 0.95 });
+  const bronzeMat = std({ color: 0x8b6a35, roughness: 0.45, metalness: 0.55 });
+  const goldMat = std({ color: 0xb99345, roughness: 0.4, metalness: 0.6 });
+  const flameMat = std({ color: 0xff9a35, emissive: 0xff5a12, emissiveIntensity: 1.5, roughness: 0.6 });
+  const emberMat = std({ color: 0x3a1d12, emissive: 0xff4a10, emissiveIntensity: 0.8, roughness: 1 });
+  const darkGlassMat = std({ color: 0x1c2228, roughness: 0.35, metalness: 0.1, emissive: 0x0b1520, emissiveIntensity: 0.4 });
+  const brownWoodMat = std({ color: 0x6d5439, roughness: 0.95 });
+  const greyStoneMat = std({ color: 0x85837c, roughness: 1 });
 
-  const WALL_COLORS = { timber: 0xc4b493, stone: 0x8d8b84, stone2: 0x7d807c, wood: 0x766149, church: 0xa19d90, tavern: 0xb9a787 };
-  const MINIMAP_COLORS = { timber: '#c8a86a', stone: '#9a958c', stone2: '#8f8a82', wood: '#9a7450', church: '#b0a696', tavern: '#c8a86a' };
+  const WALL_COLORS = {
+    timber: 0xc4b493, stone: 0x8d8b84, stone2: 0x7d807c, wood: 0x766149,
+    church: 0xa19d90, monastery: 0xa9a69a, tavern: 0xb9a787,
+    daub: 0xb6a98c, brick: 0x8a6654, castle: 0x86847d, civic: 0xa89a80,
+    market: 0xb09c78, farm: 0x88775d, military: 0x7f7d76,
+  };
+  const MINIMAP_COLORS = {
+    timber: '#c8a86a', stone: '#9a958c', stone2: '#8f8a82', wood: '#9a7450',
+    church: '#b0a696', monastery: '#aaa79a', tavern: '#c8a86a',
+    daub: '#c0ad88', brick: '#9b7a66', castle: '#8f8d86', civic: '#b0a184',
+    market: '#b7a27d', farm: '#958366', military: '#8a8880',
+  };
   const ROOF_TINTS = [0x5e4c45, 0x554f4c, 0x4d5760, 0x64524a, 0x58504a];
   const ROOF_OVERHANG = 0.55; // eave/gable overhang included in the roof collision profile
 
@@ -140,6 +164,81 @@ export function createCatalog(ctx) {
     return { ry: n * Math.PI / 2, odd: (n % 2) === 1 };
   }
 
+  // Extra primitive helpers used by the medieval catalog.
+  function addSphere(parent, r, mat, x, y, z, seg = 10) {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(r, seg, Math.max(6, seg - 2)), mat);
+    m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true;
+    parent.add(m); return m;
+  }
+  function addCone(parent, r, h, mat, x, y, z, seg = 8) {
+    const m = new THREE.Mesh(new THREE.ConeGeometry(r, h, seg), mat);
+    m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true;
+    parent.add(m); return m;
+  }
+  function addBeam(parent, x1, y1, z1, x2, y2, z2, thick, mat, thickZ = thick) {
+    const dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
+    const len = Math.hypot(dx, dy, dz) || 0.001;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(len, thick, thickZ), mat);
+    m.position.set((x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), new THREE.Vector3(dx / len, dy / len, dz / len));
+    m.castShadow = true; m.receiveShadow = true;
+    parent.add(m); return m;
+  }
+  // World-space AABB collider for a local offset on a quarter-turned prefab.
+  function addQuarterCollider(o, lx, lz, lw, ld, topY, minY = 0) {
+    const qt = quarterTurn(o);
+    const c = Math.cos(qt.ry), s = Math.sin(qt.ry);
+    const wx = o.x + lx * c + lz * s;
+    const wz = o.z - lx * s + lz * c;
+    return ctx.addCollider(wx, wz, qt.odd ? ld : lw, qt.odd ? lw : ld, topY, minY);
+  }
+  function snapQuarter(o, g) {
+    const qt = quarterTurn(o);
+    g.rotation.y = qt.ry;
+    return qt;
+  }
+  function addRoofChimney(g, o, lx = o.w * 0.2, lz = o.d * 0.14) {
+    const rd = o.d + ROOF_OVERHANG * 2;
+    const t = Math.max(0, 1 - Math.abs(lz) / (rd / 2));
+    const top = o.h + o.roofH * t;
+    addBox(g, 0.55, 1.5, 0.55, greyStoneMat, lx, top + 0.35, lz);
+    addBox(g, 0.72, 0.15, 0.72, stoneDarkMat, lx, top + 1.15, lz, { cast: false });
+  }
+  function addRoofCross(g, o, lx = 0, lz = 0) {
+    const top = o.h + o.roofH;
+    addBox(g, 0.12, 1.1, 0.12, bronzeMat, lx, top + 0.55, lz);
+    addBox(g, 0.55, 0.12, 0.12, bronzeMat, lx, top + 0.65, lz);
+  }
+  // Simple facade read: dark door + shuttered/slit windows in solid colours.
+  function addFacadeDetails(g, w, d, h, style) {
+    const church = style === 'church' || style === 'monastery';
+    const castle = style === 'castle' || style === 'military';
+    const doorW = church ? Math.min(1.7, w * 0.28) : 1.0;
+    const doorH = Math.min(church ? 2.6 : 1.95, h * 0.62);
+    addBox(g, doorW, doorH, 0.08, darkWoodMat, 0, doorH / 2, d / 2 + 0.02, { cast: false });
+    if (church) addBox(g, doorW * 1.25, 0.16, 0.1, stoneDarkMat, 0, doorH + 0.08, d / 2 + 0.02, { cast: false });
+    const winMat = darkGlassMat;
+    const winW = church ? 0.42 : castle ? 0.2 : 0.62;
+    const winH = church ? Math.min(2.0, h * 0.34) : castle ? 0.58 : Math.min(1.0, h * 0.25);
+    const winY = h * (church ? 0.62 : 0.58);
+    const frontN = Math.max(1, Math.floor((w - 1.6) / 2.4));
+    for (let i = 0; i < frontN; i++) {
+      const x = frontN === 1 ? 0 : -w * 0.32 + (i / (frontN - 1)) * w * 0.64;
+      if (Math.abs(x) > doorW * 0.7) {
+        addBox(g, winW, winH, 0.07, winMat, x, winY, d / 2 + 0.015, { cast: false });
+        addBox(g, winW, winH, 0.07, winMat, x, winY, -d / 2 - 0.015, { cast: false });
+      } else if (!church) {
+        addBox(g, winW, winH, 0.07, winMat, x + winW * 1.2, winY + winH * 0.45, d / 2 + 0.015, { cast: false });
+      }
+    }
+    const sideN = Math.max(1, Math.floor((d - 1.6) / 2.6));
+    for (let i = 0; i < sideN; i++) {
+      const z = sideN === 1 ? 0 : -d * 0.3 + (i / (sideN - 1)) * d * 0.6;
+      addBox(g, 0.07, winH, winW, winMat, w / 2 + 0.015, winY, z, { cast: false });
+      addBox(g, 0.07, winH, winW, winMat, -w / 2 - 0.015, winY, z, { cast: false });
+    }
+  }
+
   function buildHouse(style, o, g) {
     const w = o.w, d = o.d, h = o.h, roofH = o.roofH;
     const wallM = styleWall(style);
@@ -149,6 +248,7 @@ export function createCatalog(ctx) {
     g.add(body);
     // damp/grime plinth band around the base — cheap grounding + material mood
     addBox(g, w + 0.04, 0.5, d + 0.04, grimeMat(style), 0, 0.25, 0, { cast: false });
+    if (o.details !== false) addFacadeDetails(g, w, d, h, style);
     addRoofLocal(g, w, d, roofH, h, wallM, roofMat());
     addClimbGuidesLocal(g, w, d, h);
     const qt = quarterTurn(o);
@@ -162,21 +262,22 @@ export function createCatalog(ctx) {
     ctx.minimapRects.push({ x: o.x, z: o.z, w: footW, d: footD, color: MINIMAP_COLORS[style] || '#aa9' });
   }
 
-  function buildTower(o, g) {
+  function buildTower(o, g, style = 'church') {
     const w = o.w, d = o.d, h = o.h;
-    const wallM = styleWall('church');
+    const wallM = styleWall(style);
     const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallM);
     body.position.y = h / 2;
     body.castShadow = true; body.receiveShadow = true;
     g.add(body);
-    addBox(g, w + 0.04, 0.6, d + 0.04, grimeMat('church'), 0, 0.3, 0, { cast: false });
+    addBox(g, w + 0.04, 0.6, d + 0.04, grimeMat(style), 0, 0.3, 0, { cast: false });
+    addFacadeDetails(g, w, d, h, style === 'church' ? 'church' : 'castle');
     addClimbGuidesLocal(g, w, d, h, 0);
     // flat roof cap (no decorative spire: the top is the playable platform)
     addBox(g, w, 0.12, d, roofMat(), 0, h + 0.03, 0);
     const qt = quarterTurn(o);
     const footW = qt.odd ? d : w, footD = qt.odd ? w : d;
     ctx.addCollider(o.x, o.z, footW, footD, h + 0.09);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: footW, d: footD, color: '#b0a696' });
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: footW, d: footD, color: MINIMAP_COLORS[style] || '#b0a696' });
   }
 
   // ============================================================ STRUCTURES
@@ -412,6 +513,840 @@ export function createCatalog(ctx) {
     ctx.addPickup(o.x, o.z);
   }
 
+  // ============================================================ MEDIEVAL CATALOG BUILDERS
+  // Solid-colour geometry pass: recognisable silhouettes + matching collision
+  // primitives. No new textures are introduced here.
+
+  function addWheel(g, r, x, y, z, mat, thick = 0.12) {
+    const w = new THREE.Mesh(new THREE.CylinderGeometry(r, r, thick, 12), mat);
+    w.rotation.x = Math.PI / 2; w.position.set(x, y, z);
+    w.castShadow = true; w.receiveShadow = true; g.add(w);
+    addCyl(g, r * 0.24, r * 0.24, thick + 0.06, ironMat, x, y, z, 8).rotation.x = Math.PI / 2;
+    return w;
+  }
+
+  function buildWindmill(o, g) {
+    const qt = quarterTurn(o); g.rotation.y = qt.ry;
+    const r = o.r ?? 2.2, h = o.h ?? 6.4;
+    const wallM = styleWall('castle');
+    addCyl(g, r * 0.84, r, h, wallM, 0, h / 2, 0, 16);
+    addBox(g, r * 1.3, 0.55, 0.55, grimeMat('castle'), 0, 0.28, r * 0.86, { cast: false });
+    addCyl(g, r * 0.9, r * 0.98, 0.18, stoneDarkMat, 0, h + 0.09, 0, 16);
+    addBox(g, 0.72, 1.45, 0.08, darkWoodMat, 0, 0.95, r * 0.93, { cast: false });
+    for (let y = 0.6, i = 0; y < h - 0.4; y += 0.62, i++) {
+      addBox(g, 0.22, 0.13, 0.1, climbGuideMat, i % 2 ? 0.15 : -0.15, y, r * 0.9 + 0.05, { cast: false });
+    }
+    // Four sail spars + solid-colour canvas panels on the front (+Z).
+    const hubY = h * 0.68, hubZ = r + 0.22, len = r * 1.5;
+    const hub = addCyl(g, 0.2, 0.2, 0.45, darkWoodMat, 0, hubY, hubZ, 8);
+    hub.rotation.x = Math.PI / 2;
+    for (let i = 0; i < 4; i++) {
+      const a = i * Math.PI / 2 + (o.ry || 0);
+      const px = Math.cos(a), py = Math.sin(a);
+      addBeam(g, 0, hubY, hubZ, px * len, hubY + py * len, hubZ, 0.11, poleWoodMat);
+      addBox(g, len * 0.62, 0.07, 0.72, canvasMat, px * len * 0.58, hubY + py * len * 0.58, hubZ + 0.16, { rz: a });
+    }
+    ctx.addCircle(o.x, o.z, r, h + 0.18);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: r * 2, d: r * 2, color: '#9a958c' });
+  }
+
+  const houseBuilder = (style) => (o, g) => buildHouse(style, o, g);
+  const chimneyHouseBuilder = (style) => (o, g) => { buildHouse(style, o, g); addRoofChimney(g, o); };
+  const churchBuilder = (style, cross = true) => (o, g) => {
+    buildHouse(style, o, g);
+    if (cross) addRoofCross(g, o, 0, 0);
+  };
+  const towerBuilder = (style) => (o, g) => buildTower(o, g, style);
+
+  // ---------- fortifications ----------
+  function buildPalisadeWall(o, g) {
+    const len = o.len ?? 10, h = o.h ?? 2.2, thick = 0.58;
+    const alongZ = o.axis === 'z';
+    if (alongZ) g.rotation.y = Math.PI / 2;
+    const n = Math.max(2, Math.floor(len / 0.72));
+    const step = len / n;
+    for (let i = 0; i < n; i++) {
+      const x = -len / 2 + step * (i + 0.5);
+      const lh = h * (0.9 + rand() * 0.15);
+      addCyl(g, 0.13, 0.17, lh, poleWoodMat, x, lh / 2, 0, 6);
+      addCone(g, 0.17, 0.32, poleWoodMat, x, lh + 0.15, 0, 6);
+    }
+    addBox(g, len, 0.12, 0.12, darkWoodMat, 0, h * 0.32, thick * 0.45);
+    addBox(g, len, 0.12, 0.12, darkWoodMat, 0, h * 0.32, -thick * 0.45);
+    addBox(g, len * 0.94, 0.08, 0.12, climbGuideMat, 0, h + 0.04, 0, { cast: false });
+    ctx.addCollider(o.x, o.z, alongZ ? thick : len, alongZ ? len : thick, h + 0.05);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: alongZ ? thick : len, d: alongZ ? len : thick, color: '#80694b' });
+  }
+
+  function buildPalisadeGate(o, g) {
+    snapQuarter(o, g);
+    for (const sx of [-1.8, 1.8]) {
+      addCyl(g, 0.24, 0.3, 3.4, poleWoodMat, sx, 1.7, 0, 8);
+      addCone(g, 0.26, 0.45, poleWoodMat, sx, 3.63, 0, 8);
+      for (let y = 0.8; y < 2.4; y += 0.55) addBox(g, 0.18, 0.12, 0.18, climbGuideMat, sx, y, 0, { cast: false });
+      addQuarterCollider(o, sx, 0, 0.62, 0.62, 3.45);
+    }
+    addBox(g, 4.6, 0.36, 0.48, darkWoodMat, 0, 2.95, 0);
+    addBox(g, 4.82, 0.1, 0.12, poleWoodMat, 0, 3.22, 0, { cast: false });
+    addBox(g, 3.6, 0.48, 0.12, woodPropMat, 0, 3.25, 0.04);
+    addBox(g, 4.4, 0.08, 0.14, climbGuideMat, 0, 3.53, 0, { cast: false });
+    addQuarterCollider(o, 0, 0, 4.6, 0.5, 3.3, 2.76);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 4.6, d: 0.6, color: '#80694b' });
+  }
+
+  function buildGatehouse(o, g) {
+    snapQuarter(o, g);
+    const H = o.h ?? 6.4;
+    const towerX = 2.4, towerW = 1.8, towerD = 2.6;
+    const gapW = towerX * 2 - towerW;
+    const stoneM = styleWall('castle');
+    for (const sx of [-towerX, towerX]) {
+      addBox(g, towerW, H, towerD, stoneM, sx, H / 2, 0);
+      addBox(g, towerW + 0.12, 0.18, towerD + 0.12, stoneDarkMat, sx, H + 0.09, 0);
+      addBox(g, towerW * 0.9, 0.5, towerD + 0.05, grimeMat('castle'), sx, 0.25, 0, { cast: false });
+      addBox(g, 0.25, 1.2, 0.1, darkGlassMat, sx, H * 0.55, towerD / 2 + 0.03, { cast: false });
+      for (let y = 0.7; y < H - 0.4; y += 0.65) {
+        addBox(g, 0.2, 0.13, 0.1, climbGuideMat, sx + (y % 1.3 < 0.65 ? 0.14 : -0.14), y, towerD / 2 + 0.06, { cast: false });
+      }
+      addQuarterCollider(o, sx, 0, towerW, towerD, H + 0.2);
+    }
+    // central arch overhead: walk under (clearance 3.15 m), walk across top
+    const overH = H - 3.15;
+    addBox(g, gapW, overH, 1.9, stoneM, 0, 3.15 + overH / 2, 0);
+    addBox(g, gapW + 0.05, 0.14, 2.02, stoneDarkMat, 0, H + 0.07, 0, { cast: false });
+    addBox(g, gapW * 0.92, 0.09, 0.15, climbGuideMat, 0, H + 0.17, 0.8, { cast: false });
+    // raised portcullis teeth hint
+    for (let x = -gapW / 2 + 0.35; x <= gapW / 2 - 0.35; x += 0.5) {
+      addBox(g, 0.06, 0.45, 0.08, ironMat, x, 3.05, 0.86, { cast: false });
+    }
+    addQuarterCollider(o, 0, 0, gapW, 1.9, H + 0.14, 3.15);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: towerX * 2 + towerW, d: towerD, color: '#74726b' });
+  }
+
+  function buildRoundTower(o, g) {
+    const r = o.r ?? 2.1, h = o.h ?? 6.5;
+    const wallM = styleWall('castle');
+    addCyl(g, r * 0.92, r, h, wallM, 0, h / 2, 0, 16);
+    addCyl(g, r * 1.01, r * 1.04, 0.55, grimeMat('castle'), 0, 0.27, 0, 16);
+    addCyl(g, r * 1.0, r * 1.03, 0.16, stoneDarkMat, 0, h + 0.08, 0, 16);
+    for (let y = 0.8, i = 0; y < h - 0.4; y += 0.62, i++) {
+      addBox(g, 0.22, 0.13, 0.14, climbGuideMat, (i % 2 ? 0.18 : -0.18), y, r * 0.97, { cast: false });
+    }
+    addBox(g, 0.36, 1.0, 0.08, darkGlassMat, 0, h * 0.58, r * 0.93, { cast: false });
+    ctx.addCircle(o.x, o.z, r, h + 0.16);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: r * 2, d: r * 2, color: '#7d7b75' });
+  }
+
+  function buildWatchtower(o, g) {
+    snapQuarter(o, g);
+    const h = o.h ?? 4.6, w = 2.4;
+    for (const sx of [-0.9, 0.9]) for (const sz of [-0.9, 0.9]) {
+      addBeam(g, sx, 0, sz, sx * 0.78, h - 0.15, sz * 0.78, 0.2, poleWoodMat);
+    }
+    addBeam(g, -0.86, 1.0, -0.86, 0.86, 2.4, -0.86, 0.12, darkWoodMat);
+    addBeam(g, 0.86, 1.0, 0.86, -0.86, 2.4, 0.86, 0.12, darkWoodMat);
+    addBox(g, w, 0.16, w, woodPropMat, 0, h - 0.08, 0);
+    addBox(g, w, 0.45, 0.12, darkWoodMat, 0, h + 0.22, w / 2 - 0.08);
+    addBox(g, w, 0.45, 0.12, darkWoodMat, 0, h + 0.22, -w / 2 + 0.08);
+    addBox(g, 0.12, 0.45, w, darkWoodMat, w / 2 - 0.08, h + 0.22, 0);
+    addBox(g, 0.12, 0.45, w, darkWoodMat, -w / 2 + 0.08, h + 0.22, 0);
+    for (let y = 0.55, i = 0; y < h - 0.3; y += 0.5, i++) {
+      addBox(g, 0.55, 0.12, 0.14, climbGuideMat, 0, y, w / 2 + 0.06, { cast: false, rz: i % 2 ? 0.12 : -0.12 });
+    }
+    addBox(g, w * 0.9, 0.08, 0.12, climbGuideMat, 0, h + 0.45, 0, { cast: false });
+    addQuarterCollider(o, 0, 0, w, w, h + 0.16);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w, d: w, color: '#927a59' });
+  }
+
+  function buildDrawbridge(o, g) {
+    snapQuarter(o, g);
+    const len = o.len ?? 4.2, width = o.width ?? 2.6;
+    for (let i = 0; i < 7; i++) {
+      const z = -len / 2 + (i + 0.5) * (len / 7);
+      addBox(g, width, 0.16, len / 7 - 0.04, i % 2 ? woodPropMat : brownWoodMat, 0, 0.14, z);
+    }
+    for (const sx of [-width / 2 + 0.12, width / 2 - 0.12]) {
+      addBox(g, 0.18, 0.16, len, darkWoodMat, sx, 0.24, 0, { cast: false });
+      addCyl(g, 0.09, 0.12, 1.8, poleWoodMat, sx, 0.9, -len / 2 + 0.25, 7);
+      addBeam(g, sx, 1.65, -len / 2 + 0.25, sx * 0.95, 0.35, len / 2 - 0.1, 0.07, ironMat);
+    }
+    ctx.addCollider(o.x, o.z, width, len, 0.24);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: width, d: len, color: '#7b6244' });
+  }
+
+  function buildBarricade(o, g) {
+    snapQuarter(o, g);
+    const len = o.len ?? 3.2;
+    for (const sx of [-len / 2 + 0.25, 0, len / 2 - 0.25]) {
+      addBeam(g, sx - 0.18, 0.1, -0.45, sx + 0.18, 1.05, 0.45, 0.12, poleWoodMat);
+      addBeam(g, sx + 0.18, 0.1, -0.45, sx - 0.18, 1.05, 0.45, 0.12, poleWoodMat);
+    }
+    addCyl(g, 0.15, 0.15, len, poleWoodMat, 0, 0.55, 0, 8).rotation.z = Math.PI / 2;
+    for (let x = -len / 2 + 0.2; x <= len / 2 - 0.15; x += 0.55) {
+      addCone(g, 0.11, 0.45, ironMat, x, 0.82, 0, 5).rotation.x = Math.PI / 2;
+    }
+    addQuarterCollider(o, 0, 0, len, 1.05, 1.12);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: len, d: 1.0, color: '#7c6244' });
+  }
+
+  function buildRuinedWall(o, g) {
+    const len = o.len ?? 6, h = o.h ?? 2.2, thick = 0.72;
+    const alongZ = o.axis === 'z';
+    if (alongZ) g.rotation.y = Math.PI / 2;
+    const stoneM = styleWall('stone');
+    const segs = Math.max(2, Math.round(len / 1.7));
+    let maxH = 0;
+    for (let i = 0; i < segs; i++) {
+      const sw = len / segs - 0.08;
+      const x = -len / 2 + (i + 0.5) * (len / segs);
+      const sh = h * (0.38 + rand() * 0.6);
+      if (i % 3 === 1) continue;
+      maxH = Math.max(maxH, sh);
+      addBox(g, sw, sh, thick, stoneM, x, sh / 2, 0);
+      addBox(g, sw * 0.8, 0.15, thick + 0.08, stoneDarkMat, x, sh + 0.07, 0, { cast: false });
+    }
+    maxH = Math.max(maxH, 0.8);
+    ctx.addCollider(o.x, o.z, alongZ ? thick : len * 0.72, alongZ ? len * 0.72 : thick, maxH);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: alongZ ? thick : len, d: alongZ ? len : thick, color: '#736f68' });
+  }
+
+  // ---------- civic / market / yard ----------
+  function buildMarketCross(o, g) {
+    snapQuarter(o, g);
+    addBox(g, 1.9, 0.26, 1.9, greyStoneMat, 0, 0.13, 0);
+    addBox(g, 1.5, 0.26, 1.5, greyStoneMat, 0, 0.39, 0);
+    addBox(g, 1.12, 0.26, 1.12, stoneDarkMat, 0, 0.65, 0);
+    addCyl(g, 0.13, 0.18, 2.7, greyStoneMat, 0, 2.0, 0, 8);
+    addBox(g, 0.62, 0.12, 0.12, bronzeMat, 0, 3.28, 0);
+    addBox(g, 0.12, 0.78, 0.12, bronzeMat, 0, 3.28, 0);
+    addQuarterCollider(o, 0, 0, 1.9, 1.9, 0.79);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 1.2, d: 1.2, color: '#d0c9b8' });
+  }
+
+  function buildFountain(o, g) {
+    const r = o.r ?? 1.35;
+    addCyl(g, r, r * 1.05, 0.55, greyStoneMat, 0, 0.275, 0, 16);
+    addCyl(g, r * 0.88, r * 0.88, 0.05, waterMat, 0, 0.57, 0, 16);
+    addCyl(g, 0.22, 0.3, 1.35, greyStoneMat, 0, 1.1, 0, 10);
+    addCyl(g, 0.42, 0.34, 0.16, stoneDarkMat, 0, 1.85, 0, 12);
+    addSphere(g, 0.16, bronzeMat, 0, 2.02, 0, 8);
+    ctx.addCircle(o.x, o.z, r * 1.05, 0.58);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: r * 2, d: r * 2, color: '#6f8d92' });
+  }
+
+  function buildGallows(o, g) {
+    snapQuarter(o, g);
+    // low platform + surrounding posts + tall twin uprights and crossbeam
+    for (const sx of [-1.0, 1.0]) for (const sz of [-0.8, 0.8]) addBox(g, 0.14, 0.95, 0.14, poleWoodMat, sx, 0.48, sz);
+    addBox(g, 2.4, 0.16, 2.0, woodPropMat, 0, 1.05, 0);
+    addBeam(g, -1.05, 1.12, -0.58, 1.05, 4.15, -0.58, 0.2, poleWoodMat);
+    addBeam(g, 1.05, 1.12, -0.58, -1.05, 4.15, -0.58, 0.2, poleWoodMat);
+    addBox(g, 2.6, 0.18, 0.2, darkWoodMat, 0, 4.18, -0.58);
+    addBox(g, 2.3, 0.08, 0.14, climbGuideMat, 0, 4.34, -0.58, { cast: false });
+    addCyl(g, 0.035, 0.035, 1.1, ropeMat, 0, 3.55, -0.58, 6);
+    const noose = new THREE.Mesh(new THREE.TorusGeometry(0.21, 0.035, 6, 14), ropeMat);
+    noose.position.set(0, 2.98, -0.58); noose.castShadow = true; g.add(noose);
+    addQuarterCollider(o, 0, 0, 2.4, 2.0, 1.14);
+    addQuarterCollider(o, -1.05, -0.58, 0.26, 0.26, 4.3);
+    addQuarterCollider(o, 1.05, -0.58, 0.26, 0.26, 4.3);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 2.0, d: 1.0, color: '#b08a55' });
+  }
+
+  function buildStocks(o, g) {
+    snapQuarter(o, g);
+    for (const sz of [-0.36, 0.36]) {
+      addBox(g, 1.9, 0.1, 0.1, darkWoodMat, 0, 0.42, sz);
+      addBox(g, 1.9, 0.1, 0.1, darkWoodMat, 0, 0.64, sz);
+    }
+    for (const sx of [-0.82, 0.82]) {
+      addBox(g, 0.16, 0.62, 0.72, poleWoodMat, sx, 0.31, 0);
+    }
+    addBox(g, 1.56, 0.22, 0.5, woodPropMat, 0, 0.54, 0);
+    for (const hx of [-0.38, 0.38]) addCyl(g, 0.11, 0.11, 0.26, capMat, hx, 0.56, 0, 8);
+    addQuarterCollider(o, 0, 0, 1.9, 0.9, 0.72);
+  }
+
+  function buildPillory(o, g) {
+    snapQuarter(o, g);
+    addBox(g, 0.24, 2.0, 0.24, poleWoodMat, 0, 1.0, 0);
+    addBox(g, 0.9, 0.12, 0.6, darkWoodMat, 0, 0.06, 0);
+    addBox(g, 1.45, 0.3, 0.16, woodPropMat, 0, 1.46, 0.04);
+    addBox(g, 1.55, 0.08, 0.2, darkWoodMat, 0, 1.64, 0.04, { cast: false });
+    for (const hx of [-0.4, 0, 0.4]) addCyl(g, 0.105, 0.105, 0.22, capMat, hx, 1.46, 0, 8);
+    addQuarterCollider(o, 0, 0, 1.5, 0.6, 1.72);
+  }
+
+  function buildExecutionBlock(o, g) {
+    addCyl(g, 0.48, 0.54, 0.7, poleWoodMat, 0, 0.35, 0, 12);
+    addCyl(g, 0.5, 0.5, 0.05, darkWoodMat, 0, 0.72, 0, 12);
+    // axe planted in the block
+    addCyl(g, 0.035, 0.04, 1.15, darkWoodMat, 0.32, 1.08, -0.18, 6).rotation.z = -0.35;
+    addBox(g, 0.5, 0.34, 0.08, ironMat, 0.12, 1.38, -0.18, { rz: -0.35 });
+    ctx.addCircle(o.x, o.z, 0.62, 0.74);
+  }
+
+  function buildBellFrame(o, g) {
+    snapQuarter(o, g);
+    for (const sx of [-1.0, 1.0]) {
+      addBeam(g, sx, 0, -0.55, sx * 0.85, 3.05, 0, 0.16, poleWoodMat);
+      addBeam(g, sx, 0, 0.55, sx * 0.85, 3.05, 0, 0.16, poleWoodMat);
+      addQuarterCollider(o, sx, 0, 0.34, 0.9, 3.0);
+    }
+    addBox(g, 2.35, 0.26, 0.28, darkWoodMat, 0, 3.08, 0);
+    addBox(g, 2.0, 0.08, 0.14, climbGuideMat, 0, 3.28, 0, { cast: false });
+    addCyl(g, 0.04, 0.04, 0.55, ironMat, 0, 2.72, 0, 6);
+    const bell = addCyl(g, 0.28, 0.46, 0.62, bronzeMat, 0, 2.16, 0, 12);
+    bell.castShadow = true;
+    addSphere(g, 0.12, ironMat, 0, 1.83, 0, 8);
+    addQuarterCollider(o, 0, 0, 2.35, 0.5, 3.25, 2.85);
+  }
+
+  function buildGibbet(o, g) {
+    snapQuarter(o, g);
+    addBox(g, 0.28, 4.1, 0.28, poleWoodMat, -0.85, 2.05, 0);
+    addBox(g, 2.1, 0.2, 0.2, darkWoodMat, 0.1, 3.95, 0);
+    addBeam(g, -0.85, 2.8, 0, 0.35, 3.9, 0, 0.14, poleWoodMat);
+    addCyl(g, 0.025, 0.025, 0.5, ironMat, 0.72, 3.6, 0, 6);
+    // iron cage
+    for (let i = 0; i < 6; i++) {
+      const a = i / 6 * Math.PI * 2;
+      addBeam(g, 0.72 + Math.cos(a) * 0.24, 3.1, Math.sin(a) * 0.24, 0.72 + Math.cos(a) * 0.24, 2.35, Math.sin(a) * 0.24, 0.04, ironMat);
+    }
+    addCyl(g, 0.26, 0.26, 0.05, ironMat, 0.72, 2.34, 0, 12);
+    addQuarterCollider(o, 0, 0, 2.1, 0.55, 4.05);
+  }
+
+  function buildCrypt(o, g) {
+    snapQuarter(o, g);
+    const stoneM = styleWall('stone');
+    addBox(g, 2.6, 2.2, 3.2, stoneM, 0, 1.1, 0);
+    addBox(g, 2.76, 0.5, 3.36, grimeMat('stone'), 0, 0.25, 0, { cast: false });
+    addBox(g, 2.85, 0.2, 3.45, stoneDarkMat, 0, 2.28, 0);
+    addBox(g, 1.0, 1.5, 0.1, capMat, 0, 0.78, 1.62, { cast: false });
+    addBox(g, 0.5, 0.12, 0.1, bronzeMat, 0, 1.75, 1.64, { cast: false });
+    addQuarterCollider(o, 0, 0, 2.86, 3.46, 2.33);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 2.8, d: 3.4, color: '#8f8b82' });
+  }
+
+  function buildGraveCross(o, g) {
+    addBox(g, 0.14, 1.1, 0.1, poleWoodMat, 0, 0.55, 0);
+    addBox(g, 0.62, 0.13, 0.1, poleWoodMat, 0, 0.78, 0);
+    ctx.addCircle(o.x, o.z, 0.34, 1.1);
+  }
+
+  // ---------- camp ----------
+  function buildTent(o, g, pavilion = false) {
+    const s = o.s ?? 1;
+    g.scale.setScalar(s);
+    const w = o.w ?? (pavilion ? 5.0 : 3.2);
+    const d = o.d ?? (pavilion ? 6.0 : 4.0);
+    const h = o.h ?? (pavilion ? 3.2 : 2.2);
+    const canvas = std({ color: o.color ?? (pavilion ? 0x8e3a32 : 0xb8ad8e), roughness: 1 });
+    const slope = Math.hypot(d / 2, h);
+    const ang = Math.atan2(h, d / 2);
+    addBox(g, w, 0.07, slope, canvas, 0, h / 2, d / 4, { rx: ang });
+    addBox(g, w, 0.07, slope, canvas, 0, h / 2, -d / 4, { rx: -ang });
+    // triangular end panels
+    const triShape = new THREE.Shape();
+    triShape.moveTo(-d / 2, 0); triShape.lineTo(d / 2, 0); triShape.lineTo(0, h); triShape.closePath();
+    const triGeo = new THREE.ExtrudeGeometry(triShape, { depth: 0.05, bevelEnabled: false });
+    for (const sx of [-w / 2, w / 2 - 0.05]) {
+      const end = new THREE.Mesh(triGeo, canvas);
+      end.rotation.y = Math.PI / 2; end.position.set(sx, 0, 0);
+      end.castShadow = true; end.receiveShadow = true; g.add(end);
+    }
+    addCyl(g, 0.055, 0.07, w + 0.5, poleWoodMat, 0, h + 0.03, 0, 6).rotation.z = Math.PI / 2;
+    for (const sx of [-w / 2, w / 2]) {
+      addBeam(g, sx, h, 0, sx, 0, 0, 0.06, poleWoodMat);
+      // guy ropes
+      addBeam(g, sx, h, 0, sx + Math.sign(sx) * 0.9, 0.05, d / 2 + 0.8, 0.025, ropeMat);
+      addBeam(g, sx, h, 0, sx + Math.sign(sx) * 0.9, 0.05, -d / 2 - 0.8, 0.025, ropeMat);
+    }
+    if (pavilion) {
+      addCyl(g, 0.04, 0.04, h + 1.1, poleWoodMat, 0, h + 0.55, 0, 6);
+      addBox(g, 0.85, 0.5, 0.03, clothRedMat, 0.47, h + 0.85, 0, { cast: false });
+    }
+    // Little pennant on smaller tents too
+    if (!pavilion) addBox(g, 0.5, 0.25, 0.03, clothRedMat, 0.32, h + 0.32, 0, { cast: false });
+    ctx.addCircle(o.x, o.z, Math.max(w, d) * 0.42 * s, h * 0.82 * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: w * 0.7 * s, d: d * 0.7 * s, color: '#b8a78a' });
+  }
+
+  function buildCampfire(o, g) {
+    const s = o.s ?? 1;
+    g.scale.setScalar(s);
+    for (let i = 0; i < 8; i++) {
+      const a = i / 8 * Math.PI * 2;
+      addSphere(g, 0.16, i % 2 ? stoneDarkMat : greyStoneMat, Math.cos(a) * 0.55, 0.12, Math.sin(a) * 0.55, 6);
+    }
+    for (let i = 0; i < 4; i++) {
+      const a = i * Math.PI / 2 + 0.4;
+      addBeam(g, Math.cos(a) * 0.38, 0.12, Math.sin(a) * 0.38, -Math.cos(a) * 0.38, 0.36, -Math.sin(a) * 0.38, 0.11, darkWoodMat);
+    }
+    addCone(g, 0.24, 0.62, flameMat, 0, 0.62, 0, 7);
+    addCone(g, 0.14, 0.42, emberMat, 0.08, 0.54, 0.04, 6);
+    ctx.addCircle(o.x, o.z, 0.72 * s, 0.36 * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 0.7, d: 0.7, color: '#e08a32' });
+  }
+
+  function buildCauldron(o, g) {
+    const s = o.s ?? 1;
+    g.scale.setScalar(s);
+    for (let i = 0; i < 3; i++) {
+      const a = i / 3 * Math.PI * 2;
+      const fx = Math.cos(a) * 0.55, fz = Math.sin(a) * 0.55;
+      addBeam(g, 0, 1.75, 0, fx, 0.05, fz, 0.07, poleWoodMat);
+      addBeam(g, 0, 1.75, 0, fx, 0.05, fz, 0.05, ironMat);
+    }
+    addCyl(g, 0.03, 0.03, 0.5, ironMat, 0, 1.5, 0, 6);
+    const pot = addSphere(g, 0.38, ironMat, 0, 0.92, 0, 12); pot.scale.set(1, 0.85, 1);
+    addCyl(g, 0.2, 0.2, 0.18, capMat, 0, 0.72, 0, 10);
+    for (let i = 0; i < 6; i++) {
+      const a = i / 6 * Math.PI * 2;
+      addSphere(g, 0.11, greyStoneMat, Math.cos(a) * 0.38, 0.08, Math.sin(a) * 0.38, 6);
+    }
+    addBeam(g, -0.22, 0.12, -0.14, 0.22, 0.2, 0.14, 0.09, darkWoodMat);
+    addCone(g, 0.15, 0.34, flameMat, 0, 0.36, 0, 6);
+    ctx.addCircle(o.x, o.z, 0.66 * s, 1.18 * s);
+  }
+
+  function buildSupplyWagon(o, g) {
+    const s = o.s ?? 1;
+    g.scale.setScalar(s);
+    addBox(g, 3.1, 0.22, 1.5, woodPropMat, 0, 0.98, 0);
+    for (const sx of [-0.95, 0.95]) for (const sz of [-0.82, 0.82]) addWheel(g, 0.56, sx, 0.56, sz, darkWoodMat);
+    for (const sx of [-1.0, 0, 1.0]) {
+      addBeam(g, sx, 1.15, -0.72, sx, 2.25, -0.42, 0.1, poleWoodMat);
+      addBeam(g, sx, 1.15, 0.72, sx, 2.25, 0.42, 0.1, poleWoodMat);
+    }
+    const cover = new THREE.Mesh(new THREE.CylinderGeometry(0.82, 0.82, 2.7, 12, 1, false, 0, Math.PI), canvasMat);
+    cover.rotation.z = Math.PI / 2; cover.rotation.y = 0; cover.scale.set(1, 1, 0.95);
+    cover.position.set(0, 1.62, 0); cover.castShadow = true; cover.receiveShadow = true; g.add(cover);
+    addBox(g, 1.9, 0.1, 0.12, darkWoodMat, 2.25, 0.78, 0.42);
+    addBox(g, 1.9, 0.1, 0.12, darkWoodMat, 2.25, 0.78, -0.42);
+    ctx.addCircle(o.x, o.z, 1.85 * s, 2.2 * s);
+  }
+
+  function buildHitchingPost(o, g) {
+    addCyl(g, 0.09, 0.12, 1.25, poleWoodMat, -1.0, 0.62, 0, 7);
+    addCyl(g, 0.09, 0.12, 1.25, poleWoodMat, 1.0, 0.62, 0, 7);
+    addBox(g, 2.5, 0.12, 0.14, darkWoodMat, 0, 1.16, 0);
+    addCyl(g, 0.03, 0.03, 0.6, ropeMat, 0.4, 0.95, 0.22, 6).rotation.z = 0.25;
+    addCyl(g, 0.08, 0.12, 0.55, poleWoodMat, -1.0, 0.25, 0.32, 7);
+    addCyl(g, 0.08, 0.12, 0.55, poleWoodMat, 1.0, 0.25, 0.32, 7);
+    ctx.addCircle(o.x, o.z, 1.2, 1.22);
+  }
+
+  // ---------- siege engines ----------
+  function buildTrebuchet(o, g) {
+    snapQuarter(o, g);
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    const L = 4.2;
+    for (const sz of [-0.75, 0.75]) {
+      addBox(g, L, 0.22, 0.24, brownWoodMat, 0, 0.38, sz);
+      addBox(g, 0.25, 0.2, 1.8, brownWoodMat, -L * 0.35, 0.38, 0);
+      addBox(g, 0.25, 0.2, 1.8, brownWoodMat, L * 0.35, 0.38, 0);
+    }
+    for (const sx of [-1.35, 1.35]) for (const sz of [-0.88, 0.88]) addWheel(g, 0.45, sx, 0.45, sz, darkWoodMat);
+    for (const sz of [-0.72, 0.72]) {
+      addBeam(g, -0.55, 0.45, sz, -0.2, 2.55, 0, 0.17, poleWoodMat);
+      addBeam(g, 0.45, 0.45, sz, -0.2, 2.55, 0, 0.17, poleWoodMat);
+    }
+    addBeam(g, 0, 2.55, -0.85, 0, 2.55, 0.85, 0.16, darkWoodMat);
+    // throwing arm: short counterweight end at -X, long arm raised to +X
+    addBeam(g, -1.55, 1.45, 0, 2.35, 3.35, 0, 0.16, poleWoodMat);
+    addBox(g, 0.92, 0.84, 0.92, greyStoneMat, -1.55, 1.08, 0);
+    addBox(g, 0.98, 0.1, 0.98, ironMat, -1.55, 1.54, 0, { cast: false });
+    addCyl(g, 0.02, 0.02, 0.9, ropeMat, 2.62, 2.95, 0, 5).rotation.z = 0.45;
+    addSphere(g, 0.18, clayMat, 2.96, 2.46, 0, 8);
+    addQuarterCollider(o, 0, 0, L * s, 2.0 * s, 1.1 * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 3.0, d: 1.8, color: '#8b6a45' });
+  }
+
+  function buildMangonel(o, g) {
+    snapQuarter(o, g);
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    addBox(g, 2.7, 0.24, 1.35, brownWoodMat, 0, 0.72, 0);
+    for (const sx of [-0.85, 0.85]) for (const sz of [-0.78, 0.78]) addWheel(g, 0.52, sx, 0.52, sz, darkWoodMat);
+    for (const sz of [-0.55, 0.55]) {
+      addBeam(g, -0.2, 0.82, sz, -0.35, 1.85, 0, 0.14, poleWoodMat);
+      addBeam(g, 0.45, 0.82, sz, -0.35, 1.85, 0, 0.14, poleWoodMat);
+    }
+    addBeam(g, -1.15, 1.18, 0, 1.05, 1.85, 0, 0.15, poleWoodMat);
+    addBox(g, 0.56, 0.42, 0.62, darkWoodMat, 1.18, 1.94, 0);
+    addSphere(g, 0.17, greyStoneMat, 1.18, 2.25, 0, 8);
+    addBeam(g, -0.35, 1.86, 0, -1.0, 0.95, 0.45, 0.06, ropeMat);
+    addQuarterCollider(o, 0, 0, 2.8 * s, 1.55 * s, 1.1 * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 2.2, d: 1.4, color: '#8b6a45' });
+  }
+
+  function buildScorpion(o, g) {
+    snapQuarter(o, g);
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    addBox(g, 1.2, 0.18, 1.0, brownWoodMat, 0, 0.75, 0);
+    for (const sz of [-0.55, 0.55]) {
+      addBeam(g, -0.15, 0.85, sz, 0.18, 1.12, 0, 0.12, poleWoodMat);
+      addBeam(g, 0.4, 0.85, sz, 0.18, 1.12, 0, 0.12, poleWoodMat);
+    }
+    addBeam(g, -0.75, 1.15, 0, 1.05, 1.15, 0, 0.16, poleWoodMat);
+    addBeam(g, 0.45, 1.15, 0, 0.95, 1.42, 0, 0.08, darkWoodMat);
+    addBeam(g, 0.45, 1.15, 0, 0.95, 0.88, 0, 0.08, darkWoodMat);
+    addBeam(g, 0.55, 1.42, 0, 0.55, 0.88, 0, 0.03, ropeMat);
+    addBeam(g, 0.2, 1.16, 0, 1.45, 1.16, 0, 0.055, darkWoodMat);
+    addCone(g, 0.075, 0.22, ironMat, 1.55, 1.16, 0, 6).rotation.z = -Math.PI / 2;
+    addQuarterCollider(o, 0, 0, 1.9 * s, 1.2 * s, 0.86 * s);
+  }
+
+  function buildBatteringRam(o, g) {
+    snapQuarter(o, g);
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    addBox(g, 3.1, 0.22, 1.25, brownWoodMat, 0, 0.68, 0);
+    for (const sx of [-1.05, 1.05]) for (const sz of [-0.72, 0.72]) addWheel(g, 0.46, sx, 0.46, sz, darkWoodMat);
+    for (const sx of [-1.2, 1.2]) for (const sz of [-0.62, 0.62]) addBox(g, 0.16, 1.25, 0.16, poleWoodMat, sx, 1.25, sz);
+    for (const sz of [-0.42, 0.42]) addBox(g, 2.9, 0.07, 0.9, canvasMat, 0, 1.95, sz * 1.2, { rx: sz > 0 ? -0.55 : 0.55 });
+    addBox(g, 2.8, 0.12, 0.12, darkWoodMat, 0, 2.35, 0);
+    const log = addCyl(g, 0.22, 0.22, 2.9, darkWoodMat, 0.1, 1.08, 0, 10); log.rotation.z = Math.PI / 2;
+    addCyl(g, 0.3, 0.2, 0.55, ironMat, 1.78, 1.08, 0, 10).rotation.z = -Math.PI / 2;
+    addBox(g, 0.08, 0.65, 1.1, ironMat, 1.55, 1.08, 0);
+    addQuarterCollider(o, 0, 0, 3.3 * s, 1.55 * s, 1.35 * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 3.2, d: 1.4, color: '#8b6a45' });
+  }
+
+  function buildSiegeTower(o, g) {
+    snapQuarter(o, g);
+    const s = o.s ?? 1, h = o.h ?? 7.2; g.scale.setScalar(s);
+    const w = 2.6, d = 2.4;
+    addBox(g, w, 0.22, d, woodPropMat, 0, 0.78, 0);
+    for (const sx of [-w / 2 + 0.18, w / 2 - 0.18]) for (const sz of [-d / 2 + 0.18, d / 2 - 0.18]) {
+      addBox(g, 0.18, h, 0.18, poleWoodMat, sx, h / 2, sz);
+    }
+    for (let y = 1.8; y < h; y += 1.45) {
+      addBox(g, w, 0.13, 0.15, darkWoodMat, 0, y, d / 2 - 0.18);
+      addBox(g, w, 0.13, 0.15, darkWoodMat, 0, y, -d / 2 + 0.18);
+      addBeam(g, -w / 2 + 0.18, y - 0.9, -d / 2 + 0.18, w / 2 - 0.18, y + 0.4, -d / 2 + 0.18, 0.1, brownWoodMat);
+    }
+    addBox(g, w, 0.18, d, woodPropMat, 0, h - 0.09, 0);
+    addBox(g, w, 0.62, 0.14, canvasMat, 0, h + 0.34, d / 2 - 0.08);
+    addBox(g, w, 0.08, 0.16, climbGuideMat, 0, h + 0.68, d / 2 - 0.08, { cast: false });
+    for (const sx of [-0.85, 0.85]) for (const sz of [-0.85, 0.85]) addWheel(g, 0.44, sx, 0.44, sz, darkWoodMat);
+    for (let y = 0.6, i = 0; y < h - 0.4; y += 0.62, i++) {
+      addBox(g, 0.5, 0.12, 0.12, climbGuideMat, 0, y, -d / 2 - 0.08, { cast: false, rz: i % 2 ? 0.14 : -0.14 });
+    }
+    addQuarterCollider(o, 0, 0, w * s, d * s, h * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 2.2, d: 2.0, color: '#8b6a45' });
+  }
+
+  function buildBombard(o, g) {
+    snapQuarter(o, g);
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    addBox(g, 2.1, 0.28, 1.05, brownWoodMat, 0, 0.55, 0);
+    for (const sx of [-0.55, 0.55]) for (const sz of [-0.62, 0.62]) addWheel(g, 0.42, sx, 0.42, sz, darkWoodMat);
+    const b = addCyl(g, 0.2, 0.32, 2.15, ironMat, 0, 1.2, 0, 12);
+    b.rotation.z = -Math.PI / 2 + 0.13;
+    addCyl(g, 0.34, 0.34, 0.18, darkWoodMat, 0.95, 1.36, 0, 12).rotation.z = -Math.PI / 2 + 0.13;
+    addCyl(g, 0.24, 0.24, 0.36, ironMat, -0.95, 1.12, 0, 10).rotation.z = -Math.PI / 2 + 0.13;
+    addSphere(g, 0.17, greyStoneMat, -1.15, 0.34, 0.58, 8);
+    addQuarterCollider(o, 0, 0, 2.3 * s, 1.4 * s, 0.98 * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 2.0, d: 1.2, color: '#6f6d68' });
+  }
+
+  function buildMantlet(o, g) {
+    snapQuarter(o, g);
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    for (const sx of [-0.78, 0.78]) addWheel(g, 0.36, sx, 0.36, 0.35, darkWoodMat);
+    addBox(g, 2.15, 1.9, 0.16, woodPropMat, 0, 1.25, 0, { rx: -0.12 });
+    addBox(g, 2.25, 0.16, 0.28, ironMat, 0, 2.18, 0.02);
+    addBox(g, 2.25, 0.14, 0.26, ironMat, 0, 0.38, 0.05);
+    addBeam(g, -0.9, 1.4, -0.15, 0.55, 0.28, 1.05, 0.11, poleWoodMat);
+    addBeam(g, 0.9, 1.4, -0.15, -0.55, 0.28, 1.05, 0.11, poleWoodMat);
+    addQuarterCollider(o, 0, 0, 2.25 * s, 0.95 * s, 2.18 * s);
+  }
+
+  // ---------- poles ----------
+  function buildTorchPost(o, g) {
+    const h = o.h ?? 2.7;
+    addCyl(g, 0.06, 0.09, h, poleWoodMat, 0, h / 2, 0, 7);
+    addCyl(g, 0.18, 0.24, 0.28, ironMat, 0, 0.14, 0, 8);
+    addCyl(g, 0.17, 0.09, 0.26, ironMat, 0, h + 0.1, 0, 8);
+    addCone(g, 0.13, 0.42, flameMat, 0, h + 0.42, 0, 6);
+    for (let y = 0.65; y < h - 0.3; y += 0.55) addBox(g, 0.18, 0.09, 0.18, climbGuideMat, 0, y, 0, { cast: false });
+    ctx.addCircle(o.x, o.z, 0.45, h + 0.3);
+  }
+
+  function buildSignpost(o, g) {
+    addCyl(g, 0.07, 0.1, 2.6, poleWoodMat, 0, 1.3, 0, 7);
+    addBox(g, 1.15, 0.34, 0.08, woodPropMat, 0.48, 2.0, 0.02, { ry: 0.25 });
+    addBox(g, 0.95, 0.3, 0.08, darkWoodMat, -0.38, 1.6, -0.02, { ry: -0.3 });
+    addBox(g, 0.8, 0.26, 0.08, woodPropMat, 0.3, 1.2, 0.04, { ry: -0.12 });
+    addBox(g, 0.25, 0.1, 0.25, ironMat, 0, 2.7, 0, { cast: false });
+    ctx.addCircle(o.x, o.z, 0.45, 2.7);
+  }
+
+  // ---------- props: containers ----------
+  function buildChest(o, g) {
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    addBox(g, 1.0, 0.58, 0.62, woodPropMat, 0, 0.31, 0);
+    const lid = addBox(g, 1.02, 0.18, 0.64, darkWoodMat, 0, 0.68, 0);
+    for (const x of [-0.32, 0.32]) addBox(g, 0.08, 0.6, 0.66, ironMat, x, 0.38, 0, { cast: false });
+    addBox(g, 0.14, 0.16, 0.08, goldMat, 0, 0.56, 0.33, { cast: false });
+    ctx.addCircle(o.x, o.z, 0.62 * s, 0.78 * s);
+  }
+  function buildStrongbox(o, g) {
+    const s = o.s ?? 0.8; g.scale.setScalar(s);
+    addBox(g, 0.78, 0.48, 0.52, ironMat, 0, 0.26, 0);
+    addBox(g, 0.8, 0.12, 0.54, darkWoodMat, 0, 0.52, 0);
+    addBox(g, 0.16, 0.14, 0.06, goldMat, 0, 0.41, 0.28, { cast: false });
+    ctx.addCircle(o.x, o.z, 0.46 * s, 0.6 * s);
+  }
+  function buildAmphora(o, g) {
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    addSphere(g, 0.3, clayMat, 0, 0.42, 0, 12).scale.set(1, 1.25, 1);
+    addCyl(g, 0.1, 0.15, 0.28, clayMat, 0, 0.82, 0, 8);
+    addCyl(g, 0.15, 0.12, 0.08, clayMat, 0, 0.98, 0, 8);
+    for (const sx of [-0.25, 0.25]) addBeam(g, sx * 0.6, 0.82, 0, sx, 0.64, 0, 0.06, clayMat);
+    ctx.addCircle(o.x, o.z, 0.34 * s, 1.0 * s);
+  }
+  function buildBasket(o, g) {
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    addCyl(g, 0.42, 0.34, 0.42, strawMat, 0, 0.21, 0, 10);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.04, 6, 14), darkWoodMat);
+    rim.rotation.x = Math.PI / 2; rim.position.y = 0.43; g.add(rim);
+    for (let i = 0; i < 5; i++) {
+      const a = i / 5 * Math.PI * 2;
+      addSphere(g, 0.11, i % 2 ? clothRedMat : goldMat, Math.cos(a) * 0.2, 0.45, Math.sin(a) * 0.2, 7);
+    }
+    ctx.addCircle(o.x, o.z, 0.46 * s, 0.52 * s);
+  }
+  function buildTub(o, g) {
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    addCyl(g, 0.6, 0.52, 0.58, woodPropMat, 0, 0.29, 0, 14);
+    addCyl(g, 0.51, 0.51, 0.04, waterMat, 0, 0.59, 0, 14);
+    for (const y of [0.18, 0.45]) {
+      const hoop = new THREE.Mesh(new THREE.TorusGeometry(0.57, 0.025, 6, 16), ironMat);
+      hoop.rotation.x = Math.PI / 2; hoop.position.y = y; g.add(hoop);
+    }
+    ctx.addCircle(o.x, o.z, 0.64 * s, 0.62 * s);
+  }
+  function buildGrainSacks(o, g) {
+    const s = o.s ?? 1; g.scale.setScalar(s);
+    for (const [x, z, r] of [[-0.26, 0.08, 0.32], [0.26, 0.04, 0.32], [0, -0.14, 0.34], [0.02, 0.02, 0.31]]) {
+      addSphere(g, r, std({ color: 0xa88f63, roughness: 1 }), x, r * 0.78, z, 8).scale.set(1, 0.78, 1);
+    }
+    addCyl(g, 0.06, 0.09, 0.18, std({ color: 0x8a7350, roughness: 1 }), 0, 0.72, 0, 6);
+    ctx.addCircle(o.x, o.z, 0.72 * s, 0.88 * s);
+  }
+
+  // ---------- props: workshop ----------
+  function buildAnvil(o, g) {
+    addBox(g, 0.72, 0.46, 0.58, darkWoodMat, 0, 0.23, 0);
+    addBox(g, 0.56, 0.16, 0.3, ironMat, 0, 0.55, 0);
+    addBox(g, 0.82, 0.14, 0.24, ironMat, 0.06, 0.67, 0);
+    addBox(g, 0.16, 0.1, 0.2, ironMat, 0.47, 0.67, 0);
+    ctx.addCircle(o.x, o.z, 0.48, 0.76);
+  }
+  function buildForgeHearth(o, g) {
+    addBox(g, 1.5, 0.8, 1.1, greyStoneMat, 0, 0.4, 0);
+    addBox(g, 1.32, 0.1, 0.92, emberMat, 0, 0.83, 0, { cast: false });
+    addBox(g, 0.28, 1.4, 0.28, stoneDarkMat, 0.45, 1.5, -0.25);
+    addBox(g, 0.55, 0.2, 0.55, stoneDarkMat, 0.45, 2.25, -0.25, { cast: false });
+    addCone(g, 0.14, 0.4, flameMat, -0.2, 1.05, 0.05, 6);
+    ctx.addCircle(o.x, o.z, 0.95, 0.86);
+  }
+  function buildBellows(o, g) {
+    addBox(g, 0.55, 0.16, 0.42, darkWoodMat, 0, 0.3, 0);
+    addBox(g, 0.5, 0.22, 0.36, clayMat, 0.08, 0.5, 0, { rz: 0.12 });
+    addBeam(g, -0.2, 0.38, 0, -0.52, 0.2, 0, 0.05, poleWoodMat);
+    addCyl(g, 0.03, 0.04, 0.42, ironMat, 0.44, 0.52, 0, 6);
+    ctx.addCircle(o.x, o.z, 0.45, 0.58);
+  }
+  function buildGrindstone(o, g) {
+    addBox(g, 0.75, 0.1, 0.55, darkWoodMat, 0, 0.55, 0);
+    for (const sx of [-0.3, 0.3]) addBox(g, 0.1, 0.6, 0.5, poleWoodMat, sx, 0.3, 0);
+    const stone = addCyl(g, 0.4, 0.4, 0.13, greyStoneMat, 0, 0.78, 0, 16);
+    stone.rotation.x = Math.PI / 2;
+    addCyl(g, 0.05, 0.05, 0.5, ironMat, 0, 0.78, 0, 6).rotation.x = Math.PI / 2;
+    ctx.addCircle(o.x, o.z, 0.55, 0.98);
+  }
+  function buildWorkbench(o, g) {
+    addBox(g, 1.5, 0.1, 0.78, darkWoodMat, 0, 0.84, 0);
+    for (const sx of [-0.62, 0.62]) for (const sz of [-0.28, 0.28]) addBox(g, 0.1, 0.82, 0.1, poleWoodMat, sx, 0.41, sz);
+    addBox(g, 0.35, 0.08, 0.22, ironMat, 0.35, 0.93, 0.05);
+    addCyl(g, 0.04, 0.05, 0.32, poleWoodMat, -0.42, 1.04, -0.1, 6).rotation.z = 0.55;
+    ctx.addCircle(o.x, o.z, 0.86, 0.92);
+  }
+  function buildWeaponRack(o, g) {
+    addBox(g, 1.7, 0.12, 0.45, woodPropMat, 0, 0.35, 0);
+    addBox(g, 1.7, 0.1, 0.4, darkWoodMat, 0, 1.55, 0);
+    for (const sx of [-0.75, 0.75]) addBox(g, 0.12, 1.65, 0.12, poleWoodMat, sx, 0.85, 0);
+    const y1 = 0.2, y2 = 1.9;
+    for (let i = 0; i < 5; i++) {
+      const x = -0.56 + i * 0.28;
+      addCyl(g, 0.028, 0.04, 1.85, poleWoodMat, x, 1.08, 0, 6);
+      if (i % 2 === 0) addBox(g, 0.24, 0.16, 0.05, ironMat, x, 1.95, 0, { rz: i % 4 ? 0.35 : -0.35 });
+      else addBox(g, 0.06, 0.32, 0.05, ironMat, x, 1.94, 0, { rz: 0.55 });
+    }
+    ctx.addCircle(o.x, o.z, 0.9, 1.8);
+  }
+  function buildShieldRack(o, g) {
+    addBox(g, 1.25, 0.12, 0.4, woodPropMat, 0, 0.32, 0);
+    addBox(g, 1.25, 0.1, 0.38, darkWoodMat, 0, 1.45, 0);
+    for (const sx of [-0.56, 0.56]) addBox(g, 0.12, 1.5, 0.12, poleWoodMat, sx, 0.75, 0);
+    for (const [x, mat] of [[-0.34, clothRedMat], [0.34, clothBlueMat], [0, clayMat]]) {
+      const sh = addCyl(g, 0.32, 0.32, 0.09, mat, x, 0.92, 0.25, 12);
+      sh.rotation.x = Math.PI / 2;
+      addSphere(g, 0.08, ironMat, x, 0.92, 0.31, 8);
+    }
+    ctx.addCircle(o.x, o.z, 0.7, 1.55);
+  }
+  function buildArmorStand(o, g) {
+    addCyl(g, 0.28, 0.34, 0.1, darkWoodMat, 0, 0.05, 0, 10);
+    addCyl(g, 0.05, 0.07, 1.45, poleWoodMat, 0, 0.78, 0, 7);
+    addBox(g, 0.58, 0.62, 0.32, ironMat, 0, 1.12, 0);
+    addBox(g, 0.95, 0.16, 0.24, ironMat, 0, 1.38, 0);
+    addSphere(g, 0.19, greyStoneMat, 0, 1.68, 0, 10);
+    addBox(g, 0.28, 0.1, 0.3, ironMat, 0, 1.78, 0);
+    ctx.addCircle(o.x, o.z, 0.42, 1.82);
+  }
+  function buildTrainingDummy(o, g) {
+    addCyl(g, 0.06, 0.09, 2.05, poleWoodMat, 0, 1.02, 0, 7);
+    addBox(g, 1.25, 0.1, 0.1, darkWoodMat, 0, 1.52, 0);
+    addSphere(g, 0.33, canvasMat, 0, 1.22, 0, 10).scale.set(0.85, 1.15, 0.72);
+    addSphere(g, 0.2, canvasMat, 0, 1.82, 0, 10);
+    for (const sx of [-0.5, 0.5]) addCyl(g, 0.09, 0.12, 0.45, strawMat, sx, 1.35, 0, 7);
+    const sh = addCyl(g, 0.26, 0.26, 0.07, clothRedMat, 0.2, 1.25, 0.24, 10); sh.rotation.x = Math.PI / 2;
+    ctx.addCircle(o.x, o.z, 0.55, 1.95);
+  }
+  function buildArcheryTarget(o, g) {
+    for (let i = 0; i < 3; i++) {
+      const a = i / 3 * Math.PI * 2;
+      addBeam(g, Math.cos(a) * 0.42, 0, Math.sin(a) * 0.42, 0, 1.45, 0, 0.08, poleWoodMat);
+    }
+    const back = addCyl(g, 0.52, 0.52, 0.11, strawMat, 0, 1.25, 0, 16); back.rotation.x = Math.PI / 2;
+    const mid = addCyl(g, 0.34, 0.34, 0.13, canvasMat, 0, 1.25, 0.01, 16); mid.rotation.x = Math.PI / 2;
+    const bull = addCyl(g, 0.14, 0.14, 0.15, clothRedMat, 0, 1.25, 0.02, 14); bull.rotation.x = Math.PI / 2;
+    addBeam(g, 0.1, 1.25, 0.15, 0.12, 1.25, 0.42, 0.025, darkWoodMat);
+    ctx.addCircle(o.x, o.z, 0.58, 1.5);
+  }
+  function buildBrazier(o, g) {
+    for (let i = 0; i < 3; i++) {
+      const a = i / 3 * Math.PI * 2;
+      addBeam(g, 0, 0.9, 0, Math.cos(a) * 0.34, 0.03, Math.sin(a) * 0.34, 0.06, ironMat);
+    }
+    addCyl(g, 0.34, 0.24, 0.22, ironMat, 0, 1.0, 0, 10);
+    addCyl(g, 0.27, 0.27, 0.05, emberMat, 0, 1.12, 0, 10);
+    addCone(g, 0.18, 0.42, flameMat, 0, 1.32, 0, 6);
+    ctx.addCircle(o.x, o.z, 0.48, 1.12);
+  }
+
+  // ---------- props: farm / market ----------
+  function buildTrough(o, g) {
+    addBox(g, 2.1, 0.62, 0.72, woodPropMat, 0, 0.34, 0);
+    addBox(g, 1.86, 0.06, 0.52, waterMat, 0, 0.66, 0, { cast: false });
+    for (const sx of [-0.82, 0.82]) addBox(g, 0.16, 0.12, 0.82, darkWoodMat, sx, 0.2, 0);
+    ctx.addCircle(o.x, o.z, 1.08, 0.67);
+  }
+  function buildPlow(o, g) {
+    addBox(g, 1.7, 0.12, 0.14, poleWoodMat, 0, 0.48, 0);
+    addBeam(g, -0.7, 0.5, 0, -0.95, 0.85, 0, 0.13, darkWoodMat);
+    addBeam(g, 0.2, 0.48, 0, 0.45, 0.2, 0.34, 0.14, darkWoodMat);
+    addBeam(g, 0.2, 0.48, 0, 0.45, 0.2, -0.34, 0.14, darkWoodMat);
+    addBox(g, 0.14, 0.3, 0.68, ironMat, 0.55, 0.22, 0, { rz: 0.4 });
+    ctx.addCircle(o.x, o.z, 0.95, 0.62);
+  }
+  function buildScarecrow(o, g) {
+    addCyl(g, 0.06, 0.09, 2.1, poleWoodMat, 0, 1.05, 0, 7);
+    addBox(g, 1.25, 0.09, 0.09, darkWoodMat, 0, 1.45, 0);
+    addBox(g, 0.7, 0.62, 0.3, clothBlueMat, 0, 1.35, 0);
+    addSphere(g, 0.2, canvasMat, 0, 1.84, 0, 9);
+    addCone(g, 0.32, 0.28, strawMat, 0, 2.07, 0, 10);
+    for (const sx of [-0.55, 0.55]) addCyl(g, 0.07, 0.1, 0.38, strawMat, sx, 1.33, 0, 6);
+    ctx.addCircle(o.x, o.z, 0.48, 2.12);
+  }
+  function buildBeehive(o, g) {
+    addBox(g, 0.62, 0.12, 0.62, darkWoodMat, 0, 0.06, 0);
+    addCyl(g, 0.29, 0.36, 0.38, strawMat, 0, 0.31, 0, 12);
+    addCyl(g, 0.21, 0.29, 0.3, strawMat, 0, 0.65, 0, 12);
+    addCone(g, 0.21, 0.26, strawMat, 0, 0.93, 0, 12);
+    addCyl(g, 0.07, 0.07, 0.05, capMat, 0, 0.18, 0.34, 8).rotation.x = Math.PI / 2;
+    ctx.addCircle(o.x, o.z, 0.42, 1.0);
+  }
+  function buildHaystack(o, g) {
+    addCyl(g, 0.95, 1.3, 1.45, strawMat, 0, 0.72, 0, 14);
+    addCone(g, 1.12, 1.25, strawMat, 0, 2.08, 0, 14);
+    addCyl(g, 0.04, 0.04, 0.8, poleWoodMat, 0, 2.9, 0, 5);
+    ctx.addCircle(o.x, o.z, 1.32, 1.6);
+  }
+  function buildQuern(o, g) {
+    addCyl(g, 0.42, 0.46, 0.45, greyStoneMat, 0, 0.23, 0, 12);
+    addCyl(g, 0.34, 0.38, 0.26, greyStoneMat, 0, 0.58, 0, 12);
+    addCyl(g, 0.04, 0.05, 0.55, darkWoodMat, 0.32, 0.68, 0, 6).rotation.z = Math.PI / 2;
+    ctx.addCircle(o.x, o.z, 0.48, 0.74);
+  }
+  function buildMillstone(o, g) {
+    const m = addCyl(g, 0.72, 0.72, 0.24, greyStoneMat, 0, 0.14, 0, 16);
+    addCyl(g, 0.12, 0.12, 0.28, stoneDarkMat, 0, 0.16, 0, 10);
+    addCyl(g, 0.72, 0.72, 0.2, greyStoneMat, 0.7, 0.78, -0.1, 16).rotation.z = Math.PI / 2;
+    ctx.addCircle(o.x, o.z, 0.78, 0.3);
+  }
+  function buildFirewoodPile(o, g) {
+    for (let row = 0; row < 3; row++) {
+      const n = 4 - row;
+      for (let i = 0; i < n; i++) {
+        const x = -(n - 1) * 0.18 + i * 0.36;
+        const log = addCyl(g, 0.13, 0.15, 1.3, poleWoodMat, x, 0.14 + row * 0.26, 0, 7);
+        log.rotation.x = Math.PI / 2;
+      }
+    }
+    ctx.addCircle(o.x, o.z, 0.88, 0.82);
+  }
+  function buildFishRack(o, g) {
+    for (const sx of [-0.5, 0.5]) {
+      addBeam(g, sx, 0, -0.45, sx, 1.6, 0, 0.09, poleWoodMat);
+      addBeam(g, sx, 1.6, 0, sx, 0, 0.45, 0.08, poleWoodMat);
+    }
+    addBox(g, 1.25, 0.09, 0.09, darkWoodMat, 0, 1.58, 0);
+    for (let i = 0; i < 4; i++) {
+      const x = -0.42 + i * 0.28;
+      addSphere(g, 0.12, std({ color: 0x8a9694, roughness: 0.8 }), x, 1.26, 0, 7).scale.set(0.65, 1.6, 0.5);
+      addCone(g, 0.08, 0.2, std({ color: 0x76827f, roughness: 0.8 }), x, 1.02, 0, 5);
+    }
+    ctx.addCircle(o.x, o.z, 0.72, 1.62);
+  }
+  function buildProduceBasket(o, g) {
+    addCyl(g, 0.44, 0.34, 0.4, strawMat, 0, 0.2, 0, 10);
+    const col = [0xb24b32, 0x71823d, 0xc4a23a, 0x8c503b, 0x6a7f42];
+    for (let i = 0; i < 7; i++) {
+      const a = i / 7 * Math.PI * 2;
+      addSphere(g, 0.11, std({ color: col[i % col.length], roughness: 1 }), Math.cos(a) * 0.21, 0.43, Math.sin(a) * 0.21, 7);
+    }
+    addSphere(g, 0.12, std({ color: col[0], roughness: 1 }), 0, 0.5, 0, 7);
+    ctx.addCircle(o.x, o.z, 0.48, 0.58);
+  }
+  function buildBreadTray(o, g) {
+    addBox(g, 0.85, 0.08, 0.55, darkWoodMat, 0, 0.35, 0);
+    for (const sx of [-0.32, 0.32]) addBox(g, 0.1, 0.34, 0.4, poleWoodMat, sx, 0.17, 0);
+    for (const [x, z, r] of [[-0.2, 0.05, 0.15], [0.12, -0.06, 0.14], [0.2, 0.1, 0.13]]) {
+      addSphere(g, r, std({ color: 0xb98a4f, roughness: 1 }), x, 0.47, z, 8).scale.set(1.2, 0.65, 0.85);
+    }
+    ctx.addCircle(o.x, o.z, 0.55, 0.6);
+  }
+  function buildGoodsStack(o, g) {
+    addBox(g, 0.85, 0.72, 0.75, woodPropMat, -0.24, 0.36, 0.14);
+    addCyl(g, 0.26, 0.32, 0.68, clayMat, 0.42, 0.34, -0.1, 10);
+    addCyl(g, 0.16, 0.2, 0.55, clayMat, 0.38, 0.72, -0.05, 8);
+    addSphere(g, 0.3, canvasMat, -0.18, 0.92, -0.05, 8).scale.set(0.9, 0.8, 0.85);
+    ctx.addCircle(o.x, o.z, 0.92, 0.95);
+  }
+
+  // ---------- props: camp ----------
+  function buildBedroll(o, g) {
+    addBox(g, 1.35, 0.16, 0.65, canvasMat, 0, 0.12, 0);
+    const roll = addCyl(g, 0.16, 0.16, 0.62, clothBlueMat, 0.62, 0.26, 0, 10);
+    roll.rotation.x = Math.PI / 2;
+    addSphere(g, 0.26, canvasMat, -0.45, 0.26, 0.1, 8);
+    ctx.addCircle(o.x, o.z, 0.72, 0.44);
+  }
+
   // ============================================================ CATALOG TREE
   const tree = {
     buildings: {
@@ -420,20 +1355,87 @@ export function createCatalog(ctx) {
         house: {
           label: 'Houses',
           children: {
-            timber: leaf('buildings.house.timber', 'Timber-framed house', { w: 8, d: 6, h: 3.9, roofH: 1.7 }, (o, g) => buildHouse('timber', o, g)),
-            stone: leaf('buildings.house.stone', 'Stone house', { w: 8, d: 6, h: 3.5, roofH: 1.5 }, (o, g) => buildHouse('stone', o, g)),
-            wood: leaf('buildings.house.wood', 'Wooden house', { w: 6, d: 5, h: 3.1, roofH: 1.3 }, (o, g) => buildHouse('wood', o, g)),
-            stone2: leaf('buildings.house.stone2', 'Weathered stone house', { w: 8, d: 5, h: 3.6, roofH: 1.6 }, (o, g) => buildHouse('stone2', o, g)),
+            timber: leaf('buildings.house.timber', 'Timber-framed house', { w: 8, d: 6, h: 3.9, roofH: 1.7 }, houseBuilder('timber')),
+            stone: leaf('buildings.house.stone', 'Stone house', { w: 8, d: 6, h: 3.5, roofH: 1.5 }, houseBuilder('stone')),
+            wood: leaf('buildings.house.wood', 'Wooden house', { w: 6, d: 5, h: 3.1, roofH: 1.3 }, houseBuilder('wood')),
+            stone2: leaf('buildings.house.stone2', 'Weathered stone house', { w: 8, d: 5, h: 3.6, roofH: 1.6 }, houseBuilder('stone2')),
+            longhouse: leaf('buildings.house.longhouse', 'Longhouse (wide thatched hall)', { w: 9, d: 5.2, h: 2.8, roofH: 1.8 }, houseBuilder('timber')),
+            townhouse: leaf('buildings.house.townhouse', 'Townhouse (narrow, tall)', { w: 4.6, d: 7, h: 5.4, roofH: 2.2 }, houseBuilder('brick')),
+            manor: leaf('buildings.house.manor', 'Manor house', { w: 10, d: 7.5, h: 4.8, roofH: 2.2 }, houseBuilder('stone')),
+            hovel: leaf('buildings.house.hovel', 'Peasant hovel', { w: 4.2, d: 3.5, h: 2.2, roofH: 1.2 }, houseBuilder('wood')),
+            cottage: leaf('buildings.house.cottage', 'Thatched cottage', { w: 5.2, d: 4.2, h: 2.5, roofH: 1.6 }, houseBuilder('daub')),
           },
         },
         church: {
-          label: 'Church',
+          label: 'Churches & Abbeys',
           children: {
-            nave: leaf('buildings.church.nave', 'Church nave', { w: 7, d: 5, h: 6, roofH: 2.2 }, (o, g) => buildHouse('church', o, g)),
-            tower: leaf('buildings.church.tower', 'Church tower (flat climbable top)', { w: 1.9, d: 1.9, h: 8.2 }, (o, g) => buildTower(o, g)),
+            nave: leaf('buildings.church.nave', 'Church nave', { w: 7, d: 5, h: 6, roofH: 2.2 }, churchBuilder('church')),
+            tower: leaf('buildings.church.tower', 'Church tower (flat climbable top)', { w: 1.9, d: 1.9, h: 8.2 }, towerBuilder('church')),
+            chapel: leaf('buildings.church.chapel', 'Small chapel', { w: 5, d: 7, h: 4.2, roofH: 1.8 }, churchBuilder('church')),
+            parish: leaf('buildings.church.parish', 'Parish church (large nave)', { w: 9, d: 16, h: 7.2, roofH: 3.0 }, churchBuilder('church')),
+            cathedral: leaf('buildings.church.cathedral', 'Cathedral', { w: 14, d: 24, h: 10.5, roofH: 4.4 }, churchBuilder('church')),
+            abbey: leaf('buildings.church.abbey', 'Abbey church', { w: 11, d: 21, h: 8.8, roofH: 3.6 }, churchBuilder('monastery')),
+            monastery: leaf('buildings.church.monastery', 'Monastery', { w: 10, d: 16, h: 6.2, roofH: 2.4 }, churchBuilder('monastery')),
+            bellTower: leaf('buildings.church.bellTower', 'Bell tower (flat top)', { w: 3.0, d: 3.0, h: 11.5 }, towerBuilder('church')),
+            tallTower: leaf('buildings.church.tallTower', 'Tall church tower (flat top)', { w: 4, d: 4, h: 14.5 }, towerBuilder('church')),
           },
         },
-        tavern: leaf('buildings.tavern', 'Tavern', { w: 8, d: 6, h: 4.1, roofH: 1.8 }, (o, g) => buildHouse('tavern', o, g)),
+        castle: {
+          label: 'Castles',
+          children: {
+            keep: leaf('buildings.castle.keep', 'Castle keep', { w: 12, d: 10, h: 6.5, roofH: 2.8 }, houseBuilder('castle')),
+            greatHall: leaf('buildings.castle.greatHall', 'Castle great hall', { w: 14, d: 8, h: 5.4, roofH: 2.7 }, houseBuilder('castle')),
+            tower: leaf('buildings.castle.tower', 'Castle tower (flat top)', { w: 4.4, d: 4.4, h: 10.5 }, towerBuilder('castle')),
+            cornerTower: leaf('buildings.castle.cornerTower', 'Castle corner tower (flat top)', { w: 3.6, d: 3.6, h: 8.4 }, towerBuilder('castle')),
+            barbican: leaf('buildings.castle.barbican', 'Castle barbican hall', { w: 9, d: 6, h: 5.2, roofH: 2.2 }, houseBuilder('castle')),
+          },
+        },
+        civic: {
+          label: 'Civic & Craft Buildings',
+          children: {
+            tavern: leaf('buildings.tavern', 'Tavern', { w: 8, d: 6, h: 4.1, roofH: 1.8 }, houseBuilder('tavern')),
+            townHall: leaf('buildings.civic.townHall', 'Town hall / Town Center', { w: 12, d: 8, h: 5.5, roofH: 2.6 }, chimneyHouseBuilder('civic')),
+            guildhall: leaf('buildings.civic.guildhall', 'Guildhall', { w: 9, d: 7, h: 5, roofH: 2.2 }, houseBuilder('brick')),
+            blacksmith: leaf('buildings.civic.blacksmith', 'Blacksmith (forge chimney)', { w: 6, d: 5, h: 3.2, roofH: 1.6 }, chimneyHouseBuilder('stone2')),
+            university: leaf('buildings.civic.university', 'University / scriptorium', { w: 11, d: 8, h: 6, roofH: 2.4 }, houseBuilder('stone')),
+            bathhouse: leaf('buildings.civic.bathhouse', 'Bathhouse', { w: 8, d: 6, h: 3.8, roofH: 1.8 }, houseBuilder('brick')),
+          },
+        },
+        market: {
+          label: 'Market Buildings',
+          children: {
+            hall: leaf('buildings.market.hall', 'Market hall', { w: 11, d: 7, h: 4.8, roofH: 2.2 }, houseBuilder('market')),
+            granary: leaf('buildings.market.granary', 'Town granary', { w: 7, d: 5, h: 4.2, roofH: 1.8 }, houseBuilder('timber')),
+            exchange: leaf('buildings.market.exchange', 'Merchant exchange', { w: 9, d: 6.5, h: 5, roofH: 2 }, houseBuilder('market')),
+          },
+        },
+        military: {
+          label: 'Military Buildings',
+          children: {
+            barracks: leaf('buildings.military.barracks', 'Barracks', { w: 11, d: 6, h: 3.8, roofH: 1.8 }, houseBuilder('military')),
+            archeryRange: leaf('buildings.military.archeryRange', 'Archery range', { w: 12, d: 5, h: 3, roofH: 1.4 }, houseBuilder('wood')),
+            stable: leaf('buildings.military.stable', 'Stable', { w: 10, d: 6, h: 3.2, roofH: 1.6 }, houseBuilder('timber')),
+            siegeWorkshop: leaf('buildings.military.siegeWorkshop', 'Siege workshop', { w: 11, d: 8, h: 4.2, roofH: 1.9 }, houseBuilder('wood')),
+            guardhouse: leaf('buildings.military.guardhouse', 'Guardhouse', { w: 6, d: 5, h: 4, roofH: 1.8 }, houseBuilder('military')),
+            armory: leaf('buildings.military.armory', 'Armory', { w: 7, d: 5, h: 3.9, roofH: 1.6 }, houseBuilder('castle')),
+          },
+        },
+        farm: {
+          label: 'Farm Buildings',
+          children: {
+            farmhouse: leaf('buildings.farm.farmhouse', 'Farmhouse', { w: 7, d: 5, h: 3, roofH: 1.6 }, chimneyHouseBuilder('daub')),
+            barn: leaf('buildings.farm.barn', 'Barn', { w: 9, d: 6, h: 3.8, roofH: 2.2 }, houseBuilder('farm')),
+            silo: leaf('buildings.farm.silo', 'Grain silo (flat top)', { w: 3.4, d: 3.4, h: 5 }, towerBuilder('farm')),
+            windmill: leaf('buildings.farm.windmill', 'Windmill', { r: 2.2, h: 6.4 }, buildWindmill),
+            dovecote: leaf('buildings.farm.dovecote', 'Dovecote (flat top)', { w: 3, d: 3, h: 5.4 }, towerBuilder('farm')),
+          },
+        },
+        wonder: {
+          label: 'Wonders',
+          children: {
+            monument: leaf('buildings.wonder.monument', 'Wonder — great cathedral-monument', { w: 18, d: 14, h: 8.5, roofH: 4.2 }, churchBuilder('church')),
+          },
+        },
       },
     },
     structures: {
@@ -444,15 +1446,36 @@ export function createCatalog(ctx) {
           children: {
             wall: leaf('structures.fortification.wall', 'Stone wall segment (climbable top)', { len: 10, h: 2.3, axis: 'x' }, buildWall),
             gate: leaf('structures.fortification.gate', 'Gate (walk under lintel, climb posts)', {}, buildGate),
+            palisadeWall: leaf('structures.fortification.palisadeWall', 'Palisade wall (sharpened logs)', { len: 10, h: 2.2, axis: 'x' }, buildPalisadeWall),
+            palisadeGate: leaf('structures.fortification.palisadeGate', 'Palisade gate', {}, buildPalisadeGate),
+            gatehouse: leaf('structures.fortification.gatehouse', 'Castle gatehouse (twin towers, walk-under arch)', { h: 6.4 }, buildGatehouse),
+            roundTower: leaf('structures.fortification.roundTower', 'Stone round tower (flat top)', { r: 2.1, h: 6.5 }, buildRoundTower),
+            watchtower: leaf('structures.fortification.watchtower', 'Wooden watchtower (flat platform)', { h: 4.6 }, buildWatchtower),
+            drawbridge: leaf('structures.fortification.drawbridge', 'Drawbridge deck with chains', { len: 4.2, width: 2.6 }, buildDrawbridge),
+            barricade: leaf('structures.fortification.barricade', 'Cheval-de-frise barricade', { len: 3.2 }, buildBarricade),
+            ruinedWall: leaf('structures.fortification.ruinedWall', 'Ruined stone wall run', { len: 6, h: 2.2, axis: 'x' }, buildRuinedWall),
           },
         },
         market: {
-          label: 'Market',
+          label: 'Market Square',
           children: {
             well: leaf('structures.market.well', 'Well (standable rim)', {}, buildWell),
             stall: leaf('structures.market.stall', 'Market stall (climbable awning)', { ry: 0, tone: 'red' }, buildStall),
             cart: leaf('structures.market.cart', 'Hand cart (standable)', { ry: -0.55 }, buildCart),
             table: leaf('structures.market.table', 'Tavern table (standable)', { ry: 0 }, buildTable),
+            cross: leaf('structures.market.cross', 'Market cross (stepped plinth)', {}, buildMarketCross),
+            fountain: leaf('structures.market.fountain', 'Stone fountain', { r: 1.35 }, buildFountain),
+          },
+        },
+        civic: {
+          label: 'Civic / Punishment',
+          children: {
+            gallows: leaf('structures.civic.gallows', 'Gallows (climbable platform)', {}, buildGallows),
+            stocks: leaf('structures.civic.stocks', 'Foot stocks', {}, buildStocks),
+            pillory: leaf('structures.civic.pillory', 'Standing pillory', {}, buildPillory),
+            executionBlock: leaf('structures.civic.executionBlock', 'Executioner\'s block & axe', {}, buildExecutionBlock),
+            bellFrame: leaf('structures.civic.bellFrame', 'Town bell frame', {}, buildBellFrame),
+            gibbet: leaf('structures.civic.gibbet', 'Gibbet with iron cage', {}, buildGibbet),
           },
         },
         yard: {
@@ -460,12 +1483,39 @@ export function createCatalog(ctx) {
           children: {
             fence: leaf('structures.yard.fence', 'Fence run', { x1: 0, z1: 0, x2: 4, z2: 0 }, buildFence),
             gravestone: leaf('structures.yard.gravestone', 'Gravestone slab (hop platform)', {}, buildGravestone),
+            crypt: leaf('structures.yard.crypt', 'Stone crypt / mausoleum', {}, buildCrypt),
+            graveCross: leaf('structures.yard.graveCross', 'Wooden grave cross', {}, buildGraveCross),
           },
         },
         poles: {
-          label: 'Poles',
+          label: 'Poles & Signs',
           children: {
             lampPost: leaf('structures.poles.lampPost', 'Lamp post (climbable pole)', {}, buildLampPost),
+            torchPost: leaf('structures.poles.torchPost', 'Torch post (climbable)', { h: 2.7 }, buildTorchPost),
+            signpost: leaf('structures.poles.signpost', 'Wooden signpost', {}, buildSignpost),
+          },
+        },
+        siege: {
+          label: 'Siege Engines',
+          children: {
+            trebuchet: leaf('structures.siege.trebuchet', 'Trebuchet', { s: 1 }, buildTrebuchet),
+            mangonel: leaf('structures.siege.mangonel', 'Mangonel / onager', { s: 1 }, buildMangonel),
+            scorpion: leaf('structures.siege.scorpion', 'Scorpion / ballista', { s: 1 }, buildScorpion),
+            batteringRam: leaf('structures.siege.batteringRam', 'Battering ram', { s: 1 }, buildBatteringRam),
+            siegeTower: leaf('structures.siege.siegeTower', 'Siege tower (climbable top)', { s: 1, h: 7.2 }, buildSiegeTower),
+            bombard: leaf('structures.siege.bombard', 'Bombard cannon', { s: 1 }, buildBombard),
+            mantlet: leaf('structures.siege.mantlet', 'Wheeled mantlet shield', { s: 1 }, buildMantlet),
+          },
+        },
+        camp: {
+          label: 'Camps',
+          children: {
+            tent: leaf('structures.camp.tent', 'Soldier\'s tent', { s: 1, w: 3.2, d: 4.0, h: 2.2, color: 0xb8ad8e }, (o, g) => buildTent(o, g, false)),
+            pavilion: leaf('structures.camp.pavilion', 'Command pavilion', { s: 1, w: 5.0, d: 6.0, h: 3.2, color: 0x8e3a32 }, (o, g) => buildTent(o, g, true)),
+            campfire: leaf('structures.camp.campfire', 'Campfire (stone ring)', { s: 1 }, buildCampfire),
+            cauldron: leaf('structures.camp.cauldron', 'Cooking tripod & cauldron', { s: 1 }, buildCauldron),
+            supplyWagon: leaf('structures.camp.supplyWagon', 'Covered supply wagon', { s: 1 }, buildSupplyWagon),
+            hitchingPost: leaf('structures.camp.hitchingPost', 'Hitching post', {}, buildHitchingPost),
           },
         },
       },
@@ -473,10 +1523,65 @@ export function createCatalog(ctx) {
     props: {
       label: 'Props',
       children: {
-        barrel: leaf('props.barrel', 'Barrel', { s: 1 }, buildBarrel),
-        crate: leaf('props.crate', 'Crate', { s: 0.8, ry: 0 }, buildCrate),
-        sack: leaf('props.sack', 'Sack', {}, buildSack),
-        hayBale: leaf('props.hayBale', 'Hay bale', { ry: 0 }, buildHayBale),
+        containers: {
+          label: 'Containers & Clutter',
+          children: {
+            barrel: leaf('props.barrel', 'Barrel', { s: 1 }, buildBarrel),
+            crate: leaf('props.crate', 'Crate', { s: 0.8, ry: 0 }, buildCrate),
+            sack: leaf('props.sack', 'Sack', {}, buildSack),
+            hayBale: leaf('props.hayBale', 'Hay bale', { ry: 0 }, buildHayBale),
+            chest: leaf('props.container.chest', 'Wooden chest', { s: 1 }, buildChest),
+            strongbox: leaf('props.container.strongbox', 'Iron-bound strongbox', { s: 0.8 }, buildStrongbox),
+            amphora: leaf('props.container.amphora', 'Clay amphora', { s: 1 }, buildAmphora),
+            basket: leaf('props.container.basket', 'Produce basket', { s: 1 }, buildBasket),
+            tub: leaf('props.container.tub', 'Wooden water tub', { s: 1 }, buildTub),
+            grainSacks: leaf('props.container.grainSacks', 'Pile of grain sacks', { s: 1 }, buildGrainSacks),
+          },
+        },
+        workshop: {
+          label: 'Workshop & Training',
+          children: {
+            anvil: leaf('props.workshop.anvil', 'Anvil on block', {}, buildAnvil),
+            forgeHearth: leaf('props.workshop.forgeHearth', 'Forge hearth', {}, buildForgeHearth),
+            bellows: leaf('props.workshop.bellows', 'Blacksmith bellows', {}, buildBellows),
+            grindstone: leaf('props.workshop.grindstone', 'Grindstone', {}, buildGrindstone),
+            workbench: leaf('props.workshop.workbench', 'Workbench', {}, buildWorkbench),
+            weaponRack: leaf('props.workshop.weaponRack', 'Weapon rack', {}, buildWeaponRack),
+            shieldRack: leaf('props.workshop.shieldRack', 'Shield rack', {}, buildShieldRack),
+            armorStand: leaf('props.workshop.armorStand', 'Armor stand', {}, buildArmorStand),
+            trainingDummy: leaf('props.workshop.trainingDummy', 'Training dummy', {}, buildTrainingDummy),
+            archeryTarget: leaf('props.workshop.archeryTarget', 'Archery target', {}, buildArcheryTarget),
+            brazier: leaf('props.workshop.brazier', 'Iron brazier', {}, buildBrazier),
+          },
+        },
+        farm: {
+          label: 'Farm & Yard',
+          children: {
+            trough: leaf('props.farm.trough', 'Water trough', {}, buildTrough),
+            plow: leaf('props.farm.plow', 'Wooden plow', {}, buildPlow),
+            scarecrow: leaf('props.farm.scarecrow', 'Scarecrow', {}, buildScarecrow),
+            beehive: leaf('props.farm.beehive', 'Straw beehive', {}, buildBeehive),
+            haystack: leaf('props.farm.haystack', 'Haystack', {}, buildHaystack),
+            quern: leaf('props.farm.quern', 'Hand quern', {}, buildQuern),
+            millstone: leaf('props.farm.millstone', 'Millstones', {}, buildMillstone),
+            firewoodPile: leaf('props.farm.firewoodPile', 'Firewood pile', {}, buildFirewoodPile),
+          },
+        },
+        market: {
+          label: 'Market Goods',
+          children: {
+            fishRack: leaf('props.market.fishRack', 'Fish drying rack', {}, buildFishRack),
+            produceBasket: leaf('props.market.produceBasket', 'Produce basket', {}, buildProduceBasket),
+            breadTray: leaf('props.market.breadTray', 'Bread tray', {}, buildBreadTray),
+            goodsStack: leaf('props.market.goodsStack', 'Merchant goods stack', {}, buildGoodsStack),
+          },
+        },
+        camp: {
+          label: 'Camp Clutter',
+          children: {
+            bedroll: leaf('props.camp.bedroll', 'Bedroll & pack', {}, buildBedroll),
+          },
+        },
       },
     },
     traversal: {

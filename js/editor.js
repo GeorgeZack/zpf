@@ -233,13 +233,15 @@ function flattenCatalog(tree) {
 
 const CATEGORY_GLYPHS = {
   house: 'HS', timber: 'HS', stone: 'HS', stone2: 'HS', wood: 'HS',
-  church: 'CH', tower: 'TW', nave: 'CH', tavern: 'TN',
+  church: 'CH', tower: 'TW', nave: 'CH', tavern: 'TN', castle: 'CS',
+  civic: 'CV', military: 'ML', farm: 'FM', wonder: 'WD',
   fortification: 'WL', wall: 'WL', gate: 'GT', market: 'MK',
   well: 'WL', stall: 'ST', cart: 'CT', table: 'TB',
   yard: 'YD', fence: 'FN', gravestone: 'GS', poles: 'LP',
-  lampPost: 'LP', props: 'PR', barrel: 'BR', crate: 'CR',
-  sack: 'SK', hayBale: 'HY', traversal: 'TR', tightrope: 'RP',
-  flag: 'FL', pickups: 'PK', herb: 'HB',
+  lampPost: 'LP', siege: 'SG', camp: 'CP',
+  props: 'PR', containers: 'CN', workshop: 'WS',
+  barrel: 'BR', crate: 'CR', sack: 'SK', hayBale: 'HY',
+  traversal: 'TR', tightrope: 'RP', flag: 'FL', pickups: 'PK', herb: 'HB',
 };
 
 function glyphForPrefab(id) {
@@ -781,9 +783,14 @@ function revertMap() {
 // ---------------------------------------------------------------- object helpers
 function rotationRule(prefab) {
   if (prefab.startsWith('buildings.')) return 'quarter';
-  if (prefab === 'structures.market.stall') return 'quarter';
-  if (prefab === 'structures.fortification.gate') return 'quarter';
-  if (prefab === 'structures.fortification.wall') return 'axis';
+  if (prefab.startsWith('structures.fortification.')) {
+    if (prefab === 'structures.fortification.wall' || prefab.endsWith('Wall')) return 'axis';
+    return 'quarter';
+  }
+  if (prefab.startsWith('structures.siege.')) return 'quarter';
+  if (prefab.startsWith('structures.civic.')) return 'quarter';
+  if (prefab === 'structures.market.stall' || prefab === 'structures.market.cross') return 'quarter';
+  if (prefab === 'structures.yard.crypt') return 'quarter';
   if (prefab === 'structures.yard.fence') return 'fence';
   if (prefab === 'traversal.tightrope') return 'points';
   if (prefab === 'pickups.herb') return 'none';
@@ -1129,7 +1136,7 @@ function renderObjectInspector(idx) {
   if (rule === 'quarter' && o.prefab.startsWith('buildings.')) {
     html += `<div class="field-note">Buildings rotate in 90° steps so colliders, roof slopes and eave climb lips stay aligned in-game.</div>`;
   } else if (rule === 'quarter') {
-    html += `<div class="field-note">Rotates in 90° steps to match the rectangular booth/gate collider.</div>`;
+    html += `<div class="field-note">Rotates in 90° steps so the footprint collider stays aligned with the visual geometry.</div>`;
   } else if (rule === 'fence') {
     html += `<div class="field-note">Fence runs rotate in 90° steps around their midpoint so colliders stay axis-aligned.</div>`;
   } else if (rule === 'points') {
