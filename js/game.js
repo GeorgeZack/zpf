@@ -1488,14 +1488,63 @@ function updatePickups(dt) {
 
 // ---------------------------------------------------------------- zombies
 const zombieMats = await makeZombieMaterials();
-const ZOMBIE_W = 1.366, ZOMBIE_H = 2.05;
-const ZOMBIE_CENTER_H = 0.86;
+// Bigger, broader silhouettes for an imposing horde. Collision + separation
+// radii are wider too so a packed swarm fans out instead of collapsing into a
+// single overlapping blob.
+const ZOMBIE_W = 1.56, ZOMBIE_H = 2.34;
+const ZOMBIE_CENTER_H = 0.98;
+const ZOMBIE_COLLIDE_R = 0.46;  // world wall/prop collision radius (was 0.34)
+const ZOMBIE_CORPSE_R = 0.38;
+const ZOMBIE_SEP_DIST = 1.28;   // preferred center-to-center spacing (was 0.72)
+const ZOMBIE_SEP_CELL = 2.0;    // spatial-hash cell for O(N) separation queries
+const ZOMBIE_SEP_MAX = 1.5;     // clamp summed separation displacement
+const ZOMBIE_SEP_FORCE = 1.8;
 let zombies = [];
 let swarms = [];
 let swarmSeq = 1;
 const FLOW_CELL = 1.0;
 let flowGrid = null;
 let flowHeapI = null, flowHeapC = null;
+const flowFieldCache = new Map();
+const FLOW_FIELD_CACHE_MAX = 12;
+
+// Spatial hash rebuilt each frame for zombie/zombie separation. Avoids the
+// old O(N^2) all-pairs loop so stacking several 100-zombie swarms stays fast.
+let sepCols = 0, sepRows = 0, sepHead = null, sepNext = null;
+function rebuildSepGrid() {
+  const b = bounds;
+  const cols = Math.max(1, Math.ceil((b.maxX - b.minX) / ZOMBIE_SEP_CELL));
+  const rows = Math.max(1, Math.ceil((b.maxZ - b.minZ) / ZOMBIE_SEP_CELL));
+  if (cols !== sepCols || rows !== sepRows || !sepHead) {
+    sepCols = cols; sepRows = rows;
+    sepHead = new Int32Array(cols * rows);
+  }
+  sepHead.fill(-1);
+  if (!sepNext || sepNext.length < zombies.length) {
+    sepNext = new Int32Array(Math.max(256, zombies.length * 2));
+  }
+  for (let i = 0; i < zombies.length; i++) {
+    const z = zombies[i];
+    if (z.dead) continue;
+    let cx = Math.floor((z.x - b.minX) / ZOMBIE_SEP_CELL);
+    let cz = Math.floor((z.z - b.minZ) / ZOMBIE_SEP_CELL);
+    if (cx < 0) cx = 0; else if (cx >= cols) cx = cols - 1;
+    if (cz < 0) cz = 0; else if (cz >= rows) cz = rows - 1;
+    const ci = cz * cols + cx;
+    sepNext[i] = sepHead[ci];
+    sepHead[ci] = i;
+  }
+}
+
+function zombieSpotFree(x, z, minDist) {
+  const md2 = minDist * minDist;
+  for (const o of zombies) {
+    if (o.dead) continue;
+    const dx = o.x - x, dz = o.z - z;
+    if (dx * dx + dz * dz < md2) return false;
+  }
+  return true;
+}
 
 function pointFree(x, z, r = 0.4) {
   for (const c of colliders) if (pointInCollider(c, x, z, r)) return false;
@@ -1683,14 +1732,30 @@ function computeFlowField(sw, tx, tz) {
   const tiz = Math.floor((tz - g.minZ) / g.cell);
   const ti = findNearestOpenCell(g, tix, tiz);
   if (ti < 0) return false;
-  if (!sw.flowDist || sw.flowDist.length !== n) {
-    sw.flowDist = new Float32Array(n);
-    sw.flowDirX = new Float32Array(n);
-    sw.flowDirZ = new Float32Array(n);
+  // Share one Dijkstra field between swarms chasing the same target cell
+  // (stacked debug swarms all chase the player, so they reuse the same field).
+  const cacheKey = `${tix}:${tiz}`;
+  let field = flowFieldCache.get(cacheKey);
+  if (field && (field.cols !== cols || field.rows !== rows)) field = null;
+  if (field) {
+    flowFieldCache.delete(cacheKey);
+    flowFieldCache.set(cacheKey, field);
+    sw.flowDist = field.dist; sw.flowDirX = field.dirX; sw.flowDirZ = field.dirZ;
     sw.flowCols = cols; sw.flowRows = rows;
+    return true;
   }
-  const dist = sw.flowDist;
-  const dirX = sw.flowDirX, dirZ = sw.flowDirZ;
+  if (flowFieldCache.size >= FLOW_FIELD_CACHE_MAX) {
+    flowFieldCache.delete(flowFieldCache.keys().next().value);
+  }
+  field = {
+    cols, rows,
+    dist: new Float32Array(n), dirX: new Float32Array(n), dirZ: new Float32Array(n),
+  };
+  flowFieldCache.set(cacheKey, field);
+  sw.flowDist = field.dist; sw.flowDirX = field.dirX; sw.flowDirZ = field.dirZ;
+  sw.flowCols = cols; sw.flowRows = rows;
+  const dist = field.dist;
+  const dirX = field.dirX, dirZ = field.dirZ;
   dist.fill(Infinity);
   dirX.fill(0); dirZ.fill(0);
 
@@ -1918,32 +1983,35 @@ function triggerSwarmDebugUI() {
 }
 
 function triggerDebugSwarm(count = 100) {
-  // Clean slate for repeatable swarm/flow-field tests.
-  for (const z of zombies) scene.remove(z.sprite);
-  zombies = [];
-  swarms = [];
+  // Additive stress-test swarm: each call adds `count` more zombies to the
+  // existing horde (nothing cleared/set) so the button can be pressed
+  // repeatedly to keep piling on pressure.
   const swarm = createSwarm({ debug: true });
   const spots = (world.zombieSpawns && world.zombieSpawns.length) ? world.zombieSpawns : [{ x: player.pos.x, z: player.pos.z }];
   const hpVal = 100;
+  const spotCount = Math.max(1, spots.length);
+  const span = Math.max(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ);
   let created = 0, attempts = 0;
-  const maxAttempts = count * 80 + 200;
+  const maxAttempts = count * 140 + 600;
   while (created < count && attempts < maxAttempts) {
     attempts++;
     let x, z;
-    if (attempts < count * 3) {
-      const s = spots[attempts % spots.length];
-      const ring = Math.floor(attempts / spots.length);
+    if ((attempts % 3) !== 0 && attempts < count * 24) {
+      const s = spots[(rand() * spotCount) | 0];
+      const ring = Math.floor(attempts / spotCount);
       const a = rand() * Math.PI * 2;
-      const r = ring === 0 ? rand() * 1.2 : 1.2 + rand() * Math.min(9, ring * 2.2);
+      const r = ring === 0 ? rand() * 1.4 : 1.2 + rand() * Math.min(16, 1.5 + ring * 2.0);
       x = s.x + Math.cos(a) * r; z = s.z + Math.sin(a) * r;
     } else {
       const a = rand() * Math.PI * 2;
-      const r = 7 + rand() * Math.min(38, Math.max(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ) * 0.42);
+      const r = 8 + rand() * Math.min(58, Math.max(18, span * 0.44));
       x = player.pos.x + Math.cos(a) * r; z = player.pos.z + Math.sin(a) * r;
     }
-    x = Math.max(bounds.minX + 0.5, Math.min(bounds.maxX - 0.5, x));
-    z = Math.max(bounds.minZ + 0.5, Math.min(bounds.maxZ - 0.5, z));
-    if (!pointFree(x, z, 0.28)) continue;
+    x = Math.max(bounds.minX + 0.8, Math.min(bounds.maxX - 0.8, x));
+    z = Math.max(bounds.minZ + 0.8, Math.min(bounds.maxZ - 0.8, z));
+    if (!pointFree(x, z, 0.5)) continue;
+    // Don't spawn a new wave on top of existing bodies; fan it out instead.
+    if (!zombieSpotFree(x, z, ZOMBIE_SEP_DIST * 0.82)) continue;
     const zb = createZombie(x, z, hpVal, swarm);
     zb.debug = true;
     created++;
@@ -1956,7 +2024,9 @@ function triggerDebugSwarm(count = 100) {
     swarm.flowReady = true; swarm.flowTimer = 0.35;
   }
   updateHUD(true);
-  return { created, swarm };
+  let total = 0;
+  for (const z of zombies) if (!z.dead) total++;
+  return { created, swarm, total };
 }
 
 function setZombieState(z, state) {
@@ -2036,8 +2106,8 @@ function spawnWave(n, announce = true) {
     attempts++;
     const jx = (rand() - 0.5) * 1.6, jz = (rand() - 0.5) * 1.6;
     let x = s.x + jx, z = s.z + jz;
-    if (!pointFree(x, z)) { x = s.x; z = s.z; }
-    if (!pointFree(x, z, 0.2)) continue; // blocked spot — fall through to the next one
+    if (!pointFree(x, z, ZOMBIE_COLLIDE_R + 0.04)) { x = s.x; z = s.z; }
+    if (!pointFree(x, z, ZOMBIE_COLLIDE_R)) continue; // blocked spot — fall through to the next one
     createZombie(x, z, hpVal, waveSwarm);
     created++;
   }
@@ -2154,14 +2224,14 @@ function updateZombieSprite(z, anim, frame, dt, realSpeed) {
   z.sprite.position.set(z.x, z.y + (band === 'overhead' ? bob * 0.25 : bob), z.z);
 }
 
-function updateZombie(z, dt) {
+function updateZombie(z, dt, idx = -1) {
   if (z.dead) {
     z.deathT += dt;
     const p = Math.min(1, z.deathT / 0.5);
     const slide = Math.exp(-4 * dt);
     z.kvx *= slide; z.kvz *= slide;
     const holder = { x: z.x, z: z.z };
-    collideMove(holder, 0.3, z.kvx * dt, z.kvz * dt);
+    collideMove(holder, ZOMBIE_CORPSE_R, z.kvx * dt, z.kvz * dt);
     z.x = holder.x; z.z = holder.z;
     if (z.deathT < 0.5) {
       z.sprite.material = zombieMats.material('pain', 0, z.viewBand || 'low', z.viewDir || 0, z.variant, false);
@@ -2246,21 +2316,45 @@ function updateZombie(z, dt) {
     }
   }
 
-  // --- local separation from nearby zombies (cheap spatial pass) ---
+  // --- local separation from nearby zombies (spatial hash, O(N)) ---
   let sepX = 0, sepZ = 0;
-  for (const o of zombies) {
-    if (o === z || o.dead) continue;
-    const ox = z.x - o.x, oz = z.z - o.z;
-    const od2 = ox * ox + oz * oz;
-    if (od2 > 0.0001 && od2 < 0.72 * 0.72) {
-      const od = Math.sqrt(od2);
-      const push = (0.72 - od) / od;
-      sepX += ox * push; sepZ += oz * push;
+  if (idx >= 0 && sepHead && sepNext) {
+    let cx = Math.floor((z.x - bounds.minX) / ZOMBIE_SEP_CELL);
+    let cz = Math.floor((z.z - bounds.minZ) / ZOMBIE_SEP_CELL);
+    if (cx < 0) cx = 0; else if (cx >= sepCols) cx = sepCols - 1;
+    if (cz < 0) cz = 0; else if (cz >= sepRows) cz = sepRows - 1;
+    const sepR2 = ZOMBIE_SEP_DIST * ZOMBIE_SEP_DIST;
+    for (let dz = -1; dz <= 1; dz++) {
+      const iz = cz + dz;
+      if (iz < 0 || iz >= sepRows) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const ix = cx + dx;
+        if (ix < 0 || ix >= sepCols) continue;
+        for (let j = sepHead[iz * sepCols + ix]; j !== -1; j = sepNext[j]) {
+          if (j === idx) continue;
+          const o = zombies[j];
+          if (!o || o.dead) continue;
+          const ox = z.x - o.x, oz = z.z - o.z;
+          const od2 = ox * ox + oz * oz;
+          if (od2 > 0.0001 && od2 < sepR2) {
+            const od = Math.sqrt(od2);
+            const push = (ZOMBIE_SEP_DIST - od) / od;
+            sepX += ox * push; sepZ += oz * push;
+          }
+        }
+      }
     }
   }
+  // Clamp the summed push so deep overlaps in a dense ring spread smoothly
+  // instead of launching zombies across the square.
+  const sepLen = Math.hypot(sepX, sepZ);
+  if (sepLen > ZOMBIE_SEP_MAX) {
+    sepX *= ZOMBIE_SEP_MAX / sepLen;
+    sepZ *= ZOMBIE_SEP_MAX / sepLen;
+  }
 
-  const wishX = desX * speed + sepX * 1.5;
-  const wishZ = desZ * speed + sepZ * 1.5;
+  const wishX = desX * speed + sepX * ZOMBIE_SEP_FORCE;
+  const wishZ = desZ * speed + sepZ * ZOMBIE_SEP_FORCE;
   const blend = 1 - Math.exp(-6 * dt);
   z.vx += (wishX - z.vx) * blend;
   z.vz += (wishZ - z.vz) * blend;
@@ -2268,8 +2362,8 @@ function updateZombie(z, dt) {
   const kk = Math.exp(-5 * dt);
   z.kvx *= kk; z.kvz *= kk;
   const holder = { x: z.x, z: z.z };
-  collideMove(holder, 0.34, (z.vx + z.kvx) * dt, 0);
-  collideMove(holder, 0.34, 0, (z.vz + z.kvz) * dt);
+  collideMove(holder, ZOMBIE_COLLIDE_R, (z.vx + z.kvx) * dt, 0);
+  collideMove(holder, ZOMBIE_COLLIDE_R, 0, (z.vz + z.kvz) * dt);
   z.x = holder.x; z.z = holder.z;
 
   // follow terrain / floor height (works on sculpted heightfields)
@@ -2747,10 +2841,16 @@ function drawMinimap() {
   }
   mctx.fillStyle = '#ffb054';
   for (const t of world.torches) { mctx.beginPath(); mctx.arc(mx(t.x), mz(t.z), 1.4, 0, 7); mctx.fill(); }
-  for (const z of zombies) {
-    mctx.fillStyle = z.dead ? '#6a6a6a' : '#d8382a';
-    mctx.beginPath(); mctx.arc(mx(z.x), mz(z.z), z.dead ? 1.6 : 2.4, 0, 7); mctx.fill();
-  }
+  // Batch minimap markers into two fills so stacked stress-test swarms don't
+  // pay for hundreds of individual arc/fill calls every frame.
+  mctx.fillStyle = '#6a6a6a';
+  mctx.beginPath();
+  for (const z of zombies) if (z.dead) mctx.rect(mx(z.x) - 1.5, mz(z.z) - 1.5, 3, 3);
+  mctx.fill();
+  mctx.fillStyle = '#d8382a';
+  mctx.beginPath();
+  for (const z of zombies) if (!z.dead) mctx.rect(mx(z.x) - 2, mz(z.z) - 2, 4, 4);
+  mctx.fill();
   // player arrow
   const f = fwdVec(player.yaw);
   const px = mx(player.pos.x), pz = mz(player.pos.z);
@@ -3017,7 +3117,8 @@ function animate() {
     updatePlayer(dt);
     updatePunch(dt);
     updateSwarms(dt);
-    for (const z of zombies) updateZombie(z, dt);
+    rebuildSepGrid();
+    for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
     checkWaveClear(dt);
     updateHUD();
   } else if (mode === 'dead') {
@@ -3075,7 +3176,7 @@ window.__zpf = {
   setMode: (m) => { mode = m; },
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, surfaceSoftnessAt, tryFireGrapple, releaseGrapple,
   invincible: () => PLAYER_INVINCIBLE,
-  triggerSwarm: (n = 100) => { const r = triggerDebugSwarm(n); return { created: r.created, swarmId: r.swarm.id }; },
+  triggerSwarm: (n = 100) => { const r = triggerDebugSwarm(n); return { created: r.created, swarmId: r.swarm.id, total: r.total }; },
   swarmInfo: () => swarms.map(sw => ({
     id: sw.id, debug: sw.debug, state: sw.state, stateT: +sw.stateT.toFixed(2),
     alive: sw.zombies.filter(z => !z.dead).length,

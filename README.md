@@ -318,9 +318,13 @@ chimneys, torches, trees or scenery left in the test area.
   (if any member hears/sees/is hit, the whole group reacts) and one Dijkstra
   flow field computed over a cached 1 m obstacle grid covering the map bounds.
   Members steer by bilinearly sampling the shared flow direction, with local
-  separation and collision; no per-zombie A*/pathfinder. The **Swarm 100**
-  debug button or `H` clears the field and triggers a 100-zombie aggressive
-  swarm for testing.
+  separation and collision; no per-zombie A*/pathfinder. The **Swarm +100**
+  debug button or `H` is additive: each press adds another 100-zombie
+  aggressive swarm on top of the current horde for stress testing. Separation
+  uses a per-frame spatial hash (not all-pairs) and swarms chasing the same
+  target share a cached flow field, so stacked waves stay fast. Zombies have
+  broader collision/separation radii and larger sprites, spreading out into an
+  imposing crowd instead of collapsing into one blob.
 - **Zombie sprites & behavior** — live zombies use a baked 3D Quaternius CC0
   zombie model (Poly Pizza) rendered into a 24-view directional sprite atlas:
   8 low-angle directions + 8 high-angle directions + 8 overhead directions,
