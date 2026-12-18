@@ -1840,6 +1840,7 @@ function syncZombieBatches() {
   camera.updateMatrixWorld();
   const cam = camera.position;
   _zCamFwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  const steepTopDown = _zCamFwd.y < -0.75;
   const cullR2 = ((scene.fog?.far ?? 120) + 4) ** 2;
   const vis = _zVisible;
   vis.length = 0;
@@ -1883,9 +1884,13 @@ function syncZombieBatches() {
       color = z.renderFlash ? zombieFlashColor : zombieTints[vi];
     }
     const shift = (0.5 - centerY) * sy;
+    // Overhead/top-down billboards lie flat in the XZ plane; lift them a few
+    // centimetres to avoid z-fighting with the ground plane.
+    const flatTopDown = steepTopDown || (z.renderKind !== 'corpse' && z.renderBand === 'overhead');
+    const lift = flatTopDown ? 0.14 : 0;
     _zDummy.position.set(
       z.x + _zCamUp.x * shift,
-      z.renderY + _zCamUp.y * shift,
+      z.renderY + lift + _zCamUp.y * shift,
       z.z + _zCamUp.z * shift,
     );
     _zDummy.quaternion.copy(camera.quaternion);
@@ -3476,21 +3481,29 @@ function updateZombieSprite(z, anim, frame, dt, realSpeed) {
   const elev = Math.atan2(_zv.y, horiz) * 180 / Math.PI;
   const prev = z.viewBand || 'low';
   let band = prev;
-  if (prev === 'low') band = elev > 70 ? 'overhead' : (elev > 25 ? 'high' : 'low');
-  else if (prev === 'high') band = elev > 72 ? 'overhead' : (elev < 20 ? 'low' : 'high');
-  else band = elev < 62 ? (elev > 25 ? 'high' : 'low') : 'overhead';
+  if (TEST_MODE) {
+    // Top-down observation camera: always use the baked top-down sprites so
+    // zombies never pop/flash between side-view and overhead bands.
+    band = 'overhead';
+  } else {
+    if (prev === 'low') band = elev > 68 ? 'overhead' : (elev > 25 ? 'high' : 'low');
+    else if (prev === 'high') band = elev > 72 ? 'overhead' : (elev < 20 ? 'low' : 'high');
+    else band = elev < 60 ? (elev > 25 ? 'high' : 'low') : 'overhead';
+  }
   z.viewBand = band;
 
-  // Reference direction on the ground pointing from zombie toward the camera.
-  // For a camera directly overhead, use the direction of screen-down projected
-  // onto the ground so overhead sprites stay aligned with the camera yaw.
+  // Side-view bands are camera-facing billboards oriented relative to the
+  // horizontal bearing toward the camera. Top-down sprites are baked straight
+  // down, so they must instead align with the camera's screen-down axis —
+  // otherwise their yaw (and visible pose) spins/flickers as they move.
   let refX = 0, refZ = 1;
-  if (horiz > 0.14) {
-    refX = _zv.x / horiz; refZ = _zv.z / horiz;
-  } else {
+  if (band === 'overhead' || horiz <= 0.14) {
     _cup.set(0, 1, 0).applyQuaternion(camera.quaternion);
     const ul = Math.hypot(_cup.x, _cup.z);
     if (ul > 0.05) { refX = -_cup.x / ul; refZ = -_cup.z / ul; }
+    else if (horiz > 0.14) { refX = _zv.x / horiz; refZ = _zv.z / horiz; }
+  } else {
+    refX = _zv.x / horiz; refZ = _zv.z / horiz;
   }
   const rel = angleDiff(z.face, Math.atan2(refX, refZ));
   let dir = Math.round(rel / (Math.PI / 4));

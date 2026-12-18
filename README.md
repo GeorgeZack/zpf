@@ -90,6 +90,10 @@ market-town map**, ignoring `?map=` and saved drafts):
   scripting/skipping time in tests.
 - Top-down camera is independent of the bait and stays fixed; the sun/shadow
   frustum also stays centred on the map.
+- The test camera renders zombies with the baked **top-down overhead sprite
+  band** (all 8 yaw views) aligned to screen axes. Top-down billboards are
+  lifted ~0.14 units above the ground to prevent z-fighting with the ground
+  mesh, so sprites no longer flash in/out or pop between side/top bands.
 
 ## Level editor
 
