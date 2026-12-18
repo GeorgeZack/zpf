@@ -339,9 +339,35 @@ export async function makeZombieMaterials() {
   const cellTextures = new Map();
   const materials = new Map();
   const fallbackMats = new Map();
-  const corpseMats = PALETTES.map((pal, vi) => new THREE.SpriteMaterial({
-    map: toSpriteTexture(drawCorpse(pal, 500 + vi)), transparent: true, alphaTest: 0.06,
+  const corpseCanvases = PALETTES.map((pal, vi) => drawCorpse(pal, 500 + vi));
+  const corpseMats = corpseCanvases.map((c) => new THREE.SpriteMaterial({
+    map: toSpriteTexture(c), transparent: true, alphaTest: 0.06,
   }));
+
+  // Full-atlas texture + packed corpse strip for the instanced zombie renderer
+  // (one draw call for any number of live zombies, one for all corpses).
+  let atlasTexture = null, corpseAtlasTexture = null;
+  if (img) {
+    atlasTexture = new THREE.Texture(img);
+    atlasTexture.colorSpace = THREE.SRGBColorSpace;
+    atlasTexture.minFilter = THREE.LinearFilter;
+    atlasTexture.magFilter = THREE.LinearFilter;
+    atlasTexture.generateMipmaps = false;
+    atlasTexture.anisotropy = 4;
+    atlasTexture.needsUpdate = true;
+  }
+  {
+    const cw = 256, ch = 128;
+    const ca = makeCanvas(cw * PALETTES.length, ch);
+    const cx = ca.getContext('2d');
+    corpseCanvases.forEach((c, vi) => cx.drawImage(c, vi * cw, 0));
+    corpseAtlasTexture = new THREE.CanvasTexture(ca);
+    corpseAtlasTexture.colorSpace = THREE.SRGBColorSpace;
+    corpseAtlasTexture.minFilter = THREE.LinearFilter;
+    corpseAtlasTexture.magFilter = THREE.LinearFilter;
+    corpseAtlasTexture.generateMipmaps = false;
+    corpseAtlasTexture.needsUpdate = true;
+  }
 
   function getCellTexture(row, col) {
     const key = row * 24 + col;
@@ -406,7 +432,10 @@ export async function makeZombieMaterials() {
     return corpseMats[vi];
   }
 
-  return { usesAtlas: !!img, meta: ZOMBIE_ATLAS, material, corpse };
+  return {
+    usesAtlas: !!img, meta: ZOMBIE_ATLAS, material, corpse,
+    atlasTexture, corpseAtlasTexture, corpseCellW: 256, corpseCellH: 128,
+  };
 }
 
 export function flameTextures() {

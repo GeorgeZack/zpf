@@ -558,24 +558,85 @@ const FALL_DAMAGE_PER_SPEED = 4.5; // HP per m/s above the safe landing speed
 // ---------------------------------------------------------------- collision helpers
 const { colliders, circles, bounds } = world;
 
+// Static spatial hash for colliders/circles/roof profiles. Rebuilt lazily once
+// after the map is built; queries only touch nearby cells instead of scanning
+// the whole town for every zombie (critical with 1000+ zombies).
+const NAV_CELL = 4.0;
+const NAV_PAD = 0.6; // >= largest moving radius (zombie 0.46) + margin
+let navGrid = null;
+function ensureNavGrid() {
+  if (navGrid) return navGrid;
+  const cell = NAV_CELL;
+  const minX = bounds.minX, minZ = bounds.minZ;
+  const cols = Math.max(1, Math.ceil((bounds.maxX - minX) / cell));
+  const rows = Math.max(1, Math.ceil((bounds.maxZ - minZ) / cell));
+  const rectCells = new Array(cols * rows);
+  const circleCells = new Array(cols * rows);
+  const profileCells = new Array(cols * rows);
+  const insert = (cells, x0, x1, z0, z1, item) => {
+    let ix0 = Math.floor((x0 - minX) / cell), ix1 = Math.floor((x1 - minX) / cell);
+    let iz0 = Math.floor((z0 - minZ) / cell), iz1 = Math.floor((z1 - minZ) / cell);
+    if (ix1 < 0 || iz1 < 0 || ix0 >= cols || iz0 >= rows) return;
+    if (ix0 < 0) ix0 = 0; if (iz0 < 0) iz0 = 0;
+    if (ix1 >= cols) ix1 = cols - 1; if (iz1 >= rows) iz1 = rows - 1;
+    for (let iz = iz0; iz <= iz1; iz++) {
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = iz * cols + ix;
+        (cells[idx] || (cells[idx] = [])).push(item);
+      }
+    }
+  };
+  for (const c of colliders) {
+    insert(rectCells, c.minX - NAV_PAD, c.maxX + NAV_PAD, c.minZ - NAV_PAD, c.maxZ + NAV_PAD, c);
+  }
+  for (const c of circles) {
+    insert(circleCells, c.x - c.r - NAV_PAD, c.x + c.r + NAV_PAD, c.z - c.r - NAV_PAD, c.z + c.r + NAV_PAD, c);
+  }
+  for (const pr of world.buildingProfiles) {
+    const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
+    const ry = pr.ry || 0;
+    const co = Math.cos(ry), si = Math.sin(ry);
+    const ex = Math.abs(co) * hw + Math.abs(si) * hd;
+    const ez = Math.abs(si) * hw + Math.abs(co) * hd;
+    insert(profileCells, pr.x - ex, pr.x + ex, pr.z - ez, pr.z + ez, pr);
+  }
+  navGrid = { cell, cols, rows, minX, minZ, rectCells, circleCells, profileCells };
+  return navGrid;
+}
+function navCellIndex(g, x, z) {
+  const ix = Math.floor((x - g.minX) / g.cell);
+  const iz = Math.floor((z - g.minZ) / g.cell);
+  if (ix < 0 || iz < 0 || ix >= g.cols || iz >= g.rows) return -1;
+  return iz * g.cols + ix;
+}
+
 function collideMove(pos, radius, dx, dz) {
   if (dx === 0 && dz === 0) return;
   pos.x += dx; pos.z += dz;
+  const g = ensureNavGrid();
   for (let pass = 0; pass < 2; pass++) {
-    for (const c of colliders) {
-      if ((c.minY || 0) > 1.5) continue; // overhead lintel — ground traffic passes under
-      if (pos.x < c.minX - radius || pos.x > c.maxX + radius || pos.z < c.minZ - radius || pos.z > c.maxZ + radius) continue;
-      const push = colliderCirclePush(c, pos.x, pos.z, radius);
-      if (push) { pos.x += push.nx * push.pen; pos.z += push.nz * push.pen; }
+    const ci = navCellIndex(g, pos.x, pos.z);
+    const rects = ci >= 0 ? g.rectCells[ci] : colliders;
+    if (rects) {
+      for (const c of rects) {
+        if ((c.minY || 0) > 1.5) continue; // overhead lintel — ground traffic passes under
+        if (pos.x < c.minX - radius || pos.x > c.maxX + radius || pos.z < c.minZ - radius || pos.z > c.maxZ + radius) continue;
+        const push = colliderCirclePush(c, pos.x, pos.z, radius);
+        if (push) { pos.x += push.nx * push.pen; pos.z += push.nz * push.pen; }
+      }
     }
   }
-  for (const c of circles) {
-    const ddx = pos.x - c.x, ddz = pos.z - c.z;
-    const rr = radius + c.r;
-    const d2 = ddx * ddx + ddz * ddz;
-    if (d2 < rr * rr && d2 > 1e-6) {
-      const d = Math.sqrt(d2), push = (rr - d) / d;
-      pos.x += ddx * push; pos.z += ddz * push;
+  const ci2 = navCellIndex(g, pos.x, pos.z);
+  const circs = ci2 >= 0 ? g.circleCells[ci2] : circles;
+  if (circs) {
+    for (const c of circs) {
+      const ddx = pos.x - c.x, ddz = pos.z - c.z;
+      const rr = radius + c.r;
+      const d2 = ddx * ddx + ddz * ddz;
+      if (d2 < rr * rr && d2 > 1e-6) {
+        const d = Math.sqrt(d2), push = (rr - d) / d;
+        pos.x += ddx * push; pos.z += ddz * push;
+      }
     }
   }
   pos.x = Math.max(bounds.minX, Math.min(bounds.maxX, pos.x));
@@ -594,25 +655,36 @@ function groundHeightAt(x, z, feetY = Infinity) {
   // Walkable roof slopes cover the full roof footprint including the overhang;
   // only surfaces at/below your feet (+ a small step) count, so the eave
   // overhead never snaps a grounded player up onto the roof.
-  for (const pr of world.buildingProfiles) {
-    const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
-    const { lx, lz } = roofLocalPoint(pr, x, z);
-    if (Math.abs(lx) < hw && Math.abs(lz) < hd) {
-      const t = Math.max(0, 1 - Math.abs(lz) / hd);
-      const roofY = pr.wallH + pr.roofH * t;
-      // A hollow building's roof is a ceiling from inside: never consider it
-      // as a floor to snap up onto unless the player is already on/above it.
-      if (pr.hollow && Math.abs(lx) < pr.w / 2 && Math.abs(lz) < pr.d / 2 && feetY < roofY - 0.25) continue;
-      consider(roofY);
+  const nav = ensureNavGrid();
+  const ci = navCellIndex(nav, x, z);
+  const profiles = ci >= 0 ? nav.profileCells[ci] : world.buildingProfiles;
+  if (profiles) {
+    for (const pr of profiles) {
+      const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
+      const { lx, lz } = roofLocalPoint(pr, x, z);
+      if (Math.abs(lx) < hw && Math.abs(lz) < hd) {
+        const t = Math.max(0, 1 - Math.abs(lz) / hd);
+        const roofY = pr.wallH + pr.roofH * t;
+        // A hollow building's roof is a ceiling from inside: never consider it
+        // as a floor to snap up onto unless the player is already on/above it.
+        if (pr.hollow && Math.abs(lx) < pr.w / 2 && Math.abs(lz) < pr.d / 2 && feetY < roofY - 0.25) continue;
+        consider(roofY);
+      }
     }
   }
-  for (const c of colliders) {
-    if (Number.isFinite(c.topY) && pointInCollider(c, x, z)) consider(c.topY);
+  const rects = ci >= 0 ? nav.rectCells[ci] : colliders;
+  if (rects) {
+    for (const c of rects) {
+      if (Number.isFinite(c.topY) && pointInCollider(c, x, z)) consider(c.topY);
+    }
   }
-  for (const c of circles) {
-    if (Number.isFinite(c.topY)) {
-      const dx = x - c.x, dz = z - c.z;
-      if (dx * dx + dz * dz < c.r * c.r) consider(c.topY);
+  const circs = ci >= 0 ? nav.circleCells[ci] : circles;
+  if (circs) {
+    for (const c of circs) {
+      if (Number.isFinite(c.topY)) {
+        const dx = x - c.x, dz = z - c.z;
+        if (dx * dx + dz * dz < c.r * c.r) consider(c.topY);
+      }
     }
   }
   return g;
@@ -634,10 +706,30 @@ function ceilingHeightAt(x, z, feetY) {
     if (under > feetY + 0.15 && under < ceil) ceil = under;
   }
   for (const c of colliders) {
-    if (!((c.minY || 0) > 0.45)) continue;
-    if (c.minY > feetY + 0.05 && c.minY < ceil && pointInCollider(c, x, z)) ceil = c.minY;
+    // Compare relative to the player's feet, not world y > 0: tunnel ceilings
+    // and support beams sit at negative world heights and were being ignored.
+    const cmin = c.minY ?? 0;
+    if (!Number.isFinite(cmin)) continue;
+    if (cmin > feetY + 0.05 && cmin < ceil && pointInCollider(c, x, z)) ceil = cmin;
   }
   return ceil;
+}
+
+// True when a climb target's top surface is buried inside another solid
+// collider (e.g. a tunnel support beam whose top pokes into the ceiling slab).
+// Such an edge has no exposed landing surface and must never be grabbable.
+function topSurfaceEmbedded(x, z, topY) {
+  for (const o of colliders) {
+    if (!Number.isFinite(o.topY)) continue;
+    const omin = o.minY ?? 0;
+    if (topY > omin + 0.03 && topY < o.topY - 0.03 && pointInCollider(o, x, z)) return true;
+  }
+  for (const o of circles) {
+    if (!Number.isFinite(o.topY) || topY > o.topY - 0.03) continue;
+    const dx = x - o.x, dz = z - o.z;
+    if (dx * dx + dz * dz < o.r * o.r) return true;
+  }
+  return false;
 }
 
 // Cushioning factor of the surface at (x,z) whose top matches targetY:
@@ -690,12 +782,16 @@ const climbTargets = [
 function collideMove3(pos, radius, dx, dz) {
   const feet = pos.y;
   const stepUp = 0.55;
+  const g = ensureNavGrid();
   const step = (mx, mz) => {
     if (mx === 0 && mz === 0) return;
     pos.x += mx; pos.z += mz;
     const candG = groundHeightAt(pos.x, pos.z, feet);
     for (let pass = 0; pass < 2; pass++) {
-      for (const c of colliders) {
+      const ci = navCellIndex(g, pos.x, pos.z);
+      const rects = ci >= 0 ? g.rectCells[ci] : colliders;
+      if (!rects) continue;
+      for (const c of rects) {
         if (pos.x < c.minX - radius || pos.x > c.maxX + radius || pos.z < c.minZ - radius || pos.z > c.maxZ + radius) continue;
         if (feet + 1.62 <= (c.minY || 0)) continue;
         const barrier = Math.max(Number.isFinite(c.topY) ? c.topY : Infinity, candG);
@@ -704,15 +800,19 @@ function collideMove3(pos, radius, dx, dz) {
         if (push) { pos.x += push.nx * push.pen; pos.z += push.nz * push.pen; }
       }
     }
-    for (const c of circles) {
-      const ddx = pos.x - c.x, ddz = pos.z - c.z;
-      const rr = radius + c.r;
-      const d2 = ddx * ddx + ddz * ddz;
-      if (d2 < rr * rr && d2 > 1e-6) {
-        const barrier = Number.isFinite(c.topY) ? c.topY : Infinity;
-        if (feet + stepUp < barrier) {
-          const d = Math.sqrt(d2), push = (rr - d) / d;
-          pos.x += ddx * push; pos.z += ddz * push;
+    const ci2 = navCellIndex(g, pos.x, pos.z);
+    const circs = ci2 >= 0 ? g.circleCells[ci2] : circles;
+    if (circs) {
+      for (const c of circs) {
+        const ddx = pos.x - c.x, ddz = pos.z - c.z;
+        const rr = radius + c.r;
+        const d2 = ddx * ddx + ddz * ddz;
+        if (d2 < rr * rr && d2 > 1e-6) {
+          const barrier = Number.isFinite(c.topY) ? c.topY : Infinity;
+          if (feet + stepUp < barrier) {
+            const d = Math.sqrt(d2), push = (rr - d) / d;
+            pos.x += ddx * push; pos.z += ddz * push;
+          }
         }
       }
     }
@@ -745,19 +845,43 @@ function segmentRectT(x1, z1, x2, z2, r) {
 }
 
 function hasLOS(x1, z1, x2, z2) {
-  for (const c of colliders) {
-    if ((c.minY || 0) >= 2) continue; // overhead lintels don't block sight at eye level
-    if (segmentColliderT(x1, z1, x2, z2, c) !== null) return false;
+  const g = ensureNavGrid();
+  const ix0 = Math.max(0, Math.floor((Math.min(x1, x2) - g.minX) / g.cell));
+  const ix1 = Math.min(g.cols - 1, Math.floor((Math.max(x1, x2) - g.minX) / g.cell));
+  const iz0 = Math.max(0, Math.floor((Math.min(z1, z2) - g.minZ) / g.cell));
+  const iz1 = Math.min(g.rows - 1, Math.floor((Math.max(z1, z2) - g.minZ) / g.cell));
+  if (ix0 > ix1 || iz0 > iz1) return true;
+  for (let iz = iz0; iz <= iz1; iz++) {
+    for (let ix = ix0; ix <= ix1; ix++) {
+      const rects = g.rectCells[iz * g.cols + ix];
+      if (!rects) continue;
+      for (const c of rects) {
+        if ((c.minY || 0) >= 2) continue; // overhead lintels don't block sight at eye level
+        if (segmentColliderT(x1, z1, x2, z2, c) !== null) return false;
+      }
+    }
   }
   return true;
 }
 
 function rayWallDist(x, z, dirX, dirZ, maxDist) {
+  const x2 = x + dirX * maxDist, z2 = z + dirZ * maxDist;
+  const g = ensureNavGrid();
+  const ix0 = Math.max(0, Math.floor((Math.min(x, x2) - g.minX) / g.cell));
+  const ix1 = Math.min(g.cols - 1, Math.floor((Math.max(x, x2) - g.minX) / g.cell));
+  const iz0 = Math.max(0, Math.floor((Math.min(z, z2) - g.minZ) / g.cell));
+  const iz1 = Math.min(g.rows - 1, Math.floor((Math.max(z, z2) - g.minZ) / g.cell));
   let best = null;
-  for (const c of colliders) {
-    if ((c.minY || 0) >= 2) continue;
-    const t = segmentColliderT(x, z, x + dirX * maxDist, z + dirZ * maxDist, c);
-    if (t !== null && (best === null || t < best)) best = t;
+  for (let iz = iz0; iz <= iz1; iz++) {
+    for (let ix = ix0; ix <= ix1; ix++) {
+      const rects = g.rectCells[iz * g.cols + ix];
+      if (!rects) continue;
+      for (const c of rects) {
+        if ((c.minY || 0) >= 2) continue;
+        const t = segmentColliderT(x, z, x2, z2, c);
+        if (t !== null && (best === null || t < best)) best = t;
+      }
+    }
   }
   return best === null ? null : best * maxDist;
 }
@@ -1008,6 +1132,9 @@ function tryGrabLedge() {
       ix = wd.x; iz = wd.z;
     }
     if (player.pos.y > c.topY + 0.35) continue;
+    // Never grab a top edge that is embedded in another solid volume — there
+    // is nowhere to land and it would teleport onto/through the blocker.
+    if (topSurfaceEmbedded(bx, bz, c.topY)) continue;
     // Elevated colliders (gate lintel, rooftop poles): only grabbable once
     // you're actually up at their level — no grabbing an overhead beam from below.
     if (c.kind === 'rect' && c.minY > 0.5 && player.pos.y < c.minY - 0.5) continue;
@@ -1506,6 +1633,127 @@ const ZOMBIE_SEP_FORCE = 1.8;
 let zombies = [];
 let swarms = [];
 let swarmSeq = 1;
+
+// ---------------------------------------------------------------- instanced zombie rendering
+// Instead of one THREE.Sprite (one draw call + scene object) per zombie, all
+// live zombies render as one camera-facing InstancedMesh sampling cells from
+// the baked zombie atlas; corpses use a second instanced mesh over a packed
+// 3-variant corpse strip. Per-instance UV cell + tint are updated each frame.
+const useZombieBatches = !!zombieMats.atlasTexture && !!zombieMats.corpseAtlasTexture;
+const zombieTints = zombieMats.meta.variantTints.map((c) => new THREE.Color(c));
+const zombieFlashColor = new THREE.Color(0xff5a4a);
+const zombieWhite = new THREE.Color(0xffffff);
+const _zDummy = new THREE.Object3D();
+const _zCamUp = new THREE.Vector3();
+
+function createBillboardBatch(map, cols, rows, cellW, cellH, capacity, name) {
+  const geometry = new THREE.PlaneGeometry(1, 1);
+  const cellAttr = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 2), 2);
+  cellAttr.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute('aCell', cellAttr);
+  const material = new THREE.MeshBasicMaterial({
+    map, transparent: true, alphaTest: 0.06, depthWrite: true,
+  });
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uAtlasSize = { value: new THREE.Vector2(cols, rows) };
+    shader.uniforms.uCellInset = { value: new THREE.Vector2(0.5 / cellW, 0.5 / cellH) };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec2 aCell;\nuniform vec2 uAtlasSize;\nuniform vec2 uCellInset;')
+      .replace('#include <uv_vertex>', `#include <uv_vertex>
+#ifdef USE_MAP
+  vec2 cellUv = mix(uCellInset, vec2(1.0) - uCellInset, uv);
+  vMapUv = vec2((aCell.x + cellUv.x) / uAtlasSize.x, 1.0 - (aCell.y + 1.0 - cellUv.y) / uAtlasSize.y);
+#endif`);
+  };
+  material.customProgramCacheKey = () => `zpf-billboard-${cols}x${rows}-${cellW}x${cellH}`;
+  const mesh = new THREE.InstancedMesh(geometry, material, capacity);
+  mesh.name = name;
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3).fill(1), 3);
+  mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  mesh.count = 0;
+  mesh.visible = false;
+  mesh.frustumCulled = false; // one draw call anyway; no giant-map bounds to update
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  scene.add(mesh);
+  return { mesh, cellAttr, capacity, cols, rows, cellW, cellH, map };
+}
+
+function growBillboardBatch(batch, needed) {
+  if (needed <= batch.capacity) return batch;
+  let cap = batch.capacity;
+  while (cap < needed) cap *= 2;
+  const next = createBillboardBatch(batch.map, batch.cols, batch.rows, batch.cellW, batch.cellH, cap, batch.mesh.name);
+  if (batch.mesh.parent) batch.mesh.parent.remove(batch.mesh);
+  batch.mesh.geometry.dispose();
+  batch.mesh.material.dispose();
+  return next;
+}
+
+let zombieBatches = useZombieBatches ? {
+  live: createBillboardBatch(zombieMats.atlasTexture, 24, 12, zombieMats.meta.cellW, zombieMats.meta.cellH, 512, 'ZombieLiveBatch'),
+  corpse: createBillboardBatch(zombieMats.corpseAtlasTexture, 3, 1, zombieMats.corpseCellW, zombieMats.corpseCellH, 256, 'ZombieCorpseBatch'),
+} : null;
+
+function finalizeBillboardBatch(batch, count) {
+  const mesh = batch.mesh;
+  mesh.count = count;
+  mesh.visible = count > 0;
+  if (count <= 0) return;
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  batch.cellAttr.needsUpdate = true;
+}
+
+function syncZombieBatches() {
+  if (!useZombieBatches || !zombieBatches) return;
+  let liveN = 0, corpseN = 0;
+  for (const z of zombies) {
+    if (z.renderKind === 'corpse') corpseN++; else liveN++;
+  }
+  zombieBatches.live = growBillboardBatch(zombieBatches.live, liveN);
+  zombieBatches.corpse = growBillboardBatch(zombieBatches.corpse, corpseN);
+  const live = zombieBatches.live, corpse = zombieBatches.corpse;
+  _zCamUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
+  const meta = zombieMats.meta;
+  const liveCells = live.cellAttr.array, corpseCells = corpse.cellAttr.array;
+  let li = 0, ci = 0;
+  for (const z of zombies) {
+    let batch, idx, cells, sx, sy, centerY, col, row, color;
+    if (z.renderKind === 'corpse') {
+      batch = corpse; idx = ci++; cells = corpseCells;
+      sx = z.renderScaleX; sy = z.renderScaleY; centerY = z.renderCenterY;
+      col = ((z.variant | 0) % 3 + 3) % 3; row = 0;
+      color = zombieWhite;
+    } else {
+      batch = live; idx = li++; cells = liveCells;
+      const animDef = meta.anims[z.renderAnim] || meta.anims.idle;
+      const f = (((z.renderFrame | 0) % animDef.count) + animDef.count) % animDef.count;
+      col = (meta.bands[z.renderBand] ?? 0) + (((z.renderDir | 0) & 7));
+      row = animDef.start + f;
+      sx = z.renderScaleX; sy = z.renderScaleY; centerY = z.renderCenterY;
+      const vi = ((z.variant | 0) % zombieTints.length + zombieTints.length) % zombieTints.length;
+      color = z.renderFlash ? zombieFlashColor : zombieTints[vi];
+    }
+    const shift = (0.5 - centerY) * sy;
+    _zDummy.position.set(
+      z.x + _zCamUp.x * shift,
+      z.renderY + _zCamUp.y * shift,
+      z.z + _zCamUp.z * shift,
+    );
+    _zDummy.quaternion.copy(camera.quaternion);
+    _zDummy.scale.set(sx, sy, 1);
+    _zDummy.updateMatrix();
+    batch.mesh.setMatrixAt(idx, _zDummy.matrix);
+    batch.mesh.setColorAt(idx, color);
+    cells[idx * 2] = col;
+    cells[idx * 2 + 1] = row;
+  }
+  finalizeBillboardBatch(live, li);
+  finalizeBillboardBatch(corpse, ci);
+}
+
 const FLOW_CELL = 1.0;
 let flowGrid = null;
 let flowHeapI = null, flowHeapC = null;
@@ -1559,13 +1807,16 @@ function pointFree(x, z, r = 0.4) {
 function createZombie(x, z, hpVal, swarm = null) {
   const variants = zombieMats.meta.variantTints.length;
   const variant = (rand() * variants) | 0;
-  const sprite = new THREE.Sprite(zombieMats.material('idle', 0, 'low', 0, variant, false));
-  sprite.center.set(0.5, zombieMats.meta.bandGroundCenter.low);
   const gy = groundHeightAt(x, z, 1000);
   const startY = Number.isFinite(gy) ? gy : 0;
-  sprite.position.set(x, startY, z);
-  sprite.scale.set(ZOMBIE_W, ZOMBIE_H, 1);
-  scene.add(sprite);
+  let sprite = null;
+  if (!useZombieBatches) {
+    sprite = new THREE.Sprite(zombieMats.material('idle', 0, 'low', 0, variant, false));
+    sprite.center.set(0.5, zombieMats.meta.bandGroundCenter.low);
+    sprite.position.set(x, startY, z);
+    sprite.scale.set(ZOMBIE_W, ZOMBIE_H, 1);
+    scene.add(sprite);
+  }
   const zb = {
     sprite, variant,
     x, z, y: startY, homeX: x, homeZ: z,
@@ -1579,6 +1830,9 @@ function createZombie(x, z, hpVal, swarm = null) {
     intriguedSpeed: 1.05 + rand() * 0.35,
     viewBand: 'low', viewDir: 0,
     animT: rand() * 10,
+    renderKind: 'live', renderAnim: 'idle', renderFrame: 0, renderBand: 'low', renderDir: 0,
+    renderFlash: false, renderY: startY, renderScaleX: ZOMBIE_W, renderScaleY: ZOMBIE_H,
+    renderCenterY: zombieMats.meta.bandGroundCenter.low,
     attackTimer: 0, attackCd: 0.7 + rand() * 1.0, attackHitDone: true,
     painT: 0, flashT: 0, groanT: 2 + rand() * 6,
     dead: false, deathT: 0, matKey: '',
@@ -2086,7 +2340,7 @@ function alertZombies(x, z, radius, opts = {}) {
 }
 
 function removeZombieSprites() {
-  for (const z of zombies) scene.remove(z.sprite);
+  for (const z of zombies) if (z.sprite) scene.remove(z.sprite);
   zombies = [];
   swarms = [];
 }
@@ -2094,7 +2348,7 @@ function removeZombieSprites() {
 function spawnWave(n, announce = true) {
   // clear old corpses from the previous wave
   zombies = zombies.filter(z => {
-    if (z.dead) { scene.remove(z.sprite); return false; }
+    if (z.dead) { if (z.sprite) scene.remove(z.sprite); return false; }
     return true;
   });
   swarms = swarms.filter(sw => sw.zombies.some(z => !z.dead && zombies.includes(z)));
@@ -2121,7 +2375,7 @@ function spawnWave(n, announce = true) {
     first.x = first.homeX = 2.3; first.z = first.homeZ = 5.0;
     const gy = groundHeightAt(first.x, first.z, 1000);
     first.y = Number.isFinite(gy) ? gy : 0;
-    first.sprite.position.set(first.x, first.y, first.z);
+    if (first.sprite) first.sprite.position.set(first.x, first.y, first.z);
     first.face = Math.atan2(player.pos.x - first.x, player.pos.z - first.z);
     first.state = waveSwarm.state;
   }
@@ -2219,10 +2473,19 @@ function updateZombieSprite(z, anim, frame, dt, realSpeed) {
   z.viewDir = dir;
 
   const flash = z.flashT > 0;
+  const bob = realSpeed > 0.2 ? Math.abs(Math.sin(z.animT * 2.1)) * 0.03 : Math.sin(elapsed * 1.5 + z.homeX) * 0.012;
+  if (useZombieBatches) {
+    z.renderKind = 'live';
+    z.renderAnim = anim; z.renderFrame = frame;
+    z.renderBand = band; z.renderDir = dir; z.renderFlash = flash;
+    z.renderY = z.y + (band === 'overhead' ? bob * 0.25 : bob);
+    z.renderScaleX = ZOMBIE_W; z.renderScaleY = ZOMBIE_H;
+    z.renderCenterY = zombieMats.meta.bandGroundCenter[band];
+    return;
+  }
   const mat = zombieMats.material(anim, frame, band, dir, z.variant, flash);
   const key = `${anim}:${frame}:${band}:${dir}:${flash ? 1 : 0}`;
   if (z.matKey !== key) { z.sprite.material = mat; z.matKey = key; }
-  const bob = realSpeed > 0.2 ? Math.abs(Math.sin(z.animT * 2.1)) * 0.03 : Math.sin(elapsed * 1.5 + z.homeX) * 0.012;
   z.sprite.center.set(0.5, zombieMats.meta.bandGroundCenter[band]);
   z.sprite.scale.set(ZOMBIE_W, ZOMBIE_H, 1);
   z.sprite.position.set(z.x, z.y + (band === 'overhead' ? bob * 0.25 : bob), z.z);
@@ -2237,16 +2500,30 @@ function updateZombie(z, dt, idx = -1) {
     const holder = { x: z.x, z: z.z };
     collideMove(holder, ZOMBIE_CORPSE_R, z.kvx * dt, z.kvz * dt);
     z.x = holder.x; z.z = holder.z;
+    z.renderFlash = false;
     if (z.deathT < 0.5) {
-      z.sprite.material = zombieMats.material('pain', 0, z.viewBand || 'low', z.viewDir || 0, z.variant, false);
-      z.sprite.center.set(0.5, zombieMats.meta.bandGroundCenter[z.viewBand || 'low']);
-      z.sprite.scale.set(ZOMBIE_W * (1 + 0.22 * p), ZOMBIE_H * (1 - 0.6 * p), 1);
+      z.renderKind = 'dying';
+      z.renderAnim = 'pain'; z.renderFrame = 0;
+      z.renderBand = z.viewBand || 'low'; z.renderDir = z.viewDir || 0;
+      z.renderScaleX = ZOMBIE_W * (1 + 0.22 * p);
+      z.renderScaleY = ZOMBIE_H * (1 - 0.6 * p);
+      z.renderCenterY = zombieMats.meta.bandGroundCenter[z.renderBand];
+      if (z.sprite) {
+        z.sprite.material = zombieMats.material('pain', 0, z.viewBand || 'low', z.viewDir || 0, z.variant, false);
+        z.sprite.center.set(0.5, zombieMats.meta.bandGroundCenter[z.viewBand || 'low']);
+        z.sprite.scale.set(ZOMBIE_W * (1 + 0.22 * p), ZOMBIE_H * (1 - 0.6 * p), 1);
+      }
     } else {
-      z.sprite.material = zombieMats.corpse(z.variant);
-      z.sprite.center.set(0.5, 0.04);
-      z.sprite.scale.set(1.5, 0.78, 1);
+      z.renderKind = 'corpse';
+      z.renderScaleX = 1.5; z.renderScaleY = 0.78; z.renderCenterY = 0.04;
+      if (z.sprite) {
+        z.sprite.material = zombieMats.corpse(z.variant);
+        z.sprite.center.set(0.5, 0.04);
+        z.sprite.scale.set(1.5, 0.78, 1);
+      }
     }
-    z.sprite.position.set(z.x, z.y || 0, z.z);
+    z.renderY = z.y || 0;
+    if (z.sprite) z.sprite.position.set(z.x, z.renderY, z.z);
     return;
   }
 
@@ -3222,6 +3499,7 @@ function animate() {
   updateFlagsVisual(dt);
   updatePlayerRig();
   updateParticles(dt);
+  syncZombieBatches();
 
   // Sky dome follows the camera; key light + shadow frustum follow the player.
   skyAnchor.position.set(camera.position.x, 0, camera.position.z);

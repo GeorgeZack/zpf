@@ -318,11 +318,15 @@ chimneys, torches, trees or scenery left in the test area.
   by spatial chunk/material at startup (`js/batch.js`), splitting multi-material
   roofs into the same batches; animated flag cloth and editor picking stay
   live. Shared solid-colour materials are cached per catalog build. On the
-  176 × 158 m market town this cuts draw calls from ~3,700 to ~400–550, with a
+  176 × 158 m market town this cuts draw calls from ~3,700 to ~360–400, with a
   capped device pixel ratio (1.5 desktop / 1.25 touch) and cheaper shadow
-  filtering. The large map's tunnel ceilings also block ledge grabs, so
-  jumping inside a tunnel can no longer mantle through the roof onto a
-  building ledge above ground.
+  filtering. Static collision/circle/roof queries use a 4 m spatial hash
+  instead of scanning the whole town per zombie. The large map's tunnel
+  ceilings and support beams count for head clearance and block ledge grabs
+  at negative elevations too; climb edges whose top surface is embedded inside
+  another solid collider (e.g. a support beam poking into the ceiling slab)
+  are rejected outright, so jumping under tunnel supports can no longer
+  mantle onto a surface building ledge.
 - **Zombie swarms + flow fields** — zombies are grouped into swarm entities
   that share one state machine (idle/intrigued/aggressive), one alert trigger
   (if any member hears/sees/is hit, the whole group reacts) and one Dijkstra
@@ -334,7 +338,12 @@ chimneys, torches, trees or scenery left in the test area.
   uses a per-frame spatial hash (not all-pairs) and swarms chasing the same
   target share a cached flow field, so stacked waves stay fast. Zombies have
   broader collision/separation radii and larger sprites, spreading out into an
-  imposing crowd instead of collapsing into one blob.
+  imposing crowd instead of collapsing into one blob. **Instanced zombie
+  rendering**: all live/dying zombies render in ONE camera-facing
+  `InstancedMesh` sampling the single zombie atlas texture (per-instance UV
+  cell + tint/flash), and all corpses render in a second `InstancedMesh` over a
+  packed 3-variant corpse strip. 1,000 zombies therefore add only ~3 draw calls
+  instead of ~1,000 sprite draw calls.
 - **Zombie sprites & behavior** — live zombies use a baked 3D Quaternius CC0
   zombie model (Poly Pizza) rendered into a 24-view directional sprite atlas:
   8 low-angle directions + 8 high-angle directions + 8 overhead directions,
@@ -346,7 +355,8 @@ chimneys, torches, trees or scenery left in the test area.
   line-of-sight based; movement, punches, kicks and hard landings make noise
   that draws nearby idle zombies. Sprites pick low/high/overhead bands and one
   of 8 facing views from the camera's relative direction, so rooftop views look
-  down on the actual top-down pose. Killing still uses the old corpse sprite.
+  down on the actual top-down pose. Killing still uses the old corpse art
+  (batched into the corpse instancing strip).
 - **Fists and kick** — procedural sprite viewmodel punches plus kick with big
   knockback, blood/dust particles, hitmarkers, heal-on-kill.
 - **Waves** — clear the targets and a slightly larger group shambles in.
