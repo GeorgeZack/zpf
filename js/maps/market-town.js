@@ -39,6 +39,7 @@ function flatTerrain(minX, maxX, minZ, maxZ, cell = 1) {
 
 export const MARKET_TOWN = {
   name: 'Market town of Highcross',
+  revision: 2,
 
   bounds: { minX: -88, maxX: 88, minZ: -78, maxZ: 80 },
   playerSpawn: { x: 0, z: 41.5, yaw: 0 },

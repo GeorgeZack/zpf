@@ -36,7 +36,8 @@ export function buildVillage(scene, opts = {}) {
   const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
   const mapKey = opts.mapKey ?? (params ? params.get('map') : null);
   const ignoreDraft = !!opts.ignoreDraft || (params ? params.get('source') === '1' : false);
-  const map = opts.map || getMap(mapKey, { ignoreDraft });
+  const preferDraft = !!opts.preferDraft || (params ? params.get('draft') === '1' : false);
+  const map = opts.map || getMap(mapKey, { ignoreDraft, preferDraft });
   const mapId = opts.mapId || Object.keys(MAPS).find((k) => MAPS[k] === map) || 'village';
   const rand = mulberry32(2026);
   const colliders = [];        // OBBs: {cx,cz,hw,hd,cos,sin,ry,minX..maxX,minZ..maxZ (broadphase),topY,minY}

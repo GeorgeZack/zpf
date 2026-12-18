@@ -15,6 +15,7 @@ import { MARKET_TOWN } from './maps/market-town.js';
 
 const VILLAGE = {
   name: 'Zombie Power Fantasy village',
+  revision: 1,
 
   bounds: { minX: -30, maxX: 30, minZ: -24, maxZ: 34 },
   playerSpawn: { x: 0, z: 9.8, yaw: 0 },
@@ -183,11 +184,17 @@ export function getMap(name, opts = {}) {
   if (!name) name = 'village';
   const key = normalizeMapId(name);
   const canonical = resolveBuiltinMapId(key) || key;
+  const builtin = MAPS[canonical];
+  // Custom maps have no built-in source, so their draft is always the map.
   if (!opts.ignoreDraft) {
     const draft = loadDraftMap(canonical);
-    if (draft) return draft;
+    if (draft) {
+      if (!builtin) return draft;
+      // Built-in maps ignore stale drafts saved against an older source
+      // revision, unless the caller explicitly asks for the draft (?draft=1).
+      if (opts.preferDraft || draft._baseRevision === builtin.revision) return draft;
+    }
   }
-  const builtin = MAPS[canonical];
   if (builtin) return builtin;
   return VILLAGE;
 }
