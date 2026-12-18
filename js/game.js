@@ -1096,7 +1096,9 @@ function tryGrabLedge() {
   if (Number.isFinite(ceilingHeightAt(player.pos.x, player.pos.z, player.pos.y))) return false;
   let best = null;
   for (const c of climbTargets) {
-    if (c === hangCooldownRect) continue;
+    // Cooldowns are time-based (climbCooldown / hangCooldownT checked above).
+    // Never permanently blacklist the last target — walls/poles must stay
+    // climbable on later attempts after dropping or falling.
     let bx, bz, dist, ix, iz;
     if (c.kind === 'eave') {
       // Grab the overhanging eave lip from below/outside when it's within reach.
