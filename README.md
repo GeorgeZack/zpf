@@ -155,10 +155,11 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
 | Hold right-click / `G` | grappling hook (reel in, swing, release to fly) |
 | Click / `F` / `E` | punch / kick |
 | `Shift` | sprint |
+| `C` | hold to sneak — quiet crouch-walk, softer landings, lower camera |
 | `M` / `R` / `Esc` | minimap / reset / pause |
 | `B` | toggle collision wireframes (debug) |
 | `T` | toggle third-person debug camera (`Esc`-friendly; wheel zooms) |
-| `F1` | toggle the live debug stats overlay (FPS, frame ms, draw calls, memory, batches, zombies/swarms, player motion, wave/HP, map) |
+| `F1` | toggle the live debug stats overlay (FPS, frame ms, draw calls, memory, batches, zombies/swarms, player motion/stealth/noise, wave/HP, map) |
 
 **Traversal — purple means usable.** Jump into a purple-marked surface heading
 toward it to catch it; running or falling past never snags you.
@@ -192,8 +193,8 @@ toward it to catch it; running or falling past never snags you.
 
 **Touch devices** (auto-detected): tap anywhere on the left half of the screen
 to place the floating movement stick under your thumb (full tilt = sprint); drag
-the right side to look. `JUMP` / `HOOK` / `PUNCH` buttons and a pause button sit
-on the right.
+the right side to look. `SNEAK` / `JUMP` / `HOOK` / `PUNCH` buttons and a pause
+button sit on the right. Hold `SNEAK` for quiet footsteps and softer landings.
 Climbing is initiated by `JUMP`: stick into a purple surface and tap `JUMP` to
 grab. On a ledge, a neutral stick climbs, sideways shimmies, down drops and
 `JUMP` leaps. Tightropes: push onto a rope from a roof endpoint to walk it;
@@ -219,7 +220,8 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   zombies, active/aggressive/flow-ready swarms, player position + speed,
   motion state (`grounded`, `airborne`, `hanging`, `climbing`, `wall-run`,
   `rope-hang`, `flag-swing`, `grapple`, `tightrope`), velocity/yaw/pitch,
-  mode/invincible/wave/HP/kills and map/viewport size. The overlay is purely
+  stealth/sneak/noise/crouch, mode/invincible/wave/HP/kills and map/viewport
+  size. The overlay is purely
   observational (`pointer-events: none`) and F1 is suppressed from browser help.
 - **From the console** (`window.__zpf`):
   - `setCollisionDebug(true)`, `toggleCollisionDebug()`
@@ -227,7 +229,7 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   - `setDebugInfo(true)`, `toggleDebugInfo()`
   - `debugState()`, `physics()`, `catalog`, `instances`, `ropes`, `flags`
   - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
-  - `perf()`, `invincible()`
+  - `perf()`, `invincible()`, `stealth()`
 
 ## Catalog & hand-authored map
 
@@ -331,8 +333,13 @@ chimneys, torches, trees or scenery left in the test area.
   that share one state machine (idle/intrigued/aggressive), one alert trigger
   (if any member hears/sees/is hit, the whole group reacts) and one Dijkstra
   flow field computed over a cached 1 m obstacle grid covering the map bounds.
-  Members steer by bilinearly sampling the shared flow direction, with local
-  separation and collision; no per-zombie A*/pathfinder. The **Swarm +100**
+  Members steer by the smooth bilinear gradient of the shared distance field
+  (curving around barriers instead of jittering on discrete directions), with
+  local separation and collision; no per-zombie A*/pathfinder. Goal cells and
+  cached fields are shared, and when the player stands on a roof or inside a
+  blocked footprint the goal cell uses hysteresis so it stays on one side of
+  the building/barrel instead of flipping and sending the horde back and
+  forth. The **Swarm +100**
   debug button or `H` is additive: each press adds another 100-zombie
   aggressive swarm on top of the current horde for stress testing. Separation
   uses a per-frame spatial hash (not all-pairs) and swarms chasing the same
@@ -350,6 +357,15 @@ chimneys, torches, trees or scenery left in the test area.
   player is more than 6.5 m above their reach. Zombies that lose interest
   scatter outward and keep slowly wandering when idle rather than freezing in
   a star-shaped clump, and separation keeps them spread out.
+- **Stealth, sound & zombie interest** — hold `C` (or `SNEAK` on touch) to
+  crouch-walk: movement drops to ~1.55 m/s, the camera lowers, and footsteps
+  shrink to a ~0.7 m noise radius (walking ~3.2 m, sprinting ~6.8 m). Landing
+  thuds are 55% quieter while sneaking; punches (~7 m) and kicks (~9 m) stay
+  loud. The bottom-left HUD shows a live **SOUND** meter (`QUIET` / `SOFT` /
+  `LOUD` / `DEAFENING` / `SNEAKING`) plus a **ZOMBIE INTEREST** meter
+  (`UNAWARE` / `STIRRING` / `CURIOUS` / `HUNTING`) tracking nearby alerted,
+  intrigued and aggressive swarms. Noise events alert idle zombies within
+  their radius, so sneaking past or behind cover keeps the horde unaware.
 - **Zombie sprites & behavior** — live zombies use a baked 3D Quaternius CC0
   zombie model (Poly Pizza) rendered into a 24-view directional sprite atlas:
   8 low-angle directions + 8 high-angle directions + 8 overhead directions,

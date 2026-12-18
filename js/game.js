@@ -483,11 +483,13 @@ const overlay = $('overlay'), overlayTitle = $('overlayTitle'), overlayText = $(
 const minimapCanvas = $('minimap');
 const mctx = minimapCanvas.getContext('2d');
 const debugPanel = $('debugPanel'), debugText = $('debugText');
+const soundFill = $('soundFill'), soundState = $('soundState');
+const interestFill = $('interestFill'), interestState = $('interestState');
 
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Tap left side</b> place the movement stick under your thumb; drag to move (full tilt = sprint)</span><span><b>Drag right side</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at purple walls, stalls, poles &amp; eave overhang lips</b> grab &amp; climb · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>Tightropes</b> walk onto a rope from either roof endpoint to balance across · hit it mid-span to hang slowly beneath</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Tap left side</b> place the movement stick under your thumb; drag to move (full tilt = sprint)</span><span><b>Drag right side</b> look</span><span><b>SNEAK</b> hold for quiet footsteps and softer landings</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at purple walls, stalls, poles &amp; eave overhang lips</b> grab &amp; climb · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>Tightropes</b> walk onto a rope from either roof endpoint to balance across · hit it mid-span to hang slowly beneath</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
 }
 
 // ---------------------------------------------------------------- game state
@@ -504,6 +506,14 @@ let minimapOn = true;
 // F1 debug overlay (hidden by default; cheap counters only accumulate while on).
 let debugInfoOn = false;
 let dbgFrames = 0, dbgTime = 0, dbgFps = 0, dbgMs = 0;
+// Stealth: hold C/Ctrl (or the SNEAK touch button) to crouch-walk quietly.
+const SNEAK_SPEED = 1.55;
+const NOISE_GAUGE_RADIUS = 11;
+let touchSneak = false;
+let moveSneak = false, moveSprint = false;
+let crouchBlend = 0;
+let soundPulse = 0, soundLevel = 0;
+let lastSoundPct = -1, lastSoundTxt = '', lastInterestPct = -1, lastInterestTxt = '';
 
 const player = {
   pos: new THREE.Vector3(world.playerSpawn.x, 0, world.playerSpawn.z), // pos.y = feet height
@@ -1865,6 +1875,7 @@ function createSwarm(opts = {}) {
     lastSeenX: player.pos.x, lastSeenZ: player.pos.z,
     flowDist: null, flowDirX: null, flowDirZ: null,
     flowCols: 0, flowRows: 0,
+    flowGoalIx: -1, flowGoalIz: -1,
     flowTargetX: 0, flowTargetZ: 0, flowTimer: 0, flowReady: false,
   };
   swarms.push(sw);
@@ -2017,15 +2028,38 @@ function findNearestOpenCell(g, ix, iz) {
 
 function computeFlowField(sw, tx, tz) {
   const g = buildFlowGrid();
-  const { cols, rows, blocked } = g;
+  const { cols, rows, blocked, cell, minX, minZ } = g;
   const n = cols * rows;
-  const tix = Math.floor((tx - g.minX) / g.cell);
-  const tiz = Math.floor((tz - g.minZ) / g.cell);
-  const ti = findNearestOpenCell(g, tix, tiz);
-  if (ti < 0) return false;
-  // Share one Dijkstra field between swarms chasing the same target cell
-  // (stacked debug swarms all chase the player, so they reuse the same field).
-  const cacheKey = `${tix}:${tiz}`;
+  const rawIx = Math.max(0, Math.min(cols - 1, Math.floor((tx - minX) / cell)));
+  const rawIz = Math.max(0, Math.min(rows - 1, Math.floor((tz - minZ) / cell)));
+  let gix = rawIx, giz = rawIz;
+  // If the player's cell is blocked (standing on a roof/interior or beside a
+  // prop), snap the flow goal to an open cell with hysteresis. Without this
+  // the nearest open cell flips from side to side as the player crosses roof
+  // cells, making the horde reverse/reposition around buildings and barrels.
+  if (blocked[rawIz * cols + rawIx]) {
+    const nearest = findNearestOpenCell(g, rawIx, rawIz);
+    if (nearest < 0) return false;
+    let nix = nearest % cols, niz = (nearest / cols) | 0;
+    if (sw.flowGoalIx >= 0 && sw.flowGoalIx < cols && sw.flowGoalIz >= 0 && sw.flowGoalIz < rows) {
+      const oldIdx = sw.flowGoalIz * cols + sw.flowGoalIx;
+      if (!blocked[oldIdx]) {
+        const oldX = minX + (sw.flowGoalIx + 0.5) * cell;
+        const oldZ = minZ + (sw.flowGoalIz + 0.5) * cell;
+        const newX = minX + (nix + 0.5) * cell;
+        const newZ = minZ + (niz + 0.5) * cell;
+        const dOld = Math.hypot(tx - oldX, tz - oldZ);
+        const dNew = Math.hypot(tx - newX, tz - newZ);
+        if (dOld <= dNew + 1.6) { gix = sw.flowGoalIx; giz = sw.flowGoalIz; }
+        else { gix = nix; giz = niz; }
+      } else { gix = nix; giz = niz; }
+    } else { gix = nix; giz = niz; }
+  }
+  sw.flowGoalIx = gix; sw.flowGoalIz = giz;
+  const ti = giz * cols + gix;
+  // Share one Dijkstra field between swarms chasing the same goal cell
+  // (stacked debug swarms all chase the player and reuse the same field).
+  const cacheKey = `${gix}:${giz}`;
   let field = flowFieldCache.get(cacheKey);
   if (field && (field.cols !== cols || field.rows !== rows)) field = null;
   if (field) {
@@ -2134,13 +2168,59 @@ function computeFlowField(sw, tx, tz) {
   return true;
 }
 
+function flowDistBilinear(dist, fx, fz, cols, rows, blocked) {
+  const ix0 = Math.floor(fx), iz0 = Math.floor(fz);
+  const tx = fx - ix0, tz = fz - iz0;
+  let sum = 0, wsum = 0;
+  for (let dz = 0; dz < 2; dz++) {
+    const jz = iz0 + dz;
+    if (jz < 0 || jz >= rows) continue;
+    const wz = dz ? tz : 1 - tz;
+    for (let dx = 0; dx < 2; dx++) {
+      const jx = ix0 + dx;
+      if (jx < 0 || jx >= cols) continue;
+      const j = jz * cols + jx;
+      if (blocked[j]) continue;
+      const d = dist[j];
+      if (!Number.isFinite(d)) continue;
+      const w = (dx ? tx : 1 - tx) * wz;
+      sum += d * w; wsum += w;
+    }
+  }
+  return wsum > 0.05 ? sum / wsum : Infinity;
+}
+
 function sampleFlowDir(sw, x, z) {
-  if (!sw || !sw.flowDirX || !flowGrid) return null;
+  if (!sw || !sw.flowDirX || !sw.flowDist || !flowGrid) return null;
   const g = flowGrid;
   const { cell, minX, minZ, cols, rows, blocked } = g;
   const arrX = sw.flowDirX, arrZ = sw.flowDirZ;
   const fx = (x - minX) / cell - 0.5;
   const fz = (z - minZ) / cell - 0.5;
+
+  // Smooth steering: sample the gradient of the Dijkstra distance field.
+  // Discrete 8-way direction vectors can cancel near an obstacle (e.g. a
+  // barrel) and make zombies jitter/backtrack; the continuous gradient gives
+  // a clean curve around blockers.
+  const dC = flowDistBilinear(sw.flowDist, fx, fz, cols, rows, blocked);
+  if (Number.isFinite(dC)) {
+    const e = 0.45;
+    const dL = flowDistBilinear(sw.flowDist, fx - e, fz, cols, rows, blocked);
+    const dR = flowDistBilinear(sw.flowDist, fx + e, fz, cols, rows, blocked);
+    const dD = flowDistBilinear(sw.flowDist, fx, fz - e, cols, rows, blocked);
+    const dU = flowDistBilinear(sw.flowDist, fx, fz + e, cols, rows, blocked);
+    let gx = 0, gz = 0;
+    if (Number.isFinite(dL) && Number.isFinite(dR)) gx = dL - dR;
+    else if (Number.isFinite(dR)) gx = dC - dR;
+    else if (Number.isFinite(dL)) gx = dL - dC;
+    if (Number.isFinite(dD) && Number.isFinite(dU)) gz = dD - dU;
+    else if (Number.isFinite(dU)) gz = dC - dU;
+    else if (Number.isFinite(dD)) gz = dD - dC;
+    const gl = Math.hypot(gx, gz);
+    if (gl > 0.015) return { x: gx / gl, z: gz / gl };
+  }
+
+  // Fallback: bilinear 8-way direction directions near the goal/edge.
   const ix0 = Math.floor(fx), iz0 = Math.floor(fz);
   const tx = fx - ix0, tz = fz - iz0;
   let vx = 0, vz = 0, wsum = 0;
@@ -2327,6 +2407,46 @@ function triggerDebugSwarm(count = 100) {
   let total = 0;
   for (const z of zombies) if (!z.dead) total++;
   return { created, swarm, total };
+}
+
+// Player noise events feed both the HUD sound gauge and zombie alerting.
+// Radius is in metres (how far the sound carries); sneak-scaled radii stay tiny.
+function emitNoise(radius, opts = {}, x = player.pos.x, z = player.pos.z) {
+  if (!(radius > 0)) return false;
+  soundPulse = Math.min(1, Math.max(soundPulse, radius / NOISE_GAUGE_RADIUS));
+  return alertZombies(x, z, radius, opts);
+}
+
+function updateStealthHUD() {
+  if (!soundFill || !interestFill) return;
+  const pct = Math.round(Math.max(0, Math.min(1, soundLevel)) * 100);
+  let sTxt = 'QUIET';
+  if (moveSneak) sTxt = 'SNEAKING';
+  else if (pct >= 75) sTxt = 'DEAFENING';
+  else if (pct >= 45) sTxt = 'LOUD';
+  else if (pct >= 18) sTxt = 'SOFT';
+  if (pct !== lastSoundPct) { soundFill.style.width = `${pct}%`; lastSoundPct = pct; }
+  if (sTxt !== lastSoundTxt) { soundState.textContent = sTxt; lastSoundTxt = sTxt; }
+
+  let maxInterest = 0, aggro = 0, curious = 0, stirring = 0;
+  for (const sw of swarms) {
+    let alive = false;
+    for (const z of sw.zombies) if (!z.dead) { alive = true; break; }
+    if (!alive) continue;
+    if (sw.state === 'aggressive') { aggro++; maxInterest = 1; }
+    else if (sw.state === 'intrigued') {
+      curious++;
+      const v = Math.min(0.8, 0.3 + Math.min(1, sw.interest || 0) * 0.5);
+      if (v > maxInterest) maxInterest = v;
+    } else if (sw.alertT > 0) {
+      stirring++;
+      if (maxInterest < 0.2) maxInterest = 0.2;
+    }
+  }
+  const ipct = Math.round(maxInterest * 100);
+  const iTxt = aggro > 0 ? 'HUNTING' : curious > 0 ? 'CURIOUS' : stirring > 0 ? 'STIRRING' : 'UNAWARE';
+  if (ipct !== lastInterestPct) { interestFill.style.width = `${ipct}%`; lastInterestPct = ipct; }
+  if (iTxt !== lastInterestTxt) { interestState.textContent = iTxt; lastInterestTxt = iTxt; }
 }
 
 function setZombieState(z, state) {
@@ -2762,7 +2882,7 @@ function tryPunch() {
   punchCooldown = 0.3;
   punchHitDone = false;
   sfx.swing();
-  alertZombies(player.pos.x, player.pos.z, 7, { aggressive: false, duration: 3.5 });
+  emitNoise(7, { aggressive: false, duration: 3.5 });
 }
 
 function tryKick() {
@@ -2774,7 +2894,7 @@ function tryKick() {
   punchCooldown = 0.55;
   punchHitDone = false;
   sfx.swing();
-  alertZombies(player.pos.x, player.pos.z, 9, { aggressive: false, duration: 4 });
+  emitNoise(9, { aggressive: false, duration: 4 });
 }
 
 function resolvePunchHit() {
@@ -2904,6 +3024,9 @@ function readWish() {
 
 // ---------------------------------------------------------------- player update
 function updatePlayer(dt) {
+  const sneakNow = !DEMO && mode === 'playing' && (keys.has('KeyC') || touchSneak);
+  moveSneak = sneakNow;
+  moveSprint = false;
   if (DEMO) {
     player.yaw = Math.sin(elapsed * 0.32) * 0.5;
     player.pitch = Math.sin(elapsed * 0.5) * 0.035 - 0.02;
@@ -2953,8 +3076,9 @@ function updatePlayer(dt) {
     // Tightrope walking begins only on foot at an origin/end point.
     if (onGround && jumpBufT <= 0 && tryEnterTightrope()) return;
 
-    const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight') || (touchUI && touch.mag > 0.92);
-    const maxSpeed = sprint ? 5.8 : 3.7;
+    const sprint = !moveSneak && (keys.has('ShiftLeft') || keys.has('ShiftRight') || (touchUI && touch.mag > 0.92));
+    moveSprint = sprint;
+    const maxSpeed = moveSneak ? SNEAK_SPEED : (sprint ? 5.8 : 3.7);
 
     // grapple pull + reel-in
     if (grapple.active) {
@@ -3038,7 +3162,10 @@ function updatePlayer(dt) {
       // Soft tops (stall awnings, hay, tents, sacks, beds) reduce damage with
       // a surface multiplier, but hard falls always deal at least 1 damage.
       const impact = wasGround ? 0 : -player.vel.y;
-      if (!wasGround && impact > 6) alertZombies(player.pos.x, player.pos.z, 5 + impact * 0.45, { aggressive: false, duration: 4 });
+      if (!wasGround && impact > 6) {
+        const landNoise = (5 + impact * 0.45) * (moveSneak ? 0.45 : 1);
+        emitNoise(landNoise, { aggressive: false, duration: 4 });
+      }
       const softness = surfaceSoftnessAt(player.pos.x, player.pos.z, gY);
       if (!wasGround) landDip = Math.min(0.17, 0.025 + Math.max(0, impact) * 0.007);
       if (impact > FALL_SAFE_SPEED) {
@@ -3085,11 +3212,24 @@ function updatePlayer(dt) {
       const th = world.terrainHeightAt ? world.terrainHeightAt(player.pos.x, player.pos.z) : 0;
       const onTerrain = th !== null && Math.abs(player.pos.y - th) < 0.14;
       sfx.footstep(stepAlt, onTerrain ? 'grass' : (player.pos.y > 0.35 ? 'wood' : 'stone'));
+      const stepNoise = moveSneak ? 0.7 : (moveSprint ? 6.8 : 3.2);
+      emitNoise(stepNoise, { aggressive: false, duration: moveSneak ? 1.2 : 1.8 });
     }
   }
 
   shakeAmt *= Math.exp(-5.5 * dt);
   landDip *= Math.exp(-6.5 * dt);
+  soundPulse *= Math.exp(-3.5 * dt);
+  crouchBlend += ((moveSneak ? 1 : 0) - crouchBlend) * Math.min(1, dt * 10);
+  // Sound meter: slow baseline tied to ground speed/sprint/sneak + event pulses.
+  const movingGround = onGround && speed > 0.35;
+  let contNoise = 0;
+  if (movingGround) {
+    if (moveSneak) contNoise = 0.065 + Math.min(0.08, speed * 0.03);
+    else contNoise = (moveSprint ? 0.32 : 0.12) + Math.min(0.42, speed * (moveSprint ? 0.065 : 0.05));
+  }
+  const targetNoise = Math.min(1, Math.max(contNoise, soundPulse));
+  soundLevel += (targetNoise - soundLevel) * Math.min(1, dt * (targetNoise > soundLevel ? 12 : 5));
   const shX = (rand() - 0.5) * shakeAmt * 0.03;
   const shY = (rand() - 0.5) * shakeAmt * 0.045;
   const bobY = Math.sin(bobPhase * 2) * 0.045 * bobBlend + Math.sin(elapsed * 1.3) * 0.004;
@@ -3103,7 +3243,8 @@ function updatePlayer(dt) {
   if (thirdPerson) {
     updateThirdPersonCamera(dt);
   } else {
-    camera.position.set(player.pos.x, player.pos.y + 1.62 + bobY + shY - landDip, player.pos.z);
+    const eyeH = 1.62 - 0.48 * crouchBlend;
+    camera.position.set(player.pos.x, player.pos.y + eyeH + bobY + shY - landDip, player.pos.z);
     camera.rotation.set(player.pitch + shX * 0.4 + climbDip, player.yaw, roll);
   }
 
@@ -3239,6 +3380,7 @@ function renderDebugInfo() {
     row('Swarms', `${activeSwarms} active · ${aggressiveSwarms} aggressive · ${flowReadySwarms} flow-ready`),
     row('Player', `${player.pos.x.toFixed(1)}, ${player.pos.y.toFixed(2)}, ${player.pos.z.toFixed(1)} · ${spd.toFixed(2)} m/s`),
     row('Motion', `${motion} · vy ${player.vel.y.toFixed(2)} · yaw ${yawDeg.toFixed(0)}° · pitch ${pitchDeg.toFixed(0)}°`),
+    row('Stealth', `${moveSneak ? 'sneaking' : 'normal'} · noise ${Math.round(soundLevel * 100)}% · crouch ${(crouchBlend * 100).toFixed(0)}%`),
     row('Status', `${mode}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · wave ${wave} · HP ${Math.ceil(hp)} · kills ${kills}`),
     row('Map', `${world.mapName || world.mapId || 'unknown'} · ${innerWidth}×${innerHeight}`),
   ].join('\n');
@@ -3284,9 +3426,11 @@ function resetGame() {
   player.pitch = -0.02;
   punchT = 0; punchCooldown = 0; punchKick = false; shakeAmt = 0; damageFlashAmt = 0; landDip = 0;
   waveClearT = 0;
+  soundPulse = 0; soundLevel = 0; crouchBlend = 0; moveSneak = false; moveSprint = false;
   for (let i = 0; i < PMAX; i++) { particles[i].life = 0; pPos[i * 3 + 1] = -999; }
   spawnWave(1, false);
   updateHUD(true);
+  updateStealthHUD();
 }
 
 function checkWaveClear(dt) {
@@ -3401,7 +3545,7 @@ addEventListener('keyup', (e) => {
   keys.delete(e.code);
   if (e.code === 'KeyG') { grappleKey = false; releaseGrapple(); }
 });
-addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; releaseGrapple(false); });
+addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; touchSneak = false; releaseGrapple(false); });
 addEventListener('wheel', (e) => {
   if (!thirdPerson) return;
   thirdPersonDist = THREE.MathUtils.clamp(thirdPersonDist + Math.sign(e.deltaY) * 0.5, 2.2, 9);
@@ -3494,6 +3638,9 @@ bindTouchBtn('btnPunch',
 bindTouchBtn('btnGrapple',
   () => { if (mode === 'playing') tryFireGrapple(); },
   () => releaseGrapple());
+bindTouchBtn('btnSneak',
+  () => { touchSneak = true; },
+  () => { touchSneak = false; });
 bindTouchBtn('btnPause', () => {
   if (mode !== 'playing') return;
   mode = 'paused';
@@ -3530,6 +3677,7 @@ function animate() {
     for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
     checkWaveClear(dt);
     updateHUD();
+    updateStealthHUD();
   } else if (mode === 'dead') {
     // crumple to the cobbles
     camera.position.y += (0.55 - camera.position.y) * Math.min(1, dt * 3);
@@ -3592,6 +3740,7 @@ window.__zpf = {
     id: sw.id, debug: sw.debug, state: sw.state, stateT: +sw.stateT.toFixed(2),
     alive: sw.zombies.filter(z => !z.dead).length,
     flowReady: sw.flowReady, flowTarget: [sw.flowTargetX, sw.flowTargetZ],
+    flowGoal: sw.flowGoalIx >= 0 ? [sw.flowGoalIx, sw.flowGoalIz] : null,
   })),
   terrainHeightAt: (x, z) => (world.terrainHeightAt ? world.terrainHeightAt(x, z) : 0),
   rawTerrainHeightAt: (x, z) => (world.rawTerrainHeightAt ? world.rawTerrainHeightAt(x, z) : 0),
@@ -3601,6 +3750,11 @@ window.__zpf = {
   setThirdPerson, setThirdPersonDistance: (d) => { thirdPersonDist = THREE.MathUtils.clamp(d, 2.2, 9); },
   setDebugInfo, toggleDebugInfo: () => setDebugInfo(!debugInfoOn),
   debugState: () => ({ boxes: debugBoxes, thirdPerson, thirdPersonDist, info: debugInfoOn }),
+  stealth: () => ({
+    sneaking: moveSneak, sprinting: moveSprint,
+    sound: +soundLevel.toFixed(2), pulse: +soundPulse.toFixed(2),
+    crouch: +crouchBlend.toFixed(2),
+  }),
   perf: () => {
     let meshTotal = 0, frustumOff = 0, visibleMeshes = 0;
     scene.traverse((o) => {
