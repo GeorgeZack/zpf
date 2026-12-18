@@ -217,7 +217,7 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
 - **`F1`** — toggles the live debug stats overlay (hidden by default) updated
   four times a second: FPS + frame ms, render draw calls/triangles, geometry/
   texture memory and pixel ratio, static batch chunks/source meshes, live/total
-  zombies, active/aggressive/flow-ready swarms, player position + speed,
+  zombies, active/hunting/flow-ready hordes + lone-zombie count, player position + speed,
   motion state (`grounded`, `airborne`, `hanging`, `climbing`, `wall-run`,
   `rope-hang`, `flag-swing`, `grapple`, `tightrope`), velocity/yaw/pitch,
   stealth/sneak/noise/crouch, mode/invincible/wave/HP/kills and map/viewport
@@ -229,7 +229,7 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   - `setDebugInfo(true)`, `toggleDebugInfo()`
   - `debugState()`, `physics()`, `catalog`, `instances`, `ropes`, `flags`
   - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
-  - `perf()`, `invincible()`, `stealth()`
+  - `perf()`, `invincible()`, `stealth()`, `swarmInfo()`, `hordeCheck()`
 
 ## Catalog & hand-authored map
 
@@ -329,21 +329,31 @@ chimneys, torches, trees or scenery left in the test area.
   another solid collider (e.g. a support beam poking into the ceiling slab)
   are rejected outright, so jumping under tunnel supports can no longer
   mantle onto a surface building ledge.
-- **Zombie swarms + flow fields** — zombies are grouped into swarm entities
-  that share one state machine (idle/intrigued/aggressive), one alert trigger
-  (if any member hears/sees/is hit, the whole group reacts) and one Dijkstra
-  flow field computed over a cached 1 m obstacle grid covering the map bounds.
+- **Independent zombies & natural hordes + flow fields** — fresh wave zombies
+  spawn as lone individuals; each has its own sight/noise senses, interest,
+  state machine (idle/intrigued/aggressive) and tiny noise alert radius. They
+  do not all hunt together by default. **Horde formation:** when 12+ lone
+  zombies naturally bunch within a 3.2 m neighbour chain, they form a natural
+  horde that shares one consciousness: state/interest/alert trigger (if any
+  member sees/hears/is hit, the whole horde reacts), one idle roam direction,
+  and one Dijkstra flow field computed over a cached 1 m obstacle grid
+  covering the map bounds. A natural horde that drops below 12 living members
+  dissolves back into independent zombies. **Snowballing:** a horde recruits
+  any lone zombie within ~4.4 m, and two hordes whose members come within
+  ~5 m merge into one larger horde (24 + 12 → 36, etc.). The **Swarm +100**
+  debug button or `H` still injects a pre-formed 100-zombie aggressive debug
+  horde (exempt from the dozen minimum) for stress testing.
   Members steer by the smooth bilinear gradient of the shared distance field
   (curving around barriers instead of jittering on discrete directions), with
   local separation and collision; no per-zombie A*/pathfinder. Goal cells and
   cached fields are shared, and when the player stands on a roof or inside a
   blocked footprint the goal cell uses hysteresis so it stays on one side of
   the building/barrel instead of flipping and sending the horde back and
-  forth. The **Swarm +100**
-  debug button or `H` is additive: each press adds another 100-zombie
-  aggressive swarm on top of the current horde for stress testing. Separation
-  uses a per-frame spatial hash (not all-pairs) and swarms chasing the same
-  target share a cached flow field, so stacked waves stay fast. Zombies have
+  forth. Separate hordes and loners are sorted with a coarse spatial hash each
+  0.45 s for formation/recruitment/merging. Separation uses a per-frame
+  spatial hash (not all-pairs), loners chasing the same player share one solo
+  flow field, and swarms chasing the same target share a cached flow field, so
+  stacked waves stay fast. Zombies have
   broader collision/separation radii and larger sprites, spreading out into an
   imposing crowd instead of collapsing into one blob. **Instanced zombie
   rendering**: all live/dying zombies render in ONE camera-facing
@@ -364,8 +374,9 @@ chimneys, torches, trees or scenery left in the test area.
   loud. The bottom-left HUD shows a live **SOUND** meter (`QUIET` / `SOFT` /
   `LOUD` / `DEAFENING` / `SNEAKING`) plus a **ZOMBIE INTEREST** meter
   (`UNAWARE` / `STIRRING` / `CURIOUS` / `HUNTING`) tracking nearby alerted,
-  intrigued and aggressive swarms. Noise events alert idle zombies within
-  their radius, so sneaking past or behind cover keeps the horde unaware.
+  intrigued and aggressive lone zombies and hordes. Noise events alert idle
+  zombies within their radius, so sneaking past or behind cover keeps the
+  horde unaware.
 - **Zombie sprites & behavior** — live zombies use a baked 3D Quaternius CC0
   zombie model (Poly Pizza) rendered into a 24-view directional sprite atlas:
   8 low-angle directions + 8 high-angle directions + 8 overhead directions,
@@ -381,7 +392,8 @@ chimneys, torches, trees or scenery left in the test area.
   (batched into the corpse instancing strip).
 - **Fists and kick** — procedural sprite viewmodel punches plus kick with big
   knockback, blood/dust particles, hitmarkers, heal-on-kill.
-- **Waves** — clear the targets and a slightly larger group shambles in.
+- **Waves** — clear the targets and a slightly larger band of independent
+  zombies shambles in; whoever clusters together becomes a growing horde.
 - **Sound** — tiny WebAudio synth SFX, no audio files.
 
 ## Layout

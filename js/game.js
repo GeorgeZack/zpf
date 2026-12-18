@@ -1648,6 +1648,18 @@ const ZOMBIE_SEP_FORCE = 1.8;
 const ZOMBIE_GIVEUP_DIST = 42;
 const ZOMBIE_GIVEUP_HEIGHT = 6.5;
 const ZOMBIE_GIVEUP_TIME = 6.0;
+// Natural horde rules: individuals stay independent until 12+ zombies cluster
+// together. Formed hordes move with one shared mind, recruit nearby loners and
+// merge with other hordes on contact (snowballing over time).
+const HORDE_MIN = 12;
+const HORDE_FORM_LINK = 3.2;     // max gap between neighbouring solos in a cluster
+const HORDE_RECRUIT_DIST = 4.4;  // a horde absorbs lone zombies this close
+const HORDE_MERGE_DIST = 5.0;    // two hordes touching within this combine
+const HORDE_TICK = 0.45;         // seconds between organisation passes
+const HORDE_GRID_CELL = 5.5;     // spatial hash cell (> merge distance)
+const HORDE_STATE_RANK = { idle: 0, intrigued: 1, aggressive: 2 };
+let hordeTickT = 0;
+let hordeCols = 0, hordeRows = 0, hordeHead = null, hordeNext = null;
 let zombies = [];
 let swarms = [];
 let swarmSeq = 1;
@@ -1777,6 +1789,29 @@ let flowGrid = null;
 let flowHeapI = null, flowHeapC = null;
 const flowFieldCache = new Map();
 const FLOW_FIELD_CACHE_MAX = 12;
+// Lone aggressive zombies all path toward the player through this shared
+// field (not a horde; just reuse one Dijkstra field for solo movement).
+const soloFlow = {
+  flowDist: null, flowDirX: null, flowDirZ: null,
+  flowGoalIx: -1, flowGoalIz: -1,
+  flowTargetX: 0, flowTargetZ: 0, flowTimer: 0, flowReady: false,
+};
+function updateSoloFlow(dt) {
+  let need = false;
+  for (const z of zombies) {
+    if (!z.dead && !z.swarm && z.state === 'aggressive') { need = true; break; }
+  }
+  if (!need) { soloFlow.flowReady = false; return; }
+  const tx = player.pos.x, tz = player.pos.z;
+  soloFlow.flowTimer -= dt;
+  const moved = !soloFlow.flowReady || Math.hypot(tx - soloFlow.flowTargetX, tz - soloFlow.flowTargetZ) > 0.7;
+  if (!soloFlow.flowReady || (soloFlow.flowTimer <= 0 && moved)) {
+    computeFlowField(soloFlow, tx, tz);
+    soloFlow.flowTargetX = tx; soloFlow.flowTargetZ = tz;
+    soloFlow.flowTimer = 0.35; soloFlow.flowReady = true;
+  }
+}
+function stateRank(state) { return HORDE_STATE_RANK[state] ?? 0; }
 
 // Spatial hash rebuilt each frame for zombie/zombie separation. Avoids the
 // old O(N^2) all-pairs loop so stacking several 100-zombie swarms stays fast.
@@ -1843,6 +1878,7 @@ function createZombie(x, z, hpVal, swarm = null) {
     face: rand() * Math.PI * 2,
     lookTarget: rand() * Math.PI * 2, lookT: 1 + rand() * 3.5,
     state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
+    senseTimer: rand() * 0.16, sawPlayer: false, nearestDist: Infinity, nearestY: startY,
     lastSeenX: x, lastSeenZ: z,
     aggressiveSpeed: 2.45 + rand() * 0.55 + Math.min(0.45, (wave - 1) * 0.05),
     intriguedSpeed: 1.05 + rand() * 0.35,
@@ -1866,13 +1902,16 @@ function createZombie(x, z, hpVal, swarm = null) {
 
 // ---------------------------------------------------------------- swarms + flow fields
 function createSwarm(opts = {}) {
+  const roamA = rand() * Math.PI * 2;
   const sw = {
     id: swarmSeq++,
     debug: !!opts.debug,
+    natural: !!opts.natural,
     zombies: [],
     state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
     sawPlayer: false, nearestDist: Infinity, nearestY: 0, senseTimer: 0,
     lastSeenX: player.pos.x, lastSeenZ: player.pos.z,
+    roamX: Math.cos(roamA), roamZ: Math.sin(roamA), roamT: rand() * 2.6,
     flowDist: null, flowDirX: null, flowDirZ: null,
     flowCols: 0, flowRows: 0,
     flowGoalIx: -1, flowGoalIz: -1,
@@ -1880,6 +1919,12 @@ function createSwarm(opts = {}) {
   };
   swarms.push(sw);
   return sw;
+}
+
+function scatterZombieIdle(z) {
+  const a = rand() * Math.PI * 2;
+  z.wanderX = Math.cos(a); z.wanderZ = Math.sin(a);
+  z.wanderT = 1.2 + rand() * 2.8;
 }
 
 // When interest is lost, fan the crowd outward instead of leaving everyone
@@ -1926,6 +1971,7 @@ function setSwarmState(sw, state) {
     sw.alertT = 0;
     sw.loseT = 0;
     sw.flowReady = false;
+    sw.roamT = 0;
     for (const z of sw.zombies) {
       if (z.dead) continue;
       z.lookT = 1.2 + rand() * 2.8;
@@ -2262,6 +2308,14 @@ function updateSwarms(dt) {
     if (!alive) continue;
     sw.stateT += dt;
     sw.alertT = Math.max(0, sw.alertT - dt);
+    if (sw.state === 'idle') {
+      sw.roamT -= dt;
+      if (sw.roamT <= 0) {
+        sw.roamT = 2.2 + rand() * 3.2;
+        const a = rand() * Math.PI * 2;
+        sw.roamX = Math.cos(a); sw.roamZ = Math.sin(a);
+      }
+    }
     sw.senseTimer -= dt;
     if (sw.senseTimer <= 0) {
       sw.senseTimer = 0.16;
@@ -2346,6 +2400,258 @@ function updateSwarms(dt) {
       sw.flowReady = false;
     }
   }
+}
+
+// ---------------------------------------------------------------- natural hordes
+// Lone zombies are independent. When enough of them naturally bunch together
+// (12+ linked within HORDE_FORM_LINK), they form a horde with one shared mind:
+// shared state/interest, shared flow field, shared idle roam direction.
+// Hordes absorb nearby loners (recruit) and merge when two hordes meet.
+function swarmAliveCount(sw) {
+  let n = 0;
+  for (const z of sw.zombies) if (!z.dead) n++;
+  return n;
+}
+
+function rebuildHordeGrid() {
+  const cell = HORDE_GRID_CELL;
+  const b = bounds;
+  const cols = Math.max(1, Math.ceil((b.maxX - b.minX) / cell));
+  const rows = Math.max(1, Math.ceil((b.maxZ - b.minZ) / cell));
+  if (cols !== hordeCols || rows !== hordeRows || !hordeHead) {
+    hordeCols = cols; hordeRows = rows;
+    hordeHead = new Int32Array(cols * rows);
+  }
+  hordeHead.fill(-1);
+  if (!hordeNext || hordeNext.length < zombies.length) {
+    hordeNext = new Int32Array(Math.max(256, zombies.length * 2));
+  }
+  for (let i = 0; i < zombies.length; i++) {
+    const z = zombies[i];
+    if (z.dead) continue;
+    let cx = Math.floor((z.x - b.minX) / cell);
+    let cz = Math.floor((z.z - b.minZ) / cell);
+    if (cx < 0) cx = 0; else if (cx >= cols) cx = cols - 1;
+    if (cz < 0) cz = 0; else if (cz >= rows) cz = rows - 1;
+    const ci = cz * cols + cx;
+    hordeNext[i] = hordeHead[ci];
+    hordeHead[ci] = i;
+  }
+}
+function forHordeNeighbors(i, radius, cb) {
+  const z = zombies[i];
+  if (!z) return;
+  const b = bounds, cell = HORDE_GRID_CELL;
+  let cx = Math.floor((z.x - b.minX) / cell);
+  let cz = Math.floor((z.z - b.minZ) / cell);
+  if (cx < 0) cx = 0; else if (cx >= hordeCols) cx = hordeCols - 1;
+  if (cz < 0) cz = 0; else if (cz >= hordeRows) cz = hordeRows - 1;
+  const r2 = radius * radius;
+  for (let dz = -1; dz <= 1; dz++) {
+    const iz = cz + dz;
+    if (iz < 0 || iz >= hordeRows) continue;
+    for (let dx = -1; dx <= 1; dx++) {
+      const ix = cx + dx;
+      if (ix < 0 || ix >= hordeCols) continue;
+      for (let j = hordeHead[iz * hordeCols + ix]; j !== -1; j = hordeNext[j]) {
+        if (j === i) continue;
+        const o = zombies[j];
+        if (!o || o.dead) continue;
+        const ox = o.x - z.x, oz = o.z - z.z;
+        const d2 = ox * ox + oz * oz;
+        if (d2 <= r2) cb(j, o, Math.sqrt(d2));
+      }
+    }
+  }
+}
+
+function dissolveSwarm(sw) {
+  for (const z of sw.zombies) {
+    if (z.swarm === sw) z.swarm = null;
+    if (!z.dead) {
+      z.senseTimer = 0;
+      z.sawPlayer = false;
+      z.stateT = 0;
+      if (z.state === 'idle') scatterZombieIdle(z);
+    }
+  }
+  sw.zombies.length = 0;
+}
+
+function combineSwarmInto(base, other) {
+  if (!base || !other || base === other) return;
+  const best = stateRank(other.state) > stateRank(base.state) ? other.state : base.state;
+  if (stateRank(other.state) > stateRank(base.state)) {
+    base.lastSeenX = other.lastSeenX; base.lastSeenZ = other.lastSeenZ;
+  }
+  base.debug = base.debug || other.debug;
+  base.natural = base.natural && other.natural;
+  base.alertT = Math.max(base.alertT, other.alertT);
+  base.interest = Math.max(base.interest || 0, other.interest || 0);
+  for (const z of other.zombies) {
+    z.swarm = base;
+    base.zombies.push(z);
+  }
+  other.zombies.length = 0;
+  base.state = best; base.stateT = 0;
+  base.flowReady = false; base.flowTimer = 0; base.senseTimer = 0; base.sawPlayer = false;
+  if (best === 'aggressive') { base.interest = 1; base.loseT = 0; }
+  else if (best === 'intrigued') { base.interest = Math.min(0.8, Math.max(0.15, base.interest || 0)); base.loseT = 0; }
+  else { base.interest = 0; base.alertT = 0; base.loseT = 0; base.roamT = 0; }
+  for (const z of base.zombies) {
+    if (z.dead) continue;
+    z.state = best; z.stateT = 0; z.senseTimer = 0;
+    if (best === 'aggressive') { z.interest = 1; z.loseT = 0; }
+  }
+}
+
+function joinHorde(sw, z) {
+  if (!sw || !z || z.swarm === sw) return;
+  const zr = stateRank(z.state), sr = stateRank(sw.state);
+  z.swarm = sw;
+  sw.zombies.push(z);
+  z.senseTimer = 0;
+  if (zr > sr) {
+    sw.state = z.state; sw.stateT = 0;
+    sw.flowReady = false; sw.flowTimer = 0; sw.senseTimer = 0;
+    sw.lastSeenX = z.lastSeenX; sw.lastSeenZ = z.lastSeenZ;
+    sw.alertT = Math.max(sw.alertT, z.alertT);
+    sw.interest = sw.state === 'aggressive' ? 1 : Math.max(0.15, z.interest || 0);
+    if (sw.state === 'aggressive') sw.loseT = 0;
+    for (const m of sw.zombies) {
+      if (m.dead) continue;
+      m.state = sw.state; m.stateT = 0;
+    }
+  } else {
+    z.state = sw.state; z.stateT = 0;
+    if (sw.state === 'aggressive') { z.interest = 1; z.loseT = 0; z.alertT = Math.max(z.alertT, sw.alertT); }
+    else if (sw.state === 'intrigued') { z.loseT = 0; z.alertT = Math.max(z.alertT, sw.alertT); }
+  }
+}
+
+function formHordeFrom(indices) {
+  if (indices.length < HORDE_MIN) return null;
+  let bestRank = -1, bestState = 'idle', leader = null, bestAlert = 0, bestInterest = 0;
+  for (const i of indices) {
+    const z = zombies[i];
+    if (!z || z.dead) continue;
+    const r = stateRank(z.state);
+    if (r > bestRank || (r === bestRank && z.alertT > bestAlert)) {
+      bestRank = r; bestState = z.state; leader = z;
+    }
+    if (z.alertT > bestAlert) bestAlert = z.alertT;
+    if ((z.interest || 0) > bestInterest) bestInterest = z.interest || 0;
+  }
+  const sw = createSwarm({ natural: true, debug: false });
+  sw.state = bestState; sw.stateT = 0; sw.alertT = bestAlert;
+  sw.interest = bestState === 'aggressive' ? 1 : (bestState === 'intrigued' ? Math.max(0.15, Math.min(0.8, bestInterest)) : 0);
+  sw.loseT = 0; sw.roamT = 0; sw.flowReady = false; sw.flowTimer = 0; sw.senseTimer = 0;
+  if (leader) { sw.lastSeenX = leader.lastSeenX; sw.lastSeenZ = leader.lastSeenZ; }
+  for (const i of indices) {
+    const z = zombies[i];
+    if (!z || z.dead) continue;
+    z.swarm = sw; sw.zombies.push(z);
+    z.state = bestState; z.stateT = 0; z.senseTimer = 0;
+    if (bestState === 'aggressive') { z.interest = 1; z.loseT = 0; }
+  }
+  return sw;
+}
+
+function organizeHordes() {
+  // Dissolve natural hordes that have fallen below the dozen minimum.
+  const active = [];
+  const toDissolve = [];
+  for (const sw of swarms) {
+    const n = swarmAliveCount(sw);
+    if (!n) continue;
+    if (!sw.debug && sw.natural && n < HORDE_MIN) toDissolve.push(sw);
+    else active.push(sw);
+  }
+  if (toDissolve.length) {
+    for (const sw of toDissolve) dissolveSwarm(sw);
+    swarms = swarms.filter((sw) => !toDissolve.includes(sw));
+  }
+  swarms = swarms.filter((sw) => swarmAliveCount(sw) > 0);
+  rebuildHordeGrid();
+
+  // 1) Combine hordes whose members touch within HORDE_MERGE_DIST.
+  const n = active.length;
+  if (n > 1) {
+    const parent = new Int32Array(n);
+    for (let i = 0; i < n; i++) parent[i] = i;
+    const find = (x) => {
+      while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+      return x;
+    };
+    const union = (a, b) => {
+      a = find(a); b = find(b);
+      if (a !== b) parent[b] = a;
+    };
+    const swIdx = new Map();
+    active.forEach((sw, i) => swIdx.set(sw, i));
+    for (let i = 0; i < zombies.length; i++) {
+      const z = zombies[i];
+      if (!z || z.dead || !z.swarm) continue;
+      const ai = swIdx.get(z.swarm);
+      if (ai === undefined) continue;
+      forHordeNeighbors(i, HORDE_MERGE_DIST, (j, o) => {
+        if (!o.swarm) return;
+        const bi = swIdx.get(o.swarm);
+        if (bi !== undefined && bi !== ai) union(ai, bi);
+      });
+    }
+    const groups = new Map();
+    for (let i = 0; i < n; i++) {
+      const r = find(i);
+      let arr = groups.get(r);
+      if (!arr) { arr = []; groups.set(r, arr); }
+      arr.push(active[i]);
+    }
+    const mergedAway = new Set();
+    for (const arr of groups.values()) {
+      if (arr.length < 2) continue;
+      arr.sort((a, b) => swarmAliveCount(b) - swarmAliveCount(a));
+      const base = arr[0];
+      for (let k = 1; k < arr.length; k++) {
+        combineSwarmInto(base, arr[k]);
+        mergedAway.add(arr[k]);
+      }
+    }
+    if (mergedAway.size) swarms = swarms.filter((sw) => !mergedAway.has(sw));
+  }
+
+  // 2) Snowball: any horde member close to a lone zombie recruits it.
+  for (let i = 0; i < zombies.length; i++) {
+    const z = zombies[i];
+    if (!z || z.dead || z.swarm) continue;
+    let best = null, bestD = HORDE_RECRUIT_DIST;
+    forHordeNeighbors(i, HORDE_RECRUIT_DIST, (j, o, d) => {
+      if (o.swarm && d < bestD) { bestD = d; best = o.swarm; }
+    });
+    if (best) joinHorde(best, z);
+  }
+
+  // 3) Spontaneous formation: connected clusters of 12+ lone zombies.
+  const visited = new Uint8Array(zombies.length);
+  for (let i = 0; i < zombies.length; i++) {
+    const z = zombies[i];
+    if (!z || z.dead || z.swarm || visited[i]) continue;
+    visited[i] = 1;
+    const comp = [i];
+    for (let qi = 0; qi < comp.length; qi++) {
+      forHordeNeighbors(comp[qi], HORDE_FORM_LINK, (j, o) => {
+        if (!visited[j] && !o.dead && !o.swarm) { visited[j] = 1; comp.push(j); }
+      });
+    }
+    if (comp.length >= HORDE_MIN) formHordeFrom(comp);
+  }
+}
+
+function updateHordeOrganization(dt) {
+  hordeTickT -= dt;
+  if (hordeTickT > 0) return;
+  hordeTickT = HORDE_TICK;
+  organizeHordes();
 }
 
 function triggerSwarmDebugUI() {
@@ -2443,6 +2749,19 @@ function updateStealthHUD() {
       if (maxInterest < 0.2) maxInterest = 0.2;
     }
   }
+  // Lone zombies have individual interest/state too.
+  for (const z of zombies) {
+    if (z.dead || z.swarm) continue;
+    if (z.state === 'aggressive') { aggro++; maxInterest = 1; }
+    else if (z.state === 'intrigued') {
+      curious++;
+      const v = Math.min(0.8, 0.3 + Math.min(1, z.interest || 0) * 0.5);
+      if (v > maxInterest) maxInterest = v;
+    } else if (z.alertT > 0) {
+      stirring++;
+      if (maxInterest < 0.2) maxInterest = 0.2;
+    }
+  }
   const ipct = Math.round(maxInterest * 100);
   const iTxt = aggro > 0 ? 'HUNTING' : curious > 0 ? 'CURIOUS' : stirring > 0 ? 'STIRRING' : 'UNAWARE';
   if (ipct !== lastInterestPct) { interestFill.style.width = `${ipct}%`; lastInterestPct = ipct; }
@@ -2463,8 +2782,63 @@ function setZombieState(z, state) {
     z.interest = 0;
     z.alertT = 0;
     z.loseT = 0;
+    z.senseTimer = 0;
     z.lookT = 1.2 + rand() * 2.8;
     z.lookTarget = z.face + (rand() - 0.5) * 2.0;
+    scatterZombieIdle(z);
+  }
+}
+
+// Per-zombie mind for lone (non-horde) zombies: each one sees, gets curious,
+// hunts and gives up entirely on its own schedule, independent of the pack.
+function updateSoloMind(z, dt) {
+  z.senseTimer -= dt;
+  if (z.senseTimer <= 0) {
+    z.senseTimer = 0.16 + rand() * 0.05;
+    const dx = player.pos.x - z.x, dz = player.pos.z - z.z;
+    const dist = Math.hypot(dx, dz);
+    const dy = player.pos.y - z.y;
+    const vertical = dy < 7.5 && dy > -4;
+    const visRange = z.state === 'idle' ? 15 : 24;
+    let canSee = vertical && dist < visRange && hasLOS(z.x, z.z, player.pos.x, player.pos.z);
+    if (!canSee && vertical && Math.abs(dy) < 2.8) {
+      const pSpeed = Math.hypot(player.vel.x, player.vel.z);
+      if ((pSpeed > 4.3 && dist < 10.5) || (pSpeed > 0.8 && dist < 6.2)) canSee = true;
+    }
+    z.sawPlayer = canSee;
+    z.nearestDist = dist;
+    z.nearestY = z.y || 0;
+  }
+  if (z.state === 'idle') {
+    if (z.alertT > 0 || z.sawPlayer) {
+      z.lastSeenX = player.pos.x; z.lastSeenZ = player.pos.z;
+      setZombieState(z, 'intrigued');
+    }
+  } else if (z.state === 'intrigued') {
+    if (z.sawPlayer) {
+      z.interest = Math.min(1, (z.interest || 0) + dt * 0.55);
+      z.lastSeenX = player.pos.x; z.lastSeenZ = player.pos.z;
+    } else if (z.alertT > 0) z.interest = Math.min(1, (z.interest || 0) + dt * 0.15);
+    else z.interest = Math.max(0, (z.interest || 0) - dt * 0.22);
+    if (z.stateT > 0.65 && z.sawPlayer && (z.nearestDist < 7 || (z.interest || 0) >= 0.65)) {
+      setZombieState(z, 'aggressive');
+      if (z.nearestDist < 26) sfx.groan(Math.max(4, z.nearestDist * 0.4));
+    } else if (!z.sawPlayer && z.alertT <= 0 && z.stateT > 5.5) {
+      setZombieState(z, 'idle');
+    }
+  } else if (z.state === 'aggressive') {
+    if (z.sawPlayer) {
+      z.loseT = 0; z.interest = 1;
+      z.lastSeenX = player.pos.x; z.lastSeenZ = player.pos.z;
+    } else {
+      z.loseT = (z.loseT || 0) + dt;
+      const gone = z.nearestDist > ZOMBIE_GIVEUP_DIST
+        || (player.pos.y - z.nearestY) > ZOMBIE_GIVEUP_HEIGHT;
+      if (gone && z.loseT > ZOMBIE_GIVEUP_TIME) {
+        z.alertT = 0;
+        setZombieState(z, 'idle');
+      }
+    }
   }
 }
 
@@ -2505,6 +2879,10 @@ function removeZombieSprites() {
   for (const z of zombies) if (z.sprite) scene.remove(z.sprite);
   zombies = [];
   swarms = [];
+  hordeTickT = 0;
+  soloFlow.flowReady = false; soloFlow.flowTimer = 0;
+  soloFlow.flowGoalIx = -1; soloFlow.flowGoalIz = -1;
+  soloFlow.flowDist = null; soloFlow.flowDirX = null; soloFlow.flowDirZ = null;
 }
 
 function spawnWave(n, announce = true) {
@@ -2515,7 +2893,6 @@ function spawnWave(n, announce = true) {
   });
   swarms = swarms.filter(sw => sw.zombies.some(z => !z.dead && zombies.includes(z)));
   const count = 4 + n * 2;
-  const waveSwarm = createSwarm({ debug: false });
   const spots = [...world.zombieSpawns]
     .map(s => ({ ...s, d: Math.hypot(s.x - player.pos.x, s.z - player.pos.z) + rand() * 4 }))
     .sort((a, b) => b.d - a.d);
@@ -2528,7 +2905,9 @@ function spawnWave(n, announce = true) {
     let x = s.x + jx, z = s.z + jz;
     if (!pointFree(x, z, ZOMBIE_COLLIDE_R + 0.04)) { x = s.x; z = s.z; }
     if (!pointFree(x, z, ZOMBIE_COLLIDE_R)) continue; // blocked spot — fall through to the next one
-    createZombie(x, z, hpVal, waveSwarm);
+    // Wave zombies spawn as independent individuals — they only form a horde
+    // naturally once a dozen of them end up clustered together.
+    createZombie(x, z, hpVal);
     created++;
   }
   // one zombie always comes for you right away — action first, questions later
@@ -2539,7 +2918,9 @@ function spawnWave(n, announce = true) {
     first.y = Number.isFinite(gy) ? gy : 0;
     if (first.sprite) first.sprite.position.set(first.x, first.y, first.z);
     first.face = Math.atan2(player.pos.x - first.x, player.pos.z - first.z);
-    first.state = waveSwarm.state;
+    first.state = 'aggressive'; first.stateT = 0; first.interest = 1;
+    first.loseT = 0; first.alertT = 8; first.senseTimer = 0;
+    first.lastSeenX = player.pos.x; first.lastSeenZ = player.pos.z;
   }
   if (announce && !DEMO) sfx.waveHorn();
   waveAnnounced = announce;
@@ -2690,14 +3071,14 @@ function updateZombie(z, dt, idx = -1) {
   }
 
   const sw = z.swarm;
-  const state = sw ? sw.state : z.state;
-  if (z.state !== state) z.state = state;
-
   z.flashT = Math.max(0, z.flashT - dt);
   z.painT = Math.max(0, z.painT - dt);
   z.attackCd = Math.max(0, z.attackCd - dt);
   z.alertT = Math.max(0, z.alertT - dt);
   z.stateT += dt;
+  if (!sw) updateSoloMind(z, dt);
+  const state = sw ? sw.state : z.state;
+  if (z.state !== state) z.state = state;
 
   const dxP = player.pos.x - z.x, dzP = player.pos.z - z.z;
   const distP = Math.hypot(dxP, dzP);
@@ -2730,13 +3111,15 @@ function updateZombie(z, dt, idx = -1) {
       z.lookT = 1.8 + rand() * 3.8;
       z.lookTarget = z.face + (rand() - 0.5) * 2.8;
     }
-    // Idle shamblers slowly meander so a disengaged horde dissipates/spreads
-    // instead of freezing into a star-shaped clump.
-    z.wanderT -= dt;
-    if (z.wanderT <= 0) {
-      z.wanderT = 1.8 + rand() * 3.0;
-      const a = rand() * Math.PI * 2;
-      z.wanderX = Math.cos(a); z.wanderZ = Math.sin(a);
+    // Lone idle zombies meander individually. Horde members instead share the
+    // swarm's roam vector so the whole pack shambles together as one entity.
+    if (!sw) {
+      z.wanderT -= dt;
+      if (z.wanderT <= 0) {
+        z.wanderT = 1.8 + rand() * 3.0;
+        const a = rand() * Math.PI * 2;
+        z.wanderX = Math.cos(a); z.wanderZ = Math.sin(a);
+      }
     }
   }
 
@@ -2746,10 +3129,12 @@ function updateZombie(z, dt, idx = -1) {
   if (z.painT > 0 || z.attackTimer > 0) {
     speed = 0;
   } else if (state === 'intrigued' || state === 'aggressive') {
-    const tx = state === 'aggressive' ? player.pos.x : (sw ? sw.lastSeenX : player.pos.x);
-    const tz = state === 'aggressive' ? player.pos.z : (sw ? sw.lastSeenZ : player.pos.z);
+    const tx = state === 'aggressive' ? player.pos.x : (sw ? sw.lastSeenX : z.lastSeenX);
+    const tz = state === 'aggressive' ? player.pos.z : (sw ? sw.lastSeenZ : z.lastSeenZ);
     flowTargetX = tx; flowTargetZ = tz;
-    const flow = sw ? sampleFlowDir(sw, z.x, z.z) : null;
+    const flow = sw
+      ? sampleFlowDir(sw, z.x, z.z)
+      : (state === 'aggressive' ? sampleFlowDir(soloFlow, z.x, z.z) : null);
     if (flow) { desX = flow.x; desZ = flow.z; }
     else {
       const ddx = tx - z.x, ddz = tz - z.z, dd = Math.hypot(ddx, ddz);
@@ -2766,7 +3151,8 @@ function updateZombie(z, dt, idx = -1) {
       }
     }
   } else if (state === 'idle') {
-    desX = z.wanderX; desZ = z.wanderZ;
+    if (sw) { desX = sw.roamX; desZ = sw.roamZ; }
+    else { desX = z.wanderX; desZ = z.wanderZ; }
     speed = z.intriguedSpeed * 0.42;
   }
 
@@ -2822,7 +3208,10 @@ function updateZombie(z, dt, idx = -1) {
   z.x = holder.x; z.z = holder.z;
   if (state === 'idle' && speed > 0.05) {
     const moved = Math.hypot(z.x - preX, z.z - preZ);
-    if (moved < speed * dt * 0.35) z.wanderT = 0; // wall/bounds: turn next frame
+    if (moved < speed * dt * 0.35) { // wall/bounds: turn next frame
+      if (sw) sw.roamT = 0;
+      else z.wanderT = 0;
+    }
   }
 
   // follow terrain / floor height (works on sculpted heightfields)
@@ -3349,7 +3738,8 @@ function renderDebugInfo() {
   const info = renderer.info;
   let alive = 0;
   for (const z of zombies) if (!z.dead) alive++;
-  let activeSwarms = 0, aggressiveSwarms = 0, flowReadySwarms = 0;
+  let activeSwarms = 0, aggressiveSwarms = 0, flowReadySwarms = 0, soloAlive = 0;
+  for (const z of zombies) if (!z.dead && !z.swarm) soloAlive++;
   for (const sw of swarms) {
     let hasAlive = false;
     for (const z of sw.zombies) if (!z.dead) { hasAlive = true; break; }
@@ -3377,7 +3767,7 @@ function renderDebugInfo() {
     row('Memory', `${fmtStatInt(info.memory.geometries)} geo · ${info.memory.textures} tex · ${renderer.getPixelRatio().toFixed(2)}x`),
     row('Batch', `${batchInfo.batches} chunks · ${fmtStatInt(batchInfo.sourceMeshes)} src meshes`),
     row('Zombies', `${alive} alive / ${zombies.length} total`),
-    row('Swarms', `${activeSwarms} active · ${aggressiveSwarms} aggressive · ${flowReadySwarms} flow-ready`),
+    row('Hordes', `${activeSwarms} active · ${aggressiveSwarms} hunting · ${flowReadySwarms} flow · ${soloAlive} loners`),
     row('Player', `${player.pos.x.toFixed(1)}, ${player.pos.y.toFixed(2)}, ${player.pos.z.toFixed(1)} · ${spd.toFixed(2)} m/s`),
     row('Motion', `${motion} · vy ${player.vel.y.toFixed(2)} · yaw ${yawDeg.toFixed(0)}° · pitch ${pitchDeg.toFixed(0)}°`),
     row('Stealth', `${moveSneak ? 'sneaking' : 'normal'} · noise ${Math.round(soundLevel * 100)}% · crouch ${(crouchBlend * 100).toFixed(0)}%`),
@@ -3673,8 +4063,10 @@ function animate() {
     updatePlayer(dt);
     updatePunch(dt);
     updateSwarms(dt);
+    updateSoloFlow(dt);
     rebuildSepGrid();
     for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
+    updateHordeOrganization(dt);
     checkWaveClear(dt);
     updateHUD();
     updateStealthHUD();
@@ -3737,11 +4129,12 @@ window.__zpf = {
   invincible: () => PLAYER_INVINCIBLE,
   triggerSwarm: (n = 100) => { const r = triggerDebugSwarm(n); return { created: r.created, swarmId: r.swarm.id, total: r.total }; },
   swarmInfo: () => swarms.map(sw => ({
-    id: sw.id, debug: sw.debug, state: sw.state, stateT: +sw.stateT.toFixed(2),
+    id: sw.id, debug: sw.debug, natural: sw.natural, state: sw.state, stateT: +sw.stateT.toFixed(2),
     alive: sw.zombies.filter(z => !z.dead).length,
     flowReady: sw.flowReady, flowTarget: [sw.flowTargetX, sw.flowTargetZ],
     flowGoal: sw.flowGoalIx >= 0 ? [sw.flowGoalIx, sw.flowGoalIz] : null,
   })),
+  hordeCheck: () => { organizeHordes(); return swarms.length; },
   terrainHeightAt: (x, z) => (world.terrainHeightAt ? world.terrainHeightAt(x, z) : 0),
   rawTerrainHeightAt: (x, z) => (world.rawTerrainHeightAt ? world.rawTerrainHeightAt(x, z) : 0),
   jump: () => { jumpBufT = 0.12; },
