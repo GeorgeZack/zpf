@@ -69,10 +69,8 @@ const toastEl = $('toast');
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x1b232c);
 
-const camera = new THREE.OrthographicCamera(-20, 20, 20, -20, 0.1, 400);
-camera.up.set(0, 0, -1);
-camera.position.set(0, 120, 0);
-camera.lookAt(0, 0, 0);
+const EDITOR_FOV = 48;
+const camera = new THREE.PerspectiveCamera(EDITOR_FOV, 1, 0.15, 1400);
 
 let renderer;
 try {
@@ -137,11 +135,12 @@ let gridSize = 0.5;
 let showGrid = true;
 let rotSnapDeg = 15;
 
-let panX = 0, panZ = 0, zoom = 0.4;
+let panX = 0, panZ = 0;
+let camYaw = 0.68, camPitch = 0.96, camDist = 95;
+let topView = false;
 let paintCtx = null, paintTexture = null, paintDirty = false;
 let brush = { tex: 'dirt', size: 2.4, opacity: 0.85 };
 
-const GROUND_CONSTANT = 40; // ortho frustum height at zoom 1
 const raycaster = new THREE.Raycaster();
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const pointerNDC = new THREE.Vector2();
@@ -150,6 +149,7 @@ let pointerWorld = { x: 0, z: 0 };
 // interaction state
 let spaceHeld = false;
 let panState = null;
+let orbitState = null;
 let dragState = null;
 let paintState = null;
 let paletteDragActive = false;
@@ -581,7 +581,7 @@ function updateStatus() {
     const o = map.objects[[...selection][0]];
     statusSel.textContent = `Selected: ${o?.prefab ?? '?'}`;
   } else statusSel.textContent = `${selCount} objects selected`;
-  statusZoom.textContent = `${Math.round(zoom * 100)}%`;
+  updateZoomLabel();
   updateInspectorHint();
 }
 
@@ -1284,12 +1284,51 @@ function renderSpawnInspector() {
   }
 }
 
+function captureInspectorFocus() {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement) || !inspectorEl.contains(el)) return null;
+  let selStart = null, selEnd = null;
+  try { selStart = el.selectionStart; selEnd = el.selectionEnd; } catch { /* number inputs */ }
+  return {
+    id: el.id || '',
+    prop: el.dataset?.prop ?? '',
+    mapField: el.dataset?.mapField ?? '',
+    spawnField: el.dataset?.spawnField ?? '',
+    handleField: el.dataset?.handleField ?? '',
+    type: el.dataset?.type ?? '',
+    tag: el.tagName,
+    selStart, selEnd,
+    scrollTop: inspectorEl.scrollTop,
+  };
+}
+function restoreInspectorFocus(f) {
+  if (!f) return;
+  const esc = (v) => (window.CSS && CSS.escape ? CSS.escape(v) : v.replace(/["\\]/g, '\\$&'));
+  let target = null;
+  if (f.prop) target = inspectorEl.querySelector(`[data-prop="${esc(f.prop)}"]${f.type ? `[data-type="${esc(f.type)}"]` : ''}`);
+  if (!target && f.mapField) target = inspectorEl.querySelector(`[data-map-field="${esc(f.mapField)}"]`);
+  if (!target && f.spawnField) target = inspectorEl.querySelector(`[data-spawn-field="${esc(f.spawnField)}"]`);
+  if (!target && f.handleField) target = inspectorEl.querySelector(`[data-handle-field="${esc(f.handleField)}"]`);
+  if (!target && f.id) target = document.getElementById(f.id);
+  if (target && typeof target.focus === 'function') {
+    target.focus({ preventScroll: true });
+    try {
+      if (f.selStart != null && typeof target.setSelectionRange === 'function') {
+        target.setSelectionRange(f.selStart, f.selEnd ?? f.selStart);
+      }
+    } catch { /* unsupported on number inputs */ }
+  }
+  inspectorEl.scrollTop = f.scrollTop;
+}
+
 function refreshInspector() {
-  if (selectedHandle) { renderSpawnInspector(); updateInspectorHint(); return; }
-  if (selection.size === 0) { renderMapInspector(); updateInspectorHint(); return; }
-  if (selection.size === 1) { renderObjectInspector([...selection][0]); updateInspectorHint(); return; }
-  renderMultiInspector();
+  const focus = captureInspectorFocus();
+  if (selectedHandle) renderSpawnInspector();
+  else if (selection.size === 0) renderMapInspector();
+  else if (selection.size === 1) renderObjectInspector([...selection][0]);
+  else renderMultiInspector();
   updateInspectorHint();
+  restoreInspectorFocus(focus);
 }
 
 // inspector delegated events
@@ -1410,20 +1449,26 @@ inspectorEl.addEventListener('click', (e) => {
   }
 });
 
-// ---------------------------------------------------------------- camera
+// ---------------------------------------------------------------- camera (3D orbit)
+function updateZoomLabel() {
+  statusZoom.textContent = `${topView ? 'Top' : '3D'} · ${camDist.toFixed(camDist < 30 ? 1 : 0)} m`;
+}
+
 function updateCamera() {
   const w = viewport.clientWidth || 1, h = viewport.clientHeight || 1;
-  const aspect = w / h;
-  const halfH = GROUND_CONSTANT / 2;
-  camera.left = -halfH * aspect;
-  camera.right = halfH * aspect;
-  camera.top = halfH;
-  camera.bottom = -halfH;
-  camera.zoom = zoom;
-  camera.position.set(panX, 120, panZ);
+  camera.aspect = w / h;
+  camera.fov = EDITOR_FOV;
   camera.updateProjectionMatrix();
+  const cp = Math.cos(camPitch), sp = Math.sin(camPitch);
+  camera.position.set(
+    panX + camDist * cp * Math.sin(camYaw),
+    camDist * sp,
+    panZ + camDist * cp * Math.cos(camYaw),
+  );
+  camera.up.set(0, 1, 0);
+  camera.lookAt(panX, 0, panZ);
   camera.updateMatrixWorld();
-  statusZoom.textContent = `${Math.round(zoom * 100)}%`;
+  updateZoomLabel();
 }
 
 function fitView() {
@@ -1431,12 +1476,25 @@ function fitView() {
   const bw = Math.max(1, b.maxX - b.minX), bd = Math.max(1, b.maxZ - b.minZ);
   const w = viewport.clientWidth || 1, h = viewport.clientHeight || 1;
   const aspect = w / h;
-  const viewH = GROUND_CONSTANT;
-  const viewW = viewH * aspect;
-  zoom = clamp(Math.min(viewH * 0.86 / bd, viewW * 0.86 / bw), 0.05, 8);
+  const vFov = rad(EDITOR_FOV);
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+  const radius = Math.hypot(bw, bd) * 0.54;
+  camDist = clamp(Math.max(radius / Math.sin(vFov / 2), radius / Math.sin(hFov / 2)), 4, 900);
   panX = (b.minX + b.maxX) / 2;
   panZ = (b.minZ + b.maxZ) / 2;
   updateCamera();
+}
+
+function toggleTopView(force) {
+  topView = force !== undefined ? !!force : !topView;
+  if (topView) {
+    camYaw = 0; camPitch = 1.46;
+  } else {
+    camYaw = 0.68; camPitch = 0.96;
+  }
+  const btn = $('viewBtn');
+  if (btn) btn.textContent = topView ? '3D' : 'Top';
+  fitView();
 }
 
 function eventNDC(e) {
@@ -1707,6 +1765,12 @@ canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId);
+  if (e.button === 2 && !e.shiftKey) {
+    orbitState = { lastX: e.clientX, lastY: e.clientY };
+    canvas.classList.add('orbiting');
+    e.preventDefault();
+    return;
+  }
   if (e.button === 1 || e.button === 2 || (e.button === 0 && spaceHeld)) {
     panState = { lastX: e.clientX, lastY: e.clientY };
     canvas.classList.add('panning');
@@ -1753,13 +1817,26 @@ canvas.addEventListener('pointerdown', (e) => {
 canvas.addEventListener('pointermove', (e) => {
   const w = eventWorld(e);
   pointerWorld = w;
+  if (orbitState) {
+    const dx = e.clientX - orbitState.lastX, dy = e.clientY - orbitState.lastY;
+    orbitState.lastX = e.clientX; orbitState.lastY = e.clientY;
+    camYaw -= dx * 0.0065;
+    camPitch = clamp(camPitch + dy * 0.0065, 0.1, 1.5);
+    topView = false;
+    const btn = $('viewBtn');
+    if (btn) btn.textContent = 'Top';
+    updateCamera();
+    return;
+  }
   if (panState) {
     const dx = e.clientX - panState.lastX, dy = e.clientY - panState.lastY;
     panState.lastX = e.clientX; panState.lastY = e.clientY;
     const h = viewport.clientHeight || 1;
-    const worldPerPx = (GROUND_CONSTANT / zoom) / h;
-    panX -= dx * worldPerPx;
-    panZ -= dy * worldPerPx;
+    const worldPerPx = (2 * camDist * Math.tan(rad(EDITOR_FOV) / 2)) / h;
+    const rx = Math.cos(camYaw), rz = -Math.sin(camYaw);
+    const dxz = Math.sin(camYaw), dzz = Math.cos(camYaw);
+    panX -= (rx * dx + dxz * dy) * worldPerPx;
+    panZ -= (rz * dx + dzz * dy) * worldPerPx;
     updateCamera();
     return;
   }
@@ -1782,6 +1859,10 @@ function finishPointer(e) {
     panState = null;
     canvas.classList.remove('panning');
   }
+  if (orbitState) {
+    orbitState = null;
+    canvas.classList.remove('orbiting');
+  }
   if (paintState) endPaint();
   if (dragState) endDrag();
 }
@@ -1791,15 +1872,13 @@ canvas.addEventListener('pointerleave', () => { brushGroup.visible = false; });
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  const before = eventWorld(e);
-  const factor = Math.exp(-e.deltaY * 0.0012);
-  const nextZoom = clamp(zoom * factor, 0.05, 8);
-  if (nextZoom === zoom) return;
-  zoom = nextZoom;
-  updateCamera();
-  const after = eventWorld(e);
-  panX += before.x - after.x;
-  panZ += before.z - after.z;
+  const factor = Math.exp(e.deltaY * 0.0011);
+  const nextDist = clamp(camDist * factor, 2.5, 900);
+  const actual = nextDist / camDist;
+  const w = eventWorld(e);
+  panX += (w.x - panX) * (1 - actual);
+  panZ += (w.z - panZ) * (1 - actual);
+  camDist = nextDist;
   updateCamera();
 }, { passive: false });
 
@@ -1870,6 +1949,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'f' || e.key === 'F') { fitView(); return; }
+  if (e.key === 't' || e.key === 'T') { toggleTopView(); return; }
   if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
     $('helpModal').classList.toggle('hidden');
     return;
@@ -1917,6 +1997,7 @@ $('rotRBtn').addEventListener('click', () => rotateSelection(-1));
 $('dupBtn').addEventListener('click', duplicateSelection);
 $('delBtn').addEventListener('click', deleteSelection);
 $('fitBtn').addEventListener('click', fitView);
+$('viewBtn').addEventListener('click', () => toggleTopView());
 
 $('gridToggle').addEventListener('change', (e) => {
   showGrid = e.target.checked;
@@ -2015,7 +2096,8 @@ window.__editor = {
   addPrefabAt, rotateSelection, translateObject, rotateObject, objectCenter,
   undo, redo, saveCurrent, loadMap, setTool, rebuildWorld, refreshInspector,
   fitView, exportJs, exportJson, importText, clearGroundPaint,
-  brush, get camera() { return camera; }, get scene() { return scene; },
+  brush, toggleTopView, get camera() { return camera; }, get scene() { return scene; },
+  get viewState() { return { panX, panZ, camYaw, camPitch, camDist, topView }; },
   get container() { return container; },
   get paintState() { return paintState; },
 };

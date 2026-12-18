@@ -588,6 +588,22 @@ function groundHeightAt(x, z, feetY = Infinity) {
   return g;
 }
 
+// Cushioning factor of the surface at (x,z) whose top matches targetY:
+// 1 = hard, lower = softer (canvas/straw). Still leaves damage > 0.
+function surfaceSoftnessAt(x, z, targetY) {
+  let soft = 1;
+  for (const c of colliders) {
+    if (!c.soft || !Number.isFinite(c.topY) || Math.abs(c.topY - targetY) > 0.12) continue;
+    if (pointInCollider(c, x, z)) soft = Math.min(soft, c.soft);
+  }
+  for (const c of circles) {
+    if (!c.soft || !Number.isFinite(c.topY) || Math.abs(c.topY - targetY) > 0.12) continue;
+    const dx = x - c.x, dz = z - c.z;
+    if (dx * dx + dz * dz <= c.r * c.r) soft = Math.min(soft, c.soft);
+  }
+  return soft;
+}
+
 // Climb targets: any tall enough collider — boxes (buildings, walls, poles)
 // and circles (market stalls, lamp posts). Hang + shimmy works around both.
 const climbTargets = [
@@ -1920,10 +1936,13 @@ function updatePlayer(dt) {
         burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 5, [0x9a8a72], 1.1, 0.4, 3, 0.6);
       }
       // Fall damage: hard landings from height hurt, scaled by impact speed.
+      // Soft tops (stall awnings, hay, tents, sacks, beds) reduce damage with
+      // a surface multiplier, but hard falls always deal at least 1 damage.
       const impact = wasGround ? 0 : -player.vel.y;
+      const softness = surfaceSoftnessAt(player.pos.x, player.pos.z, gY);
       if (!wasGround) landDip = Math.min(0.17, 0.025 + Math.max(0, impact) * 0.007);
       if (impact > FALL_SAFE_SPEED) {
-        const dmg = Math.max(1, Math.round((impact - FALL_SAFE_SPEED) * FALL_DAMAGE_PER_SPEED));
+        const dmg = Math.max(1, Math.round((impact - FALL_SAFE_SPEED) * FALL_DAMAGE_PER_SPEED * softness));
         damagePlayer(dmg, player.pos.x, player.pos.z);
       }
       player.pos.y = gY;
@@ -2368,7 +2387,7 @@ window.__zpfReady = true;
 window.__zpf = {
   scene, camera, player, zombies: () => zombies, damageZombie, tryPunch, tryKick, resetGame,
   setMode: (m) => { mode = m; },
-  keys, touch, isTouchUI: () => touchUI, groundHeightAt, tryFireGrapple, releaseGrapple,
+  keys, touch, isTouchUI: () => touchUI, groundHeightAt, surfaceSoftnessAt, tryFireGrapple, releaseGrapple,
   jump: () => { jumpBufT = 0.12; },
   catalog: world.catalog || {}, instances: world.instances || [], ropes, flags,
   setCollisionDebug, toggleCollisionDebug: () => setCollisionDebug(!debugBoxes),

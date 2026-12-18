@@ -450,7 +450,8 @@ export function createCatalog(ctx) {
     const cx = o.x + 0.16 * sin, cz = o.z + 0.16 * cos;
     const alongX = Math.abs(sin) < 0.5;
     const worldW = alongX ? 3.10 : 2.30, worldD = alongX ? 2.30 : 3.10;
-    ctx.addCollider(cx, cz, worldW, worldD, 2.45); // awning is a standable, climbable platform
+    const c = ctx.addCollider(cx, cz, worldW, worldD, 2.45); // awning is a standable, climbable platform
+    c.soft = 0.42; // canvas top cushions falls but does not negate them
   }
 
   function buildCart(o, g) {
@@ -528,14 +529,14 @@ export function createCatalog(ctx) {
     sack.scale.set(1, 0.78, 1); sack.position.y = 0.26; sack.castShadow = true; sack.receiveShadow = true;
     g.add(sack);
     addCyl(g, 0.07, 0.1, 0.18, std({ color: 0x8a7350, roughness: 1 }), 0, 0.55, 0, 7);
-    ctx.addCircle(o.x, o.z, 0.4, 0.55);
+    const c = ctx.addCircle(o.x, o.z, 0.4, 0.55); c.soft = 0.45;
   }
 
   function buildHayBale(o, g) {
     const m = new THREE.Mesh(new THREE.CylinderGeometry(0.52, 0.52, 0.85, 14), std({ color: 0xa8904e, roughness: 1 }));
     m.rotation.x = Math.PI / 2; m.position.y = 0.52; m.castShadow = true; m.receiveShadow = true;
     g.add(m);
-    ctx.addCircle(o.x, o.z, 0.6, 1.04);
+    const c = ctx.addCircle(o.x, o.z, 0.6, 1.04); c.soft = 0.34;
   }
 
   // ============================================================ TRAVERSAL
@@ -961,7 +962,8 @@ export function createCatalog(ctx) {
     }
     // Little pennant on smaller tents too
     if (!pavilion) addBox(g, 0.5, 0.25, 0.03, clothRedMat, 0.32, h + 0.32, 0, { cast: false });
-    ctx.addCircle(o.x, o.z, Math.max(w, d) * 0.42 * s, h * 0.82 * s);
+    const c = ctx.addCircle(o.x, o.z, Math.max(w, d) * 0.42 * s, h * 0.82 * s);
+    c.soft = 0.45;
     ctx.minimapRects.push({ x: o.x, z: o.z, w: w * 0.7 * s, d: d * 0.7 * s, color: '#b8a78a' });
   }
 
@@ -1017,7 +1019,8 @@ export function createCatalog(ctx) {
     cover.position.set(0, 1.62, 0); cover.castShadow = true; cover.receiveShadow = true; g.add(cover);
     addBox(g, 1.9, 0.1, 0.12, darkWoodMat, 2.25, 0.78, 0.42);
     addBox(g, 1.9, 0.1, 0.12, darkWoodMat, 2.25, 0.78, -0.42);
-    ctx.addCircle(o.x, o.z, 1.85 * s, 2.2 * s);
+    const c = ctx.addCircle(o.x, o.z, 1.85 * s, 2.2 * s);
+    c.soft = 0.5;
   }
 
   function buildHitchingPost(o, g) {
@@ -1226,7 +1229,7 @@ export function createCatalog(ctx) {
       addSphere(g, r, std({ color: 0xa88f63, roughness: 1 }), x, r * 0.78, z, 8).scale.set(1, 0.78, 1);
     }
     addCyl(g, 0.06, 0.09, 0.18, std({ color: 0x8a7350, roughness: 1 }), 0, 0.72, 0, 6);
-    ctx.addCircle(o.x, o.z, 0.72 * s, 0.88 * s);
+    const c = ctx.addCircle(o.x, o.z, 0.72 * s, 0.88 * s); c.soft = 0.4;
   }
 
   // ---------- props: workshop ----------
@@ -1367,7 +1370,7 @@ export function createCatalog(ctx) {
     addCyl(g, 0.95, 1.3, 1.45, strawMat, 0, 0.72, 0, 14);
     addCone(g, 1.12, 1.25, strawMat, 0, 2.08, 0, 14);
     addCyl(g, 0.04, 0.04, 0.8, poleWoodMat, 0, 2.9, 0, 5);
-    ctx.addCircle(o.x, o.z, 1.32, 1.6);
+    const c = ctx.addCircle(o.x, o.z, 1.32, 1.6); c.soft = 0.32;
   }
   function buildQuern(o, g) {
     addCyl(g, 0.42, 0.46, 0.45, greyStoneMat, 0, 0.23, 0, 12);
@@ -1437,7 +1440,7 @@ export function createCatalog(ctx) {
     const roll = addCyl(g, 0.16, 0.16, 0.62, clothBlueMat, 0.62, 0.26, 0, 10);
     roll.rotation.x = Math.PI / 2;
     addSphere(g, 0.26, canvasMat, -0.45, 0.26, 0.1, 8);
-    ctx.addCircle(o.x, o.z, 0.72, 0.44);
+    const c = ctx.addCircle(o.x, o.z, 0.72, 0.44); c.soft = 0.35;
   }
 
   // ============================================================ INTERIOR KIT BUILDERS
@@ -1551,7 +1554,7 @@ export function createCatalog(ctx) {
     addBox(g, w * 0.72, 0.16, 0.42, canvasMat, 0, 0.67, -d / 2 + 0.35, { cast: false });
     addBox(g, w, 0.9, 0.12, darkWoodMat, 0, 0.55, -d / 2 + 0.05);
     addBox(g, w, 0.5, 0.1, darkWoodMat, 0, 0.55, d / 2 - 0.05);
-    ctx.addCollider(o.x, o.z, w, d, 0.68, 0, o.ry || 0);
+    const c = ctx.addCollider(o.x, o.z, w, d, 0.68, 0, o.ry || 0); c.soft = 0.38;
   }
 
   function buildInteriorLongTable(o, g) {

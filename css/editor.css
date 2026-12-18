@@ -147,7 +147,7 @@ select option { background: #20252e; color: var(--text); }
 #viewport { position: relative; flex: 1; min-width: 0; min-height: 0; background: #222b35; overflow: hidden; }
 #editorCanvas { display: block; width: 100%; height: 100%; outline: none; }
 #editorCanvas.tool-paint { cursor: crosshair; }
-#editorCanvas.panning { cursor: grabbing; }
+#editorCanvas.panning, #editorCanvas.orbiting { cursor: grabbing; }
 
 .floating-bar {
   position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
@@ -241,6 +241,8 @@ select option { background: #20252e; color: var(--text); }
 }
 .field input:focus, .field select:focus { border-color: var(--accent-dim); }
 .field input[type=color] { padding: 2px; cursor: pointer; }
+.field input[type=checkbox] { width: 15px; height: 15px; min-width: 15px; padding: 0; flex: none; accent-color: var(--accent); cursor: pointer; }
+.field label:has(input[type=checkbox]) { display: flex; align-items: center; gap: 7px; cursor: pointer; }
 .field .range-pair { display: flex; gap: 4px; }
 .field .range-pair input { min-width: 0; }
 .field-note { font-size: 10px; color: var(--muted); line-height: 1.4; margin-top: 6px; }
