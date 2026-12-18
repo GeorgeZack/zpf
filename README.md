@@ -72,7 +72,7 @@ larger footprints; the village keeps its original hard-coded ground.
 Open `http://localhost:8317/?test=1` (it **always forces the built-in
 market-town map**, ignoring `?map=` and saved drafts):
 
-- Fixed **top-down camera 20 game units above the map centre**, looking down
+- Fixed **top-down camera 22 m above the map centre**, looking down
   (FOV 78) with the normal HUD hidden; a small top-left test status panel shows
   the bait countdown, zombie/horde/loner counts. Press `F1` for the normal
   debug stats overlay.

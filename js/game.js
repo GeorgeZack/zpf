@@ -491,7 +491,7 @@ const testHud = $('testHud');
 
 // ---------------------------------------------------------------- ?test=1 observation mode
 const TEST_CENTER = { x: (world.bounds.minX + world.bounds.maxX) / 2, z: (world.bounds.minZ + world.bounds.maxZ) / 2 };
-const TEST_CAM_HEIGHT = 20;      // ~20 game units overhead (~65 ft)
+const TEST_CAM_HEIGHT = 22;      // 22 m above the map centre (~72 ft)
 const TEST_CAM_FOV = 78;
 const TEST_BAIT_LIFETIME = 90;   // bait disappears after 90 s
 const TEST_HOLD = 8;             // linger at the map centre before circling
