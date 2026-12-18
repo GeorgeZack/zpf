@@ -57,6 +57,7 @@
 
     <main id="viewport">
       <canvas id="editorCanvas"></canvas>
+      <div id="selectBox" class="select-box hidden"></div>
 
       <div id="toolbar" class="floating-bar">
         <button id="toolSelect" class="tool active" title="Select / move / rotate (V)">Select</button>
@@ -163,7 +164,9 @@
         <div><kbd>Middle-drag</kbd> / <kbd>Shift+right-drag</kbd> / <kbd>Space+drag</kbd> Pan camera</div>
         <div><kbd>Wheel</kbd> Zoom toward cursor</div>
         <div><kbd>T</kbd> Toggle top-down / 3D view</div>
-        <div><kbd>Shift + click</kbd> Add / remove from selection</div>
+        <div><kbd>Left-drag empty space</kbd> Box-select objects</div>
+        <div><kbd>Shift + click / drag</kbd> Add to selection</div>
+        <div><kbd>Drag selected object</kbd> Move all selected objects</div>
         <div><kbd>Q</kbd> / <kbd>E</kbd> Rotate selection</div>
         <div><kbd>Ctrl + D</kbd> Duplicate selection</div>
         <div><kbd>Delete</kbd> / <kbd>Backspace</kbd> Delete selection</div>

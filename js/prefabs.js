@@ -352,7 +352,7 @@ export function createCatalog(ctx) {
     ctx.buildingProfiles.push({
       x: o.x, z: o.z, w, d,
       roofW: w + ROOF_OVERHANG * 2, roofD: d + ROOF_OVERHANG * 2,
-      wallH: g.position.y + h, roofH, ry,
+      wallH: g.position.y + h, roofH, ry, hollow: !!o.hollow,
     });
     const fp = rotatedFootprint(o, w, d);
     ctx.minimapRects.push({ x: o.x, z: o.z, w: fp.w, d: fp.d, color: MINIMAP_COLORS[style] || '#aa9' });

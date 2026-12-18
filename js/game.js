@@ -577,7 +577,11 @@ function groundHeightAt(x, z, feetY = Infinity) {
     const { lx, lz } = roofLocalPoint(pr, x, z);
     if (Math.abs(lx) < hw && Math.abs(lz) < hd) {
       const t = Math.max(0, 1 - Math.abs(lz) / hd);
-      consider(pr.wallH + pr.roofH * t);
+      const roofY = pr.wallH + pr.roofH * t;
+      // A hollow building's roof is a ceiling from inside: never consider it
+      // as a floor to snap up onto unless the player is already on/above it.
+      if (pr.hollow && Math.abs(lx) < pr.w / 2 && Math.abs(lz) < pr.d / 2 && feetY < roofY - 0.25) continue;
+      consider(roofY);
     }
   }
   for (const c of colliders) {
@@ -590,6 +594,28 @@ function groundHeightAt(x, z, feetY = Infinity) {
     }
   }
   return g;
+}
+
+// Overhead clearance: hollow roofs and overhead colliders (tunnel ceilings,
+// lintels, loft floors) block upward motion instead of letting a jump snap
+// through to the roof/top surface above.
+function ceilingHeightAt(x, z, feetY) {
+  let ceil = Infinity;
+  for (const pr of world.buildingProfiles) {
+    if (!pr.hollow) continue;
+    const hw = pr.w / 2 - 0.18, hd = pr.d / 2 - 0.18;
+    const { lx, lz } = roofLocalPoint(pr, x, z);
+    if (Math.abs(lx) > hw || Math.abs(lz) > hd) continue;
+    const rhd = (pr.roofD ?? pr.d) / 2;
+    const t = Math.max(0, 1 - Math.abs(lz) / rhd);
+    const under = pr.wallH + pr.roofH * t - 0.14;
+    if (under > feetY + 0.15 && under < ceil) ceil = under;
+  }
+  for (const c of colliders) {
+    if (!((c.minY || 0) > 0.45)) continue;
+    if (c.minY > feetY + 0.05 && c.minY < ceil && pointInCollider(c, x, z)) ceil = c.minY;
+  }
+  return ceil;
 }
 
 // Cushioning factor of the surface at (x,z) whose top matches targetY:
@@ -1927,6 +1953,13 @@ function updatePlayer(dt) {
     const prevY = player.pos.y;
     player.pos.y += player.vel.y * dt;
     if (grapple.active) applyGrappleConstraint();
+    if (player.vel.y > 0) {
+      const ceil = ceilingHeightAt(player.pos.x, player.pos.z, prevY);
+      if (Number.isFinite(ceil) && player.pos.y + 1.62 > ceil) {
+        player.pos.y = Math.max(prevY, ceil - 1.62);
+        player.vel.y = 0;
+      }
+    }
 
     // land / stick to slopes (never snap UP through a surface from below)
     const gY = groundHeightAt(player.pos.x, player.pos.z, prevY);

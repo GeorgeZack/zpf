@@ -61,7 +61,9 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
 
 - **Drag & drop prefabs** from the left palette onto the map, or double-click a
   prefab to place it at the view centre. Click an object to select it, drag to
-  rearrange, Shift+click for multi-select.
+  rearrange, Shift+click to toggle multiple, or **left-drag empty space to
+  box-select** (Shift+drag adds). Dragging any selected object or using the
+  arrow keys moves the whole selection together.
 - **Rotate / duplicate / delete** with the toolbar or `Q` / `E`, `Ctrl+D`,
   `Delete`. Buildings and interior pieces rotate freely in **1° steps** — their
   oriented colliders (OBB), roof slopes and eave climb lips rotate with them

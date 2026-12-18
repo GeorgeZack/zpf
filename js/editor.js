@@ -154,6 +154,7 @@ let pointerWorld = { x: 0, z: 0 };
 let spaceHeld = false;
 let panState = null;
 let orbitState = null;
+let boxSelectState = null;
 const moveKeys = new Set();
 let shiftHeld = false;
 let dragState = null;
@@ -1265,7 +1266,7 @@ function renderMultiInspector() {
     </div>
     <div class="insp-section">
       <div class="insp-section-title">Tips</div>
-      <div class="help-text">Shift+click to add or remove objects from the selection. Q / E rotate each selected object around its own centre.</div>
+      <div class="help-text">Drag any selected object (or use arrow keys) to move the whole group. Shift+click toggles individual objects; left-drag on empty space box-selects (hold Shift to add). Q / E rotate each selected object around its own centre.</div>
     </div>
   `;
 }
@@ -2088,6 +2089,47 @@ function endPaint() {
   if (!selection.size && !selectedHandle) refreshInspector();
 }
 
+// ---------------------------------------------------------------- box selection
+const selectBoxEl = $('selectBox');
+function updateBoxSelectOverlay() {
+  if (!selectBoxEl) return;
+  if (!boxSelectState || !boxSelectState.moved) {
+    selectBoxEl.classList.add('hidden');
+    return;
+  }
+  const vr = viewport.getBoundingClientRect();
+  const x0 = Math.min(boxSelectState.startX, boxSelectState.curX) - vr.left;
+  const y0 = Math.min(boxSelectState.startY, boxSelectState.curY) - vr.top;
+  const x1 = Math.max(boxSelectState.startX, boxSelectState.curX) - vr.left;
+  const y1 = Math.max(boxSelectState.startY, boxSelectState.curY) - vr.top;
+  selectBoxEl.classList.remove('hidden');
+  selectBoxEl.style.left = `${x0}px`;
+  selectBoxEl.style.top = `${y0}px`;
+  selectBoxEl.style.width = `${Math.max(1, x1 - x0)}px`;
+  selectBoxEl.style.height = `${Math.max(1, y1 - y0)}px`;
+}
+
+function objectsInScreenRect(x0, y0, x1, y1) {
+  const left = Math.min(x0, x1), right = Math.max(x0, x1);
+  const top = Math.min(y0, y1), bottom = Math.max(y0, y1);
+  const cr = canvas.getBoundingClientRect();
+  const center = new THREE.Vector3();
+  const hits = [];
+  for (const [idx, g] of groupByIndex) {
+    if (!isVisibleChain(g)) continue;
+    g.updateWorldMatrix(true, true);
+    const box = new THREE.Box3().setFromObject(g);
+    if (box.isEmpty()) continue;
+    box.getCenter(center);
+    center.project(camera);
+    if (center.z < -1 || center.z > 1) continue;
+    const sx = cr.left + (center.x * 0.5 + 0.5) * cr.width;
+    const sy = cr.top + (-center.y * 0.5 + 0.5) * cr.height;
+    if (sx >= left && sx <= right && sy >= top && sy <= bottom) hits.push(idx);
+  }
+  return hits;
+}
+
 // ---------------------------------------------------------------- pointer events
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -2142,11 +2184,14 @@ canvas.addEventListener('pointerdown', (e) => {
       startObjectDrag(e);
     }
   } else {
-    if (!e.shiftKey) {
-      selection.clear();
-      selectedHandle = null;
-      refreshSelectionOutline(); refreshInspector(); updateStatus();
-    }
+    // Left-drag on empty space starts a screen-space box selection.
+    boxSelectState = {
+      startX: e.clientX, startY: e.clientY,
+      curX: e.clientX, curY: e.clientY,
+      additive: e.shiftKey,
+      moved: false,
+    };
+    updateBoxSelectOverlay();
   }
   e.preventDefault();
 });
@@ -2155,6 +2200,15 @@ canvas.addEventListener('pointermove', (e) => {
   const w = eventWorld(e);
   pointerWorld = w;
   if (terrainState) { terrainState.x = w.x; terrainState.z = w.z; }
+  if (boxSelectState) {
+    boxSelectState.curX = e.clientX;
+    boxSelectState.curY = e.clientY;
+    if (Math.hypot(boxSelectState.curX - boxSelectState.startX, boxSelectState.curY - boxSelectState.startY) > 4) {
+      boxSelectState.moved = true;
+    }
+    updateBoxSelectOverlay();
+    return;
+  }
   if (orbitState) {
     const dx = e.clientX - orbitState.lastX, dy = e.clientY - orbitState.lastY;
     orbitState.lastX = e.clientX; orbitState.lastY = e.clientY;
@@ -2194,6 +2248,24 @@ canvas.addEventListener('pointermove', (e) => {
 
 function finishPointer(e) {
   try { canvas.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+  if (boxSelectState) {
+    const bs = boxSelectState;
+    boxSelectState = null;
+    if (selectBoxEl) selectBoxEl.classList.add('hidden');
+    if (bs.moved) {
+      const picked = objectsInScreenRect(bs.startX, bs.startY, bs.curX, bs.curY);
+      if (!bs.additive) selection.clear();
+      for (const i of picked) {
+        if (bs.additive && selection.has(i)) continue; // Shift+drag adds
+        selection.add(i);
+      }
+      selectedHandle = null;
+    } else if (!bs.additive) {
+      selection.clear();
+      selectedHandle = null;
+    }
+    refreshSelectionOutline(); refreshInspector(); updateStatus();
+  }
   if (terrainState) {
     const st = terrainState;
     terrainState = null;
