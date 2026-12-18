@@ -334,10 +334,16 @@ chimneys, torches, trees or scenery left in the test area.
   state machine (idle/intrigued/aggressive) and tiny noise alert radius. They
   do not all hunt together by default. **Horde formation:** when 12+ lone
   zombies naturally bunch within a 3.2 m neighbour chain, they form a natural
-  horde that shares one consciousness: state/interest/alert trigger (if any
-  member sees/hears/is hit, the whole horde reacts), one idle roam direction,
-  and one Dijkstra flow field computed over a cached 1 m obstacle grid
-  covering the map bounds. A natural horde that drops below 12 living members
+  horde that shares one **goal/target object** and alert trigger (if any
+  member sees/hears/is hit, the whole horde reacts) — never one rigid movement
+  vector. Members independently steer toward that shared goal using the shared
+  flow field (one Dijkstra field over a cached 1 m obstacle grid), each with
+  its own personal slot around the goal (golden-angle distribution), gentle
+  weave, acceleration response, speed variation and local separation, so the
+  pack moves like a flock/herd of sheep instead of moving in lockstep. Idle
+  hordes pick the nearest lone zombie within 60 m as their goal object to
+  herd toward (snowballing), else a roaming point; the goal follows a moving
+  object until contact/recruitment. A natural horde that drops below 12 living members
   dissolves back into independent zombies. **Snowballing:** a horde recruits
   any lone zombie within ~4.4 m, and two hordes whose members come within
   ~5 m merge into one larger horde (24 + 12 → 36, etc.). The **Swarm +100**
