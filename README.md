@@ -97,11 +97,16 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
   overlays and the ground-paint layer are draped over the heightfield. Reset
   with **Reset terrain flat**.
 - **Tunnels**: the Tunnels palette contains earth-covered masonry pieces
-  (`portal`, `straight`, `corner`, `junction`, `chamber`, `support`) that cut an
-  opening in the terrain heightfield and provide their own floor/wall/ceiling
-  colliders. Connect portal/straight pieces for a passage, use corners/junctions
-  to branch, or a chamber for a larger room. Flatten terrain under a tunnel
-  footprint first for clean entrances.
+  (`portal`, `straight`, `slopeDown`, `slopePortal`, `corner`, `junction`,
+  `chamber`, `support`) that cut an opening in the terrain heightfield and
+  provide their own floor/wall/ceiling colliders. Connect portal/straight
+  pieces for a passage, use corners/junctions to branch, or a chamber for a
+  larger room. `slopeDown` / `slopePortal` descend in stepped levels from their
+  high **+Z** end (terrain level) to a low **−Z** end (`drop` metres down,
+  default 2.8 m) — connect a flat tunnel at the low end with its Inspector
+  **Elevation** set to `surface − drop`. Terrain heightfield must exist (use the
+  Terrain tool) so the ground mesh is cut for below-ground passages. Flatten
+  terrain under a tunnel footprint first for clean entrances.
 - **Ground texture painting**: press `P` (or the Paint button) and brush
   Cobble, Dirt, Grass, Mud, Ash, Blood or Eraser onto the ground with adjustable
   size and opacity. Strokes are stored in world space in `map.groundPaint` and

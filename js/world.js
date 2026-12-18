@@ -301,18 +301,29 @@ export function buildVillage(scene, opts = {}) {
       const t = groundTexture(); t.repeat.set(Math.max(1, w / 2.05), Math.max(1, d / 2.0));
       return std({ map: t, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1 });
     };
-    const outerTex = grassTexture();
-    outerTex.repeat.setScalar((map.ground && map.ground.outerRepeat) || 50);
-    const outer = new THREE.Mesh(
-      new THREE.CircleGeometry((map.ground && map.ground.outerRadius) || 80, 64),
-      std({ map: outerTex, roughness: 1 }),
-    );
-    outer.rotation.x = -Math.PI / 2;
-    outer.position.y = Math.min(-0.05, minH - 0.2);
-    outer.receiveShadow = true;
-    outer.name = 'ground-outer';
-    scene.add(outer);
-    groundPickMeshes.push(outer);
+    // Outer grass backdrop built as four strips outside map bounds so it can
+    // never slice through descending tunnels or underground spaces.
+    let minHedge = 0;
+    for (const v of terrain.heights) if (Number.isFinite(v) && v < minHedge) minHedge = v;
+    const outerY = Math.min(-0.05, minHedge - 0.2);
+    const addOuterStrip = (x0, z0, x1, z1) => {
+      const sw = x1 - x0, sd = z1 - z0;
+      if (sw <= 0.01 || sd <= 0.01) return;
+      const tex = grassTexture();
+      tex.repeat.set(Math.max(1, sw / 2.1), Math.max(1, sd / 2.1));
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(sw, sd), std({ map: tex, roughness: 1 }));
+      m.rotation.x = -Math.PI / 2;
+      m.position.set((x0 + x1) / 2, outerY, (z0 + z1) / 2);
+      m.receiveShadow = true;
+      m.name = 'ground-outer';
+      scene.add(m);
+      groundPickMeshes.push(m);
+    };
+    const FAR = 320;
+    addOuterStrip(-FAR, -FAR, FAR, b.minZ);           // north
+    addOuterStrip(-FAR, b.maxZ, FAR, FAR);            // south
+    addOuterStrip(-FAR, b.minZ, b.minX, b.maxZ);      // west
+    addOuterStrip(b.maxX, b.minZ, FAR, b.maxZ);       // east
 
     // Grass terrain sheet covering the whole map bounds (also fills spaces
     // between cobbled town/overlay pieces).

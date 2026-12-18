@@ -1743,6 +1743,68 @@ export function createCatalog(ctx) {
     ctx.addTerrainOpening(o.x, o.z, outerW, outerD, o.ry || 0);
   }
 
+  function buildTunnelSlope(o, g, portal = false) {
+    const dim = tunnelDims(o);
+    const w = dim.w, h = dim.h, wallT = dim.wallT, floorT = dim.floorT, roofT = dim.roofT;
+    const capT = dim.capT, cover = dim.cover;
+    const len = o.len ?? 6.0;
+    const drop = Math.max(0.5, Math.min(12, o.drop ?? 2.8));
+    const steps = Math.max(Math.ceil(drop / 0.48) + 1, Math.min(24, Math.round(o.steps ?? 8)));
+    const outerW = dim.outerW;
+    const clearTop = dim.clearTop;
+    const totalH = dim.totalH;
+    const stepD = len / steps;
+    const stepH = drop / (steps - 1);
+    // high end at +Z (shift 0), low end at -Z (floor shifted by -drop)
+    for (let i = 0; i < steps; i++) {
+      const shift = -drop * (i / (steps - 1));
+      const zc = len / 2 - (i + 0.5) * stepD;
+      const floorTop = shift + floorT;
+      const clear = shift + clearTop;
+      const top = shift + totalH;
+      // solid stepped floor (filled down below the lowest step so no gaps/void show)
+      const stepBottom = -drop - 0.6;
+      const stepHgt = floorTop - stepBottom;
+      const floorMesh = addBox(g, outerW, stepHgt, stepD + 0.015, tunnelFloorMat, 0, (floorTop + stepBottom) / 2, zc);
+      ctx.addGroundPick(floorMesh);
+      addLocalObbCollider(o, 0, zc, outerW, stepD + 0.015, floorTop, stepBottom);
+      // inner side walls + colliders
+      for (const sx of [-1, 1]) {
+        const x = sx * (w / 2 + wallT / 2);
+        addBox(g, wallT, h, stepD + 0.015, tunnelInnerMat, x, floorTop + h / 2, zc);
+        addLocalObbCollider(o, x, zc, wallT, stepD + 0.015, clear, floorTop);
+        // exterior earth berm skirts
+        const bx = sx * (outerW / 2 + cover / 2);
+        addBox(g, cover, totalH, stepD + 0.015, tunnelEarthMat, bx, shift + totalH / 2, zc);
+        addLocalObbCollider(o, bx, zc, cover, stepD + 0.015, top, shift);
+      }
+      // ceiling slab + earth cap
+      addBox(g, outerW, roofT, stepD + 0.015, tunnelInnerMat, 0, clear + roofT / 2, zc);
+      addBox(g, outerW + cover * 2, capT, stepD + 0.015, tunnelEarthMat, 0, clear + roofT + capT / 2, zc);
+      addLocalObbCollider(o, 0, zc, outerW + cover * 2, stepD + 0.015, top, clear);
+      // warm lantern every couple of steps on alternating walls
+      if (i % 2 === 0) {
+        const sx = i % 4 === 0 ? -1 : 1;
+        addBox(g, 0.1, 0.22, 0.3, tunnelLampMat, sx * (w / 2 - 0.07), floorTop + 1.85, zc, { cast: false });
+        addBox(g, 0.06, 0.08, 0.44, ironMat, sx * (w / 2 - 0.11), floorTop + 1.98, zc, { cast: false });
+      }
+    }
+    if (portal) {
+      // surface arch facade at the high (+Z) end
+      const zFace = len / 2 + 0.2;
+      const pillarW = 0.8, pillarX = w / 2 + pillarW / 2 - 0.02;
+      for (const sx of [-1, 1]) {
+        addBox(g, pillarW, totalH + 0.25, 0.8, tunnelStoneMat, sx * pillarX, (totalH + 0.25) / 2, zFace);
+        addBox(g, pillarW + 0.18, 0.22, 0.95, stoneDarkMat, sx * pillarX, totalH + 0.3, zFace, { cast: false });
+        addLocalObbCollider(o, sx * pillarX, zFace, pillarW, 0.8, totalH + 0.25, 0);
+      }
+      addBox(g, w + pillarW * 2 + 0.8, 0.72, 0.9, tunnelStoneMat, 0, clearTop + 0.34, zFace);
+      addBox(g, w + pillarW * 2 + 1.0, 0.16, 1.05, stoneDarkMat, 0, clearTop + 0.73, zFace, { cast: false });
+      addLocalObbCollider(o, 0, zFace, w + pillarW * 2 + 0.8, 0.9, totalH + 0.1, clearTop);
+    }
+    ctx.addTerrainOpening(o.x, o.z, outerW, len, o.ry || 0);
+  }
+
   function buildTunnelSupport(o, g) {
     const w = o.w ?? 3.0, h = o.h ?? 2.6;
     for (const sx of [-1, 1]) {
@@ -1933,6 +1995,8 @@ export function createCatalog(ctx) {
       children: {
         portal: leaf('tunnels.portal', 'Tunnel portal (stone arch, open both ends)', { w: 3.2, len: 3.6, h: 2.8 }, (o, g) => buildTunnelStraight(o, g, true)),
         straight: leaf('tunnels.straight', 'Tunnel straight (earth-covered gallery)', { w: 3.2, len: 6.0, h: 2.8 }, (o, g) => buildTunnelStraight(o, g, false)),
+        slopeDown: leaf('tunnels.slopeDown', 'Tunnel slope down (high +Z entry → low -Z)', { w: 3.2, len: 6.0, h: 2.8, drop: 2.8, steps: 8 }, (o, g) => buildTunnelSlope(o, g, false)),
+        slopePortal: leaf('tunnels.slopePortal', 'Tunnel slope portal (arch +Z entry, descends to -Z)', { w: 3.2, len: 6.0, h: 2.8, drop: 2.8, steps: 8 }, (o, g) => buildTunnelSlope(o, g, true)),
         corner: leaf('tunnels.corner', 'Tunnel corner (open +X / +Z sides)', { w: 3.2, h: 2.8 }, buildTunnelCorner),
         junction: leaf('tunnels.junction', 'Tunnel junction (4-way)', { w: 3.2, d: 3.2, h: 2.8 }, buildTunnelJunction),
         chamber: leaf('tunnels.chamber', 'Tunnel chamber (6 m, open all sides)', { w: 6.0, d: 6.0, h: 3.0 }, buildTunnelJunction),
