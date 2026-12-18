@@ -1798,7 +1798,9 @@ export function createCatalog(ctx) {
       const stepHgt = floorTop - stepBottom;
       const floorMesh = addBox(g, outerW, stepHgt, stepD + 0.015, tunnelFloorMat, 0, (floorTop + stepBottom) / 2, zc);
       ctx.addGroundPick(floorMesh);
-      addLocalObbCollider(o, 0, zc, outerW, stepD + 0.015, floorTop, stepBottom);
+      const stepFloorCol = addLocalObbCollider(o, 0, zc, outerW, stepD + 0.015, floorTop, stepBottom);
+      stepFloorCol.navFloor = true;   // walkable ramp, not a flow obstacle
+      stepFloorCol.navRamp = true;    // connects surface <-> tunnel navigation layers
       // inner side walls + colliders
       for (const sx of [-1, 1]) {
         const x = sx * (w / 2 + wallT / 2);

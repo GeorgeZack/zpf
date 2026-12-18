@@ -230,6 +230,7 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   - `debugState()`, `physics()`, `catalog`, `instances`, `ropes`, `flags`
   - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
   - `perf()`, `invincible()`, `stealth()`, `swarmInfo()`, `hordeCheck()`
+  - `flowGridInfo()`, `flowProbe(tx,tz,ty, x,z,y)` (layer/doorway path diagnostics)
 
 ## Catalog & hand-authored map
 
@@ -338,41 +339,61 @@ chimneys, torches, trees or scenery left in the test area.
   member sees/hears/is hit, the whole horde reacts) — never one rigid movement
   vector. Members independently steer toward that shared goal using the shared
   flow field (one Dijkstra field over a cached 1 m obstacle grid), each with
-  its own personal slot around the goal (golden-angle distribution), gentle
-  weave, acceleration response, speed variation and local separation, so the
-  pack moves like a flock/herd of sheep instead of moving in lockstep. Idle
-  hordes pick the nearest lone zombie within 60 m as their goal object to
-  herd toward (snowballing), else a roaming point; the goal follows a moving
-  object until contact/recruitment. A natural horde that drops below 12 living members
-  dissolves back into independent zombies. **Snowballing:** a horde recruits
-  any lone zombie within ~4.4 m, and two hordes whose members come within
-  ~5 m merge into one larger horde (24 + 12 → 36, etc.). The **Swarm +100**
-  debug button or `H` still injects a pre-formed 100-zombie aggressive debug
-  horde (exempt from the dozen minimum) for stress testing.
+  a personal slot around the goal (golden-angle distribution), gentle weave,
+  acceleration response, speed variation and local separation, so the pack
+  moves like a flock/herd of sheep instead of moving in lockstep. The shared
+  directing node and per-zombie headings are smoothed (aim point eases at
+  ~4.2/s, headings ease independently) so direction changes ramp smoothly
+  instead of snapping. Idle hordes pick the nearest lone zombie within 60 m as
+  their goal object to herd toward (snowballing), else a roaming point; the
+  goal follows a moving object until contact/recruitment. **Inactivity
+  lifecycle:** a natural horde that drops below 12 living members dissolves
+  into loners; an idle natural horde with no action for ~8 s splits into two
+  smaller hordes (each ≥12) that roam in opposite directions with a 12 s
+  merge grace period, and after ~14 s idle it dissolves fully into independent
+  loners (16 s reform cooldown prevents immediate regrouping). **Snowballing:**
+  a horde recruits any lone zombie within ~4.4 m (unless on reform cooldown),
+  and two hordes whose members come within ~5 m merge into one larger horde
+  (24 + 12 → 36, etc.). The **Swarm +100** debug button or `H` still injects
+  a pre-formed 100-zombie aggressive debug horde (exempt from splitting) for
+  stress testing.
   Members steer by the smooth bilinear gradient of the shared distance field
   (curving around barriers instead of jittering on discrete directions), with
   local separation and collision; no per-zombie A*/pathfinder. Goal cells and
-  cached fields are shared, and when the player stands on a roof or inside a
-  blocked footprint the goal cell uses hysteresis so it stays on one side of
-  the building/barrel instead of flipping and sending the horde back and
-  forth. Separate hordes and loners are sorted with a coarse spatial hash each
-  0.45 s for formation/recruitment/merging. Separation uses a per-frame
-  spatial hash (not all-pairs), loners chasing the same player share one solo
-  flow field, and swarms chasing the same target share a cached flow field, so
-  stacked waves stay fast. Zombies have
-  broader collision/separation radii and larger sprites, spreading out into an
+  cached fields are shared, and the goal cell uses hysteresis so it stays on
+  one side of roofs/props/barrels instead of flipping and sending the horde
+  back and forth. **No omniscience:** zombies only know the player's **last
+  seen or heard position** (including its elevation). If they lose sight they
+  converge on that spot and search random points within ~7.5 m of it,
+  re-targeting every ~2 s; they do not track the live player. They only keep
+  chasing while they actually see/hear the player, and give up after ~16 s of
+  unsuccessful search (or ~6 s once truly gone: >42 m away or >6.5 m out of
+  vertical reach). Sight and noise do not cross between tunnel and surface
+  levels; loud events can carry a bit further vertically. Separate hordes and
+  loners are sorted with a coarse spatial hash each 0.45 s for
+  formation/recruitment/merging. Separation uses a per-frame spatial hash (not
+  all-pairs), loners chasing the same player share one solo flow field, and
+  swarms chasing the same target share a cached flow field, so stacked waves
+  stay fast. **Two-layer navigation:** the 1 m flow grid has a surface layer
+  (including hollow-building interiors — doorways are passable) and an
+  underground tunnel layer, connected only at tagged tunnel-ramp cells
+  (`navRamp`). Zombie collision is vertical-aware (steps/floors, under
+  ceilings/lintels), so hordes can follow the player down tunnel portals,
+  through flat galleries and into furnished interiors. Zombies have broader
+  collision/separation radii and larger sprites, spreading out into an
   imposing crowd instead of collapsing into one blob. **Instanced zombie
   rendering**: all live/dying zombies render in ONE camera-facing
   `InstancedMesh` sampling the single zombie atlas texture (per-instance UV
   cell + tint/flash), and all corpses render in a second `InstancedMesh` over a
   packed 3-variant corpse strip. 1,000 zombies therefore add only ~3 draw calls
-  instead of ~1,000 sprite draw calls. **Aggro persistence & scatter:** once a
-  swarm engages it stays aggressive while the player is nearby even if line of
-  sight is lost (e.g. standing still on a roof/behind cover); it only gives up
-  after ~6 s unseen once the nearest zombie is more than 42 m away or the
-  player is more than 6.5 m above their reach. Zombies that lose interest
-  scatter outward and keep slowly wandering when idle rather than freezing in
-  a star-shaped clump, and separation keeps them spread out.
+  instead of ~1,000 sprite draw calls. To keep close-crowd fill rate high, the
+  zombie material is opaque alpha-tested cutout (no blending), instances are
+  sorted nearest-first for early-depth rejection, fog-far/behind-camera
+  zombies are culled from the instance buffer, and WebAudio groans are globally
+  throttled (~0.3 s minimum gap) instead of firing hundreds per second.
+  Zombies that lose interest scatter outward and keep slowly wandering when
+  idle rather than freezing in a star-shaped clump, and separation keeps them
+  spread out.
 - **Stealth, sound & zombie interest** — hold `C` (or `SNEAK` on touch) to
   crouch-walk: movement drops to ~1.55 m/s, the camera lowers, and footsteps
   shrink to a ~0.7 m noise radius (walking ~3.2 m, sprinting ~6.8 m). Landing
@@ -400,6 +421,9 @@ chimneys, torches, trees or scenery left in the test area.
   knockback, blood/dust particles, hitmarkers, heal-on-kill.
 - **Waves** — clear the targets and a slightly larger band of independent
   zombies shambles in; whoever clusters together becomes a growing horde.
+- **Menus & pause** — the start/pause/death overlay is intentionally minimal:
+  title, action button and a compact key list only. Pausing freezes the camera
+  exactly where the player was (no jump back to spawn or attract pan).
 - **Sound** — tiny WebAudio synth SFX, no audio files.
 
 ## Layout

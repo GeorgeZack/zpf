@@ -263,68 +263,51 @@ body.touch-ui #debugPanel { left: 12px; top: 66px; transform: none; }
 }
 #loadError { display: none; cursor: default; z-index: 30; }
 .panel {
-  max-width: 620px;
+  max-width: 540px;
   text-align: center;
   background: linear-gradient(180deg, rgba(38, 28, 20, 0.94), rgba(24, 17, 16, 0.96));
   border: 1px solid #8a734f;
   outline: 4px solid rgba(20, 14, 10, 0.55);
   box-shadow: 0 18px 60px rgba(0, 0, 0, 0.75);
-  padding: 30px 38px 26px;
-}
-.panel .skull {
-  font-size: 44px;
-  color: #a9b183;
-  text-shadow: 0 0 18px rgba(140, 160, 90, 0.55);
-  line-height: 1;
+  padding: 20px 26px 18px;
 }
 .panel h1 {
-  font-size: clamp(44px, 8vw, 76px);
-  letter-spacing: 0.18em;
+  font-size: clamp(32px, 6vw, 48px);
+  letter-spacing: 0.16em;
   color: #f0dfb2;
-  margin: 4px 0 0 0.18em;
+  margin: 0 0 0 0.16em;
   text-shadow: 0 3px 0 #5a3a20, 0 6px 22px rgba(0, 0, 0, 0.8);
-}
-.panel .subtitle {
-  letter-spacing: 0.42em;
-  font-size: clamp(10px, 2vw, 14px);
-  color: #b8a67e;
-  margin: 2px 0 16px 0.42em;
-}
-.panel p {
-  font-size: 16px;
-  line-height: 1.55;
-  color: #ddcda8;
-  margin-bottom: 20px;
 }
 #overlayBtn {
   display: inline-block;
-  font-size: 19px;
+  font-size: 17px;
   font-weight: bold;
   letter-spacing: 0.12em;
   color: #1d130b;
   background: linear-gradient(180deg, #d9b96e, #b08d42);
   border: 1px solid #e8d194;
   box-shadow: 0 4px 0 #6e5426, 0 8px 20px rgba(0, 0, 0, 0.6);
-  padding: 12px 34px;
-  margin-bottom: 20px;
+  padding: 9px 28px;
+  margin: 12px 0 14px;
 }
 #overlay:hover #overlayBtn { filter: brightness(1.09); }
+#loadError p {
+  font-size: 14px;
+  line-height: 1.55;
+  color: #ddcda8;
+  margin-top: 12px;
+}
+#loadError { cursor: default; }
 .panel .controls {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 6px 16px;
-  font-size: 13.5px;
+  gap: 5px 13px;
+  font-size: 12.5px;
   color: #c9b995;
-  margin-bottom: 12px;
+  margin-bottom: 0;
 }
 .panel .controls b { color: #f0dfb2; }
-.panel .flavour {
-  font-size: 12.5px;
-  font-style: italic;
-  line-height: 1.5;
-  color: #9a8a68;
-}
 
 /* ---------- touch controls (shown only in touch UI mode) ---------- */
 #touchControls { display: none; }
