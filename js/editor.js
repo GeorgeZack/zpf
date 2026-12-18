@@ -1,0 +1,1979 @@
+// ZPF Level Editor
+// A lightweight top-down Three.js editor for the ZPF prefab maps.
+//
+// Features: drag/drop prefabs, select/move/rotate/duplicate/delete, live
+// inspector, snap-to-grid, undo/redo, ground texture painting, player/zombie
+// spawn handles, localStorage drafts (also loaded by the game via map.js),
+// JSON/JS import & export, and playtest launch.
+
+import * as THREE from 'three';
+import {
+  MAPS, getMap, normalizeMapId, resolveBuiltinMapId,
+  loadDraftMap, saveDraftMap, deleteDraftMap, listDraftMapIds,
+} from './map.js';
+import { buildVillage } from './world.js';
+import {
+  GROUND_TEXTURE_INFO, texturePreviewDataUrl, drawPaintDab,
+} from './ground-paint.js';
+
+// ---------------------------------------------------------------- utilities
+const $ = (id) => document.getElementById(id);
+const clone = (v) => (typeof structuredClone === 'function' ? structuredClone(v) : JSON.parse(JSON.stringify(v)));
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const normAngle = (a) => {
+  a = a % (Math.PI * 2);
+  if (a > Math.PI) a -= Math.PI * 2;
+  if (a <= -Math.PI) a += Math.PI * 2;
+  return a;
+};
+const deg = (rad) => rad * 180 / Math.PI;
+const rad = (d) => d * Math.PI / 180;
+const round3 = (n) => Math.round(n * 1000) / 1000;
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const prettyKey = (k) => k.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
+
+let toastTimer = 0;
+function showToast(msg, isError = false) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.toggle('error', isError);
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), isError ? 3200 : 2000);
+}
+
+function downloadFile(filename, text, mime) {
+  const blob = new Blob([text], { type: mime || 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+// ---------------------------------------------------------------- DOM refs
+const canvas = $('editorCanvas');
+const viewport = $('viewport');
+const mapSelect = $('mapSelect');
+const paletteEl = $('palette');
+const paletteSearch = $('paletteSearch');
+const inspectorEl = $('inspector');
+const inspectorHint = $('inspectorHint');
+const statusCursor = $('statusCursor');
+const statusSel = $('statusSel');
+const statusZoom = $('statusZoom');
+const saveStateEl = $('saveState');
+const toastEl = $('toast');
+
+// ---------------------------------------------------------------- three setup
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1b232c);
+
+const camera = new THREE.OrthographicCamera(-20, 20, 20, -20, 0.1, 400);
+camera.up.set(0, 0, -1);
+camera.position.set(0, 120, 0);
+camera.lookAt(0, 0, 0);
+
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: false });
+} catch (err) {
+  document.body.innerHTML = '<div style="padding:40px;font-family:sans-serif;color:#eee">WebGL could not be initialised: ' + escapeHtml(err.message) + '</div>';
+  throw err;
+}
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const hemi = new THREE.HemisphereLight(0xdce8ff, 0x3a3226, 1.15);
+scene.add(hemi);
+const ambient = new THREE.AmbientLight(0xffffff, 0.55);
+scene.add(ambient);
+const sun = new THREE.DirectionalLight(0xfff1d6, 2.1);
+sun.position.set(-35, 70, 22);
+scene.add(sun);
+const fill = new THREE.DirectionalLight(0xbcd4ff, 0.35);
+fill.position.set(30, 40, -20);
+scene.add(fill);
+
+let container = new THREE.Group();
+container.name = 'EditorWorld';
+scene.add(container);
+const markersRoot = new THREE.Group();
+markersRoot.name = 'Markers';
+scene.add(markersRoot);
+const herbRoot = new THREE.Group();
+herbRoot.name = 'HerbMarkers';
+scene.add(herbRoot);
+const selectionRoot = new THREE.Group();
+selectionRoot.name = 'SelectionOverlay';
+scene.add(selectionRoot);
+const gridGroup = new THREE.Group();
+gridGroup.name = 'EditorGrid';
+scene.add(gridGroup);
+const brushGroup = new THREE.Group();
+brushGroup.name = 'BrushRing';
+brushGroup.visible = false;
+scene.add(brushGroup);
+
+// ---------------------------------------------------------------- editor state
+let currentMapId = normalizeMapId(new URLSearchParams(location.search).get('map') || 'market-town');
+let map = null;
+let world = null;
+let catalogIndex = {};
+let catalogTree = null;
+
+let history = [];
+let historyIdx = -1;
+let savedSnapshot = '';
+let dirty = false;
+
+let selection = new Set();
+let selectedHandle = null; // { kind: 'playerSpawn' } | { kind: 'zombie', index }
+let groupByIndex = new Map(); // map object index -> Three group (herbs use editor markers)
+
+let tool = 'select';
+let snapToGrid = true;
+let gridSize = 0.5;
+let showGrid = true;
+let rotSnapDeg = 15;
+
+let panX = 0, panZ = 0, zoom = 0.4;
+let paintCtx = null, paintTexture = null, paintDirty = false;
+let brush = { tex: 'dirt', size: 2.4, opacity: 0.85 };
+
+const GROUND_CONSTANT = 40; // ortho frustum height at zoom 1
+const raycaster = new THREE.Raycaster();
+const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const pointerNDC = new THREE.Vector2();
+let pointerWorld = { x: 0, z: 0 };
+
+// interaction state
+let spaceHeld = false;
+let panState = null;
+let dragState = null;
+let paintState = null;
+let paletteDragActive = false;
+
+// shared marker geometries / materials (owned by the editor)
+const markerGeos = {
+  ring: new THREE.RingGeometry(0.32, 0.5, 28),
+  inner: new THREE.CircleGeometry(0.12, 16),
+  arrow: new THREE.ConeGeometry(0.3, 0.85, 3),
+  zombieRing: new THREE.RingGeometry(0.24, 0.38, 20),
+  herbRing: new THREE.RingGeometry(0.2, 0.36, 18),
+  herbCore: new THREE.OctahedronGeometry(0.17, 0),
+};
+const markerMats = {
+  player: new THREE.MeshBasicMaterial({ color: 0x7fe28a, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: 0.95 }),
+  playerArrow: new THREE.MeshBasicMaterial({ color: 0xd8ffe0, depthTest: false, transparent: true, opacity: 0.95 }),
+  zombie: new THREE.MeshBasicMaterial({ color: 0xff6b58, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: 0.9 }),
+  herb: new THREE.MeshBasicMaterial({ color: 0x86efac, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: 0.9 }),
+  herbCore: new THREE.MeshBasicMaterial({ color: 0xbef7c9, depthTest: false }),
+  selHandle: new THREE.MeshBasicMaterial({ color: 0xf2c14e, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: 0.95 }),
+};
+
+const brushRingMat = new THREE.MeshBasicMaterial({ color: 0xf2e8d0, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: 0.9 });
+const brushRing = new THREE.Mesh(new THREE.RingGeometry(0.94, 1.0, 64), brushRingMat);
+brushRing.rotation.x = -Math.PI / 2;
+brushRing.renderOrder = 950;
+brushGroup.add(brushRing);
+const brushDot = new THREE.Mesh(new THREE.CircleGeometry(0.035, 12), brushRingMat);
+brushDot.rotation.x = -Math.PI / 2;
+brushDot.position.y = 0.01;
+brushRing.add(brushDot);
+
+const gridMatMinor = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.07, depthWrite: false });
+const gridMatMajor = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.16, depthWrite: false });
+const gridMatBorder = new THREE.LineBasicMaterial({ color: 0xb071ff, transparent: true, opacity: 0.65, depthWrite: false });
+
+// ---------------------------------------------------------------- selection helpers
+function clearChildren(group) {
+  while (group.children.length) group.remove(group.children[0]);
+}
+
+function disposeTree(root) {
+  const mats = new Set();
+  root.traverse((o) => {
+    if (o.geometry && o.geometry.dispose) o.geometry.dispose();
+    if (o.material) {
+      const list = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of list) mats.add(m);
+    }
+  });
+  for (const m of mats) {
+    for (const k of ['map', 'alphaMap', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap']) {
+      if (m[k] && m[k].dispose) m[k].dispose();
+    }
+    if (m.dispose) m.dispose();
+  }
+}
+
+function ensureMapShape(m) {
+  if (!Array.isArray(m.objects)) m.objects = [];
+  if (!Array.isArray(m.zombieSpawns)) m.zombieSpawns = [];
+  if (!m.bounds) m.bounds = { minX: -30, maxX: 30, minZ: -24, maxZ: 34 };
+  if (!m.playerSpawn) m.playerSpawn = { x: 0, z: 8, yaw: 0 };
+  if (!m.groundPaint) m.groundPaint = { strokes: [] };
+  if (!Array.isArray(m.groundPaint.strokes)) m.groundPaint.strokes = [];
+  return m;
+}
+
+// ---------------------------------------------------------------- catalog
+function flattenCatalog(tree) {
+  const idx = {};
+  const walk = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.id && node.defaults) { idx[node.id] = node; return; }
+    if (node.children) Object.values(node.children).forEach(walk);
+  };
+  if (tree) Object.values(tree).forEach(walk);
+  return idx;
+}
+
+const CATEGORY_GLYPHS = {
+  house: 'HS', timber: 'HS', stone: 'HS', stone2: 'HS', wood: 'HS',
+  church: 'CH', tower: 'TW', nave: 'CH', tavern: 'TN',
+  fortification: 'WL', wall: 'WL', gate: 'GT', market: 'MK',
+  well: 'WL', stall: 'ST', cart: 'CT', table: 'TB',
+  yard: 'YD', fence: 'FN', gravestone: 'GS', poles: 'LP',
+  lampPost: 'LP', props: 'PR', barrel: 'BR', crate: 'CR',
+  sack: 'SK', hayBale: 'HY', traversal: 'TR', tightrope: 'RP',
+  flag: 'FL', pickups: 'PK', herb: 'HB',
+};
+
+function glyphForPrefab(id) {
+  const parts = id.split('.');
+  const leaf = parts[parts.length - 1];
+  const sub = parts.length > 2 ? parts[2] : parts[1];
+  return CATEGORY_GLYPHS[leaf] || CATEGORY_GLYPHS[sub] || parts[0].slice(0, 2).toUpperCase();
+}
+
+function buildPalette() {
+  const tree = world?.catalog || {};
+  const sections = [];
+  for (const [catKey, catNode] of Object.entries(tree)) {
+    const leaves = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.id && node.defaults) { leaves.push(node); return; }
+      if (node.children) Object.values(node.children).forEach(walk);
+    };
+    if (catNode?.children) Object.values(catNode.children).forEach(walk);
+    if (leaves.length) sections.push({ key: catKey, label: catNode.label || catKey, leaves });
+  }
+  let total = 0;
+  paletteEl.innerHTML = '';
+  for (const sec of sections) {
+    const details = document.createElement('details');
+    details.open = true;
+    details.dataset.section = sec.key;
+    const summary = document.createElement('summary');
+    summary.innerHTML = `<span>${escapeHtml(sec.label)}</span><span class="count">${sec.leaves.length}</span>`;
+    details.appendChild(summary);
+    const items = document.createElement('div');
+    items.className = 'palette-items';
+    for (const leaf of sec.leaves) {
+      total++;
+      const card = document.createElement('div');
+      card.className = 'prefab-card';
+      card.draggable = true;
+      card.dataset.prefab = leaf.id;
+      card.dataset.search = `${leaf.label} ${leaf.id}`.toLowerCase();
+      card.title = `${leaf.label}\n${leaf.id}\nDrag onto the map (double-click to place at view centre)`;
+      card.innerHTML = `<span class="glyph">${glyphForPrefab(leaf.id)}</span><span class="txt"><div class="label">${escapeHtml(leaf.label || leaf.id)}</div><div class="id">${escapeHtml(leaf.id)}</div></span>`;
+      card.addEventListener('dragstart', (e) => {
+        e.dataTransfer.setData('text/plain', leaf.id);
+        e.dataTransfer.effectAllowed = 'copy';
+        card.classList.add('dragging');
+        paletteDragActive = true;
+        document.body.dataset.draggingPrefab = leaf.id;
+      });
+      card.addEventListener('dragend', () => {
+        card.classList.remove('dragging');
+        paletteDragActive = false;
+        delete document.body.dataset.draggingPrefab;
+        $('dropHint').classList.add('hidden');
+      });
+      card.addEventListener('dblclick', () => addPrefabAt(leaf.id, panX, panZ));
+      items.appendChild(card);
+    }
+    details.appendChild(items);
+    paletteEl.appendChild(details);
+  }
+  $('prefabCount').textContent = `${total} prefabs`;
+  filterPalette();
+}
+
+function filterPalette() {
+  const q = paletteSearch.value.trim().toLowerCase();
+  for (const details of paletteEl.querySelectorAll('details')) {
+    let visible = 0;
+    for (const card of details.querySelectorAll('.prefab-card')) {
+      const match = !q || card.dataset.search.includes(q);
+      card.style.display = match ? '' : 'none';
+      if (match) visible++;
+    }
+    details.style.display = visible ? '' : 'none';
+    if (q && visible) details.open = true;
+  }
+}
+
+// ---------------------------------------------------------------- world rebuild
+function buildGrid() {
+  for (const child of gridGroup.children) child.geometry?.dispose();
+  clearChildren(gridGroup);
+  const b = map.bounds;
+  const step = Math.max(0.1, gridSize);
+  const minor = [];
+  const major = [];
+  const eps = 1e-4;
+  const isMajor = (v) => Math.abs(v / 5 - Math.round(v / 5)) < 1e-6;
+  const addLine = (arr, x1, z1, x2, z2) => { arr.push(x1, 0.1, z1, x2, 0.1, z2); };
+  for (let x = Math.ceil(b.minX / step) * step; x <= b.maxX + eps; x += step) {
+    addLine(isMajor(x) ? major : minor, x, b.minZ, x, b.maxZ);
+  }
+  for (let z = Math.ceil(b.minZ / step) * step; z <= b.maxZ + eps; z += step) {
+    addLine(isMajor(z) ? major : minor, b.minX, z, b.maxX, z);
+  }
+  const mk = (arr, mat) => {
+    if (!arr.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
+    const lines = new THREE.LineSegments(geo, mat);
+    lines.renderOrder = 4;
+    gridGroup.add(lines);
+  };
+  mk(minor, gridMatMinor);
+  mk(major, gridMatMajor);
+  const border = [
+    b.minX, 0.11, b.minZ, b.maxX, 0.11, b.minZ,
+    b.maxX, 0.11, b.minZ, b.maxX, 0.11, b.maxZ,
+    b.maxX, 0.11, b.maxZ, b.minX, 0.11, b.maxZ,
+    b.minX, 0.11, b.maxZ, b.minX, 0.11, b.minZ,
+  ];
+  const bgeo = new THREE.BufferGeometry();
+  bgeo.setAttribute('position', new THREE.Float32BufferAttribute(border, 3));
+  const blines = new THREE.LineSegments(bgeo, gridMatBorder);
+  blines.renderOrder = 4;
+  gridGroup.add(blines);
+  gridGroup.visible = showGrid;
+}
+
+function surfaceYAt(x, z) {
+  if (!world) return 0;
+  const rc = new THREE.Raycaster(new THREE.Vector3(x, 150, z), new THREE.Vector3(0, -1, 0), 0, 300);
+  const hits = rc.intersectObject(container, true);
+  for (const h of hits) {
+    // ignore the huge outer backdrop and the transparent paint plane
+    if (h.object.name === 'ground-outer' || h.object.name === 'ground-paint') continue;
+    return h.point.y;
+  }
+  return 0;
+}
+
+function rebuildHerbMarkers() {
+  clearChildren(herbRoot);
+  if (!world) return;
+  container.updateMatrixWorld(true);
+  map.objects.forEach((o, i) => {
+    if (o.prefab !== 'pickups.herb') return;
+    const x = o.x ?? 0, z = o.z ?? 0;
+    const y = surfaceYAt(x, z) + 0.16;
+    const g = new THREE.Group();
+    g.position.set(x, y, z);
+    const ring = new THREE.Mesh(markerGeos.herbRing, markerMats.herb);
+    ring.rotation.x = -Math.PI / 2;
+    ring.renderOrder = 900;
+    g.add(ring);
+    const core = new THREE.Mesh(markerGeos.herbCore, markerMats.herbCore);
+    core.position.y = 0.22;
+    core.renderOrder = 900;
+    g.add(core);
+    g.userData.mapIndex = i;
+    g.userData.editorMarker = 'herb';
+    herbRoot.add(g);
+    groupByIndex.set(i, g);
+  });
+}
+
+function rebuildSpawnMarkers() {
+  clearChildren(markersRoot);
+  const sp = map.playerSpawn;
+  const pg = new THREE.Group();
+  pg.position.set(sp.x ?? 0, 0.16, sp.z ?? 0);
+  pg.rotation.y = sp.yaw ?? 0;
+  const pr = new THREE.Mesh(markerGeos.ring, markerMats.player);
+  pr.rotation.x = -Math.PI / 2;
+  pr.renderOrder = 910;
+  pg.add(pr);
+  const inner = new THREE.Mesh(markerGeos.inner, markerMats.player);
+  inner.rotation.x = -Math.PI / 2;
+  inner.renderOrder = 910;
+  pg.add(inner);
+  const arrow = new THREE.Mesh(markerGeos.arrow, markerMats.playerArrow);
+  arrow.rotation.x = -Math.PI / 2;
+  arrow.position.set(0, 0.08, -0.32);
+  arrow.renderOrder = 910;
+  pg.add(arrow);
+  pg.userData.editorHandle = { kind: 'playerSpawn' };
+  pg.name = 'PlayerSpawnMarker';
+  markersRoot.add(pg);
+
+  (map.zombieSpawns || []).forEach((zs, i) => {
+    const zg = new THREE.Group();
+    zg.position.set(zs.x ?? 0, 0.15, zs.z ?? 0);
+    const ring = new THREE.Mesh(markerGeos.zombieRing, markerMats.zombie);
+    ring.rotation.x = -Math.PI / 2;
+    ring.renderOrder = 905;
+    zg.add(ring);
+    const dot = new THREE.Mesh(markerGeos.inner, markerMats.zombie);
+    dot.rotation.x = -Math.PI / 2;
+    dot.scale.setScalar(0.75);
+    dot.renderOrder = 905;
+    zg.add(dot);
+    zg.userData.editorHandle = { kind: 'zombie', index: i };
+    zg.name = `ZombieSpawnMarker_${i}`;
+    markersRoot.add(zg);
+  });
+}
+
+function rebuildWorld() {
+  ensureMapShape(map);
+  if (container) {
+    scene.remove(container);
+    disposeTree(container);
+  }
+  if (world?.paint?.texture) world.paint.texture.dispose();
+  container = new THREE.Group();
+  container.name = 'EditorWorld';
+  scene.add(container);
+
+  world = buildVillage(container, {
+    map, mapId: currentMapId, ignoreDraft: true, forcePaintCanvas: true, paintMaxDim: 1024,
+  });
+  if (!catalogIndex || Object.keys(catalogIndex).length === 0) {
+    catalogTree = world.catalog;
+    catalogIndex = flattenCatalog(world.catalog);
+  }
+  groupByIndex = new Map();
+  for (const inst of world.instances) groupByIndex.set(inst.mapIndex, inst.group);
+
+  paintCtx = world.paint ? world.paint.canvas.getContext('2d') : null;
+  paintTexture = world.paint?.texture || null;
+  paintDirty = false;
+
+  rebuildHerbMarkers();
+  rebuildSpawnMarkers();
+  buildGrid();
+  refreshSelectionOutline();
+}
+
+function selectedMarkerGroup() {
+  if (!selectedHandle) return null;
+  if (selectedHandle.kind === 'playerSpawn') return markersRoot.getObjectByName('PlayerSpawnMarker');
+  if (selectedHandle.kind === 'zombie') {
+    const g = markersRoot.getObjectByName(`ZombieSpawnMarker_${selectedHandle.index}`);
+    return g || null;
+  }
+  return null;
+}
+
+function refreshSelectionOutline() {
+  clearChildren(selectionRoot);
+  for (const idx of selection) {
+    const g = groupByIndex.get(idx);
+    if (!g) continue;
+    g.updateWorldMatrix(true, true);
+    const box = new THREE.Box3().setFromObject(g);
+    if (box.isEmpty()) continue;
+    box.expandByScalar(0.06);
+    const helper = new THREE.Box3Helper(box, 0xffd24a);
+    helper.material.depthTest = false;
+    helper.material.transparent = true;
+    helper.material.opacity = 0.95;
+    helper.renderOrder = 990;
+    selectionRoot.add(helper);
+  }
+  const mg = selectedMarkerGroup();
+  if (mg) {
+    const ring = new THREE.Mesh(markerGeos.ring, markerMats.selHandle);
+    ring.rotation.x = -Math.PI / 2;
+    ring.scale.setScalar(1.35);
+    ring.position.copy(mg.position);
+    ring.position.y += 0.02;
+    ring.renderOrder = 995;
+    selectionRoot.add(ring);
+  }
+}
+
+// ---------------------------------------------------------------- history / save
+function updateSaveState() {
+  saveStateEl.textContent = dirty ? '● Unsaved' : 'Saved';
+  saveStateEl.classList.toggle('dirty', dirty);
+  saveStateEl.classList.toggle('saved', !dirty);
+}
+
+function markDirtyFromSnapshot() {
+  dirty = savedSnapshot !== JSON.stringify(map);
+  updateSaveState();
+}
+
+function pushHistory(label = 'Edit') {
+  history = history.slice(0, historyIdx + 1);
+  history.push(clone(map));
+  if (history.length > 120) history.shift();
+  historyIdx = history.length - 1;
+  markDirtyFromSnapshot();
+  updateTopbar();
+  updateStatus();
+  void label;
+}
+
+function resetHistory() {
+  history = [clone(map)];
+  historyIdx = 0;
+  updateTopbar();
+}
+
+function undo() {
+  if (historyIdx <= 0) return;
+  if (paintState) return;
+  historyIdx--;
+  map = ensureMapShape(clone(history[historyIdx]));
+  selection.clear(); selectedHandle = null;
+  rebuildWorld();
+  refreshInspector();
+  markDirtyFromSnapshot();
+  updateTopbar();
+  updateStatus();
+}
+
+function redo() {
+  if (historyIdx >= history.length - 1) return;
+  if (paintState) return;
+  historyIdx++;
+  map = ensureMapShape(clone(history[historyIdx]));
+  selection.clear(); selectedHandle = null;
+  rebuildWorld();
+  refreshInspector();
+  markDirtyFromSnapshot();
+  updateTopbar();
+  updateStatus();
+}
+
+function updateTopbar() {
+  $('undoBtn').disabled = historyIdx <= 0;
+  $('redoBtn').disabled = historyIdx >= history.length - 1;
+  updateSaveState();
+}
+
+function updateStatus() {
+  const selCount = selection.size;
+  if (selectedHandle?.kind === 'zombie') statusSel.textContent = `Zombie spawn #${selectedHandle.index + 1}`;
+  else if (selectedHandle?.kind === 'playerSpawn') statusSel.textContent = 'Player spawn';
+  else if (selCount === 0) statusSel.textContent = `No selection · ${map?.objects?.length ?? 0} objects`;
+  else if (selCount === 1) {
+    const o = map.objects[[...selection][0]];
+    statusSel.textContent = `Selected: ${o?.prefab ?? '?'}`;
+  } else statusSel.textContent = `${selCount} objects selected`;
+  statusZoom.textContent = `${Math.round(zoom * 100)}%`;
+  updateInspectorHint();
+}
+
+function updateInspectorHint() {
+  if (selectedHandle) { inspectorHint.textContent = 'spawn'; return; }
+  if (selection.size === 0) { inspectorHint.textContent = 'map'; return; }
+  inspectorHint.textContent = selection.size === 1 ? '1 object' : `${selection.size} objects`;
+}
+
+// ---------------------------------------------------------------- map loading / drafts
+function makeBlankMap(id) {
+  return {
+    name: id.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    bounds: { minX: -30, maxX: 30, minZ: -24, maxZ: 34 },
+    playerSpawn: { x: 0, z: 8, yaw: 0 },
+    ground: {
+      outerRadius: 90,
+      outerRepeat: 32,
+      base: { tex: 'cobble', x: 0, z: 5, w: 60, h: 58 },
+      overlays: [
+        { tex: 'dirt', x: 0, z: 5, w: 5, h: 58 },
+        { tex: 'dirt', x: 0, z: 5, w: 60, h: 5 },
+      ],
+    },
+    groundPaint: { strokes: [] },
+    objects: [],
+    zombieSpawns: [],
+  };
+}
+
+function refreshMapSelect() {
+  const builtins = Object.keys(MAPS);
+  const drafts = listDraftMapIds();
+  const custom = drafts.filter((d) => !builtins.includes(d)).sort();
+  const opts = [];
+  for (const id of builtins) {
+    const hasDraft = drafts.includes(id);
+    const m = hasDraft ? loadDraftMap(id) : MAPS[id];
+    opts.push({ id, label: `${id} — ${m?.name || id}${hasDraft ? '  (draft)' : '  (built-in)'}` });
+  }
+  for (const id of custom) {
+    const m = loadDraftMap(id);
+    opts.push({ id, label: `${id} — ${m?.name || id}  (custom draft)` });
+  }
+  if (!opts.some((o) => o.id === currentMapId)) {
+    opts.push({ id: currentMapId, label: `${currentMapId} — ${map?.name || currentMapId}` });
+  }
+  mapSelect.innerHTML = opts.map((o) => `<option value="${escapeHtml(o.id)}"${o.id === currentMapId ? ' selected' : ''}>${escapeHtml(o.label)}</option>`).join('');
+}
+
+function loadMap(id, opts = {}) {
+  const key = normalizeMapId(id);
+  const builtin = resolveBuiltinMapId(key);
+  const canonical = builtin || key;
+  const draft = opts.preferDraft === false ? null : loadDraftMap(canonical);
+  let loadedDraft = false;
+  if (draft) {
+    map = ensureMapShape(clone(draft));
+    loadedDraft = true;
+  } else if (builtin) {
+    map = ensureMapShape(clone(MAPS[builtin]));
+  } else {
+    map = ensureMapShape(makeBlankMap(canonical));
+    saveDraftMap(canonical, map);
+  }
+  currentMapId = canonical;
+  savedSnapshot = JSON.stringify(map);
+  dirty = false;
+  selection.clear();
+  selectedHandle = null;
+  resetHistory();
+  rebuildWorld();
+  fitView();
+  refreshInspector();
+  refreshMapSelect();
+  updateTopbar();
+  updateStatus();
+  if (!opts.silent) showToast(loadedDraft ? `Loaded draft: ${map.name}` : `Loaded ${map.name}`);
+}
+
+function saveCurrent() {
+  try {
+    ensureMapShape(map);
+    saveDraftMap(currentMapId, map);
+    savedSnapshot = JSON.stringify(map);
+    dirty = false;
+    updateTopbar();
+    refreshMapSelect();
+    showToast(`Saved draft: ${currentMapId}`);
+    return true;
+  } catch (err) {
+    showToast('Save failed: ' + err.message, true);
+    return false;
+  }
+}
+
+function exportJs() {
+  const constName = currentMapId === 'village' ? 'VILLAGE'
+    : currentMapId === 'market-town' ? 'MARKET_TOWN'
+      : 'MAP_' + currentMapId.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+  const header = `// ${map.name || currentMapId} — generated by the ZPF level editor.\n// Save as js/maps/${currentMapId}.js and register it in js/map.js, or keep the editor draft (loaded automatically by map.js).\n`;
+  const body = `export const ${constName} = ${JSON.stringify(map, null, 2)};\n`;
+  downloadFile(`${currentMapId}.js`, header + body, 'text/javascript');
+  showToast(`Exported ${currentMapId}.js`);
+}
+
+function exportJson() {
+  downloadFile(`${currentMapId}.json`, JSON.stringify(map, null, 2), 'application/json');
+  showToast(`Exported ${currentMapId}.json`);
+}
+
+function importText(text, filename) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    try {
+      const start = text.indexOf('{');
+      const end = text.lastIndexOf('}');
+      if (start < 0 || end <= start) throw new Error('no object found');
+      parsed = JSON.parse(text.slice(start, end + 1));
+    } catch (err) {
+      showToast('Import failed: ' + err.message, true);
+      return;
+    }
+  }
+  if (!parsed || !Array.isArray(parsed.objects)) {
+    showToast('Import failed: file has no objects array', true);
+    return;
+  }
+  map = ensureMapShape(clone(parsed));
+  dirty = true;
+  selection.clear(); selectedHandle = null;
+  resetHistory();
+  rebuildWorld();
+  fitView();
+  refreshInspector();
+  markDirtyFromSnapshot();
+  updateTopbar();
+  updateStatus();
+  showToast(`Imported ${filename || 'map'} — remember to Save`);
+}
+
+function playMap() {
+  if (!saveCurrent()) return;
+  const url = `./?map=${encodeURIComponent(currentMapId)}`;
+  window.open(url, '_blank', 'noopener');
+}
+
+function newMap() {
+  const raw = prompt('New map id (letters, numbers, dashes):', 'my-market');
+  if (raw == null) return;
+  const id = normalizeMapId(raw);
+  if (!id) return;
+  if (MAPS[id] || loadDraftMap(id)) {
+    if (!confirm(`"${id}" already exists. Create it anyway and overwrite its draft?`)) return;
+  }
+  map = ensureMapShape(makeBlankMap(id));
+  currentMapId = id;
+  saveDraftMap(id, map);
+  savedSnapshot = JSON.stringify(map);
+  dirty = false;
+  selection.clear(); selectedHandle = null;
+  resetHistory();
+  rebuildWorld();
+  fitView();
+  refreshInspector();
+  refreshMapSelect();
+  updateTopbar();
+  updateStatus();
+  showToast(`Created new map: ${id}`);
+}
+
+function revertMap() {
+  const builtin = resolveBuiltinMapId(currentMapId);
+  if (builtin) {
+    if (!confirm(`Delete the local draft and restore "${currentMapId}" from source?`)) return;
+    deleteDraftMap(currentMapId);
+    loadMap(currentMapId, { preferDraft: false });
+  } else {
+    const draft = loadDraftMap(currentMapId);
+    if (!confirm(`Revert to the last saved draft of "${currentMapId}"?`)) return;
+    if (draft) {
+      map = ensureMapShape(clone(draft));
+      savedSnapshot = JSON.stringify(map);
+      dirty = false;
+      selection.clear(); selectedHandle = null;
+      resetHistory();
+      rebuildWorld();
+      fitView();
+      refreshInspector();
+      updateTopbar();
+      updateStatus();
+      showToast('Reverted to saved draft');
+    } else {
+      showToast('No saved draft to revert to', true);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- object helpers
+function rotationRule(prefab) {
+  if (prefab.startsWith('buildings.')) return 'quarter';
+  if (prefab === 'structures.market.stall') return 'quarter';
+  if (prefab === 'structures.fortification.gate') return 'quarter';
+  if (prefab === 'structures.fortification.wall') return 'axis';
+  if (prefab === 'structures.yard.fence') return 'fence';
+  if (prefab === 'traversal.tightrope') return 'points';
+  if (prefab === 'pickups.herb') return 'none';
+  return 'free';
+}
+
+function objectCenter(o) {
+  if (o.prefab === 'structures.yard.fence') {
+    return { x: ((o.x1 ?? 0) + (o.x2 ?? 0)) / 2, z: ((o.z1 ?? 0) + (o.z2 ?? 0)) / 2 };
+  }
+  if (o.prefab === 'traversal.tightrope' && Array.isArray(o.from) && Array.isArray(o.to)) {
+    return { x: (o.from[0] + o.to[0]) / 2, z: (o.from[2] + o.to[2]) / 2 };
+  }
+  return { x: o.x ?? 0, z: o.z ?? 0 };
+}
+
+function translateObject(o, dx, dz) {
+  if (dx === 0 && dz === 0) return;
+  if (o.prefab === 'structures.yard.fence') {
+    o.x1 = round3((o.x1 ?? 0) + dx); o.z1 = round3((o.z1 ?? 0) + dz);
+    o.x2 = round3((o.x2 ?? 0) + dx); o.z2 = round3((o.z2 ?? 0) + dz);
+  } else if (o.prefab === 'traversal.tightrope' && Array.isArray(o.from) && Array.isArray(o.to)) {
+    o.from = [round3(o.from[0] + dx), o.from[1], round3(o.from[2] + dz)];
+    o.to = [round3(o.to[0] + dx), o.to[1], round3(o.to[2] + dz)];
+  } else {
+    o.x = round3((o.x ?? 0) + dx);
+    o.z = round3((o.z ?? 0) + dz);
+  }
+}
+
+function rotatePointAround(px, pz, cx, cz, angle) {
+  const dx = px - cx, dz = pz - cz;
+  const c = Math.cos(angle), s = Math.sin(angle);
+  return { x: cx + dx * c + dz * s, z: cz - dx * s + dz * c };
+}
+
+function rotateObject(o, direction) {
+  const rule = rotationRule(o.prefab);
+  if (rule === 'none') return false;
+  if (rule === 'axis') {
+    o.axis = (o.axis === 'z') ? 'x' : 'z';
+    delete o.ry;
+    return true;
+  }
+  if (rule === 'fence') {
+    const cx = ((o.x1 ?? 0) + (o.x2 ?? 0)) / 2, cz = ((o.z1 ?? 0) + (o.z2 ?? 0)) / 2;
+    const a = rotatePointAround(o.x1 ?? 0, o.z1 ?? 0, cx, cz, direction * Math.PI / 2);
+    const b = rotatePointAround(o.x2 ?? 0, o.z2 ?? 0, cx, cz, direction * Math.PI / 2);
+    o.x1 = round3(a.x); o.z1 = round3(a.z); o.x2 = round3(b.x); o.z2 = round3(b.z);
+    return true;
+  }
+  if (rule === 'points' && Array.isArray(o.from) && Array.isArray(o.to)) {
+    const cx = (o.from[0] + o.to[0]) / 2, cz = (o.from[2] + o.to[2]) / 2;
+    const angle = direction * rad(rotSnapDeg);
+    const a = rotatePointAround(o.from[0], o.from[2], cx, cz, angle);
+    const b = rotatePointAround(o.to[0], o.to[2], cx, cz, angle);
+    o.from = [round3(a.x), o.from[1], round3(a.z)];
+    o.to = [round3(b.x), o.to[1], round3(b.z)];
+    return true;
+  }
+  if (rule === 'quarter') {
+    const step = Math.PI / 2;
+    const q = Math.round((o.ry || 0) / step) + direction;
+    o.ry = normAngle(((q % 4) + 4) % 4 * step);
+    return true;
+  }
+  const step = rad(rotSnapDeg);
+  o.ry = normAngle((o.ry || 0) + direction * step);
+  return true;
+}
+
+function snapValue(v) {
+  if (!snapToGrid) return round3(v);
+  return round3(Math.round(v / gridSize) * gridSize);
+}
+
+function clampToBounds(x, z) {
+  const b = map.bounds;
+  return { x: clamp(x, b.minX, b.maxX), z: clamp(z, b.minZ, b.maxZ) };
+}
+
+function createObjectAt(prefabId, x, z, alreadySnapped = false) {
+  const meta = catalogIndex[prefabId];
+  if (!meta) { showToast(`Unknown prefab: ${prefabId}`, true); return null; }
+  const def = clone(meta.defaults || {});
+  const p = alreadySnapped ? { x, z } : clampToBounds(snapValue(x), snapValue(z));
+  const o = { prefab: prefabId };
+  if (prefabId === 'structures.yard.fence') {
+    const cx = ((def.x1 ?? 0) + (def.x2 ?? 4)) / 2;
+    const cz = ((def.z1 ?? 0) + (def.z2 ?? 0)) / 2;
+    o.x1 = round3(p.x + (def.x1 ?? 0) - cx);
+    o.z1 = round3(p.z + (def.z1 ?? 0) - cz);
+    o.x2 = round3(p.x + (def.x2 ?? 4) - cx);
+    o.z2 = round3(p.z + (def.z2 ?? 0) - cz);
+  } else if (prefabId === 'traversal.tightrope') {
+    const f = def.from || [0, 3.2, 0];
+    const t = def.to || [0, 3.0, 4];
+    o.from = [round3(p.x + f[0]), f[1], round3(p.z + f[2])];
+    o.to = [round3(p.x + t[0]), t[1], round3(p.z + t[2])];
+  } else {
+    // merge defaults except any default coordinate-ish entries; prefab defaults
+    // use x1/z1 etc only for fences/tightropes which are handled above.
+    for (const [k, v] of Object.entries(def)) {
+      if (k === 'x' || k === 'z') continue;
+      o[k] = v;
+    }
+    o.x = p.x;
+    o.z = p.z;
+  }
+  return o;
+}
+
+function addPrefabAt(prefabId, x, z, alreadySnapped = false) {
+  const o = createObjectAt(prefabId, x, z, alreadySnapped);
+  if (!o) return;
+  map.objects.push(o);
+  const idx = map.objects.length - 1;
+  selection = new Set([idx]);
+  selectedHandle = null;
+  rebuildWorld();
+  refreshInspector();
+  pushHistory(`Add ${prefabId}`);
+  const meta = catalogIndex[prefabId];
+  showToast(`Placed ${meta?.label || prefabId}`);
+}
+
+function deleteSelection() {
+  if (selectedHandle?.kind === 'zombie') {
+    const idx = selectedHandle.index;
+    if (idx >= 0 && idx < map.zombieSpawns.length) {
+      map.zombieSpawns.splice(idx, 1);
+      selectedHandle = null;
+      rebuildWorld();
+      refreshInspector();
+      pushHistory('Delete zombie spawn');
+    }
+    return;
+  }
+  if (selectedHandle?.kind === 'playerSpawn') {
+    showToast('Player spawn cannot be deleted (drag it instead)');
+    return;
+  }
+  if (!selection.size) return;
+  const indices = [...selection].sort((a, b) => b - a);
+  for (const i of indices) map.objects.splice(i, 1);
+  selection.clear();
+  rebuildWorld();
+  refreshInspector();
+  pushHistory('Delete');
+}
+
+function duplicateSelection() {
+  if (selectedHandle) { showToast('Spawns cannot be duplicated'); return; }
+  if (!selection.size) return;
+  const offset = (snapToGrid ? gridSize : 0.5) * 2;
+  const newSel = new Set();
+  for (const i of [...selection]) {
+    const copy = clone(map.objects[i]);
+    translateObject(copy, offset, offset);
+    map.objects.push(copy);
+    newSel.add(map.objects.length - 1);
+  }
+  selection = newSel;
+  selectedHandle = null;
+  rebuildWorld();
+  refreshInspector();
+  pushHistory('Duplicate');
+}
+
+function rotateSelection(direction) {
+  let changed = false;
+  if (selectedHandle) { showToast('Spawns cannot be rotated'); return; }
+  for (const i of selection) {
+    const o = map.objects[i];
+    if (!o) continue;
+    if (rotateObject(o, direction)) changed = true;
+  }
+  if (!changed) return;
+  rebuildWorld();
+  refreshInspector();
+  pushHistory(direction > 0 ? 'Rotate left' : 'Rotate right');
+}
+
+function nudgeSelection(dx, dz) {
+  if (selectedHandle?.kind === 'playerSpawn') {
+    const b = map.bounds;
+    map.playerSpawn.x = round3(clamp((map.playerSpawn.x ?? 0) + dx, b.minX, b.maxX));
+    map.playerSpawn.z = round3(clamp((map.playerSpawn.z ?? 0) + dz, b.minZ, b.maxZ));
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Nudge player spawn');
+    return true;
+  }
+  if (selectedHandle?.kind === 'zombie') {
+    const zs = map.zombieSpawns[selectedHandle.index];
+    if (!zs) return false;
+    const b = map.bounds;
+    zs.x = round3(clamp((zs.x ?? 0) + dx, b.minX, b.maxX));
+    zs.z = round3(clamp((zs.z ?? 0) + dz, b.minZ, b.maxZ));
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Nudge zombie spawn');
+    return true;
+  }
+  if (!selection.size) return false;
+  for (const i of selection) translateObject(map.objects[i], dx, dz);
+  rebuildWorld();
+  refreshInspector();
+  pushHistory('Nudge');
+  return true;
+}
+
+// ---------------------------------------------------------------- inspector
+function fieldNumber(label, prop, value, opts = {}) {
+  const step = opts.step ?? 0.1;
+  const val = typeof value === 'number' && Number.isFinite(value) ? round3(value) : '';
+  return `<div class="field${opts.wide ? ' wide' : ''}"><label>${escapeHtml(label)}</label><input type="number" step="${step}" data-prop="${prop}" data-type="number" value="${val}"></div>`;
+}
+
+function fieldArray(label, prop, value) {
+  const arr = Array.isArray(value) ? value : [0, 0, 0];
+  return `<div class="field wide"><label>${escapeHtml(label)}</label><div class="range-pair">${[0, 1, 2].map((i) => `<input type="number" step="0.1" data-prop="${prop}" data-arr="${i}" data-type="number" value="${typeof arr[i] === 'number' ? round3(arr[i]) : ''}">`).join('')}</div></div>`;
+}
+
+function renderMapInspector() {
+  const b = map.bounds;
+  const sp = map.playerSpawn;
+  const strokes = map.groundPaint?.strokes || [];
+  const dabs = strokes.reduce((n, s) => n + (s.dabs?.length || 0), 0);
+  const hasDraft = !!loadDraftMap(currentMapId);
+  const builtin = resolveBuiltinMapId(currentMapId);
+  inspectorEl.innerHTML = `
+    <div class="insp-section">
+      <div class="insp-pill">Map</div>
+      <div class="insp-title">${escapeHtml(map.name || currentMapId)}</div>
+      <div class="insp-sub">${escapeHtml(currentMapId)} · ${map.objects.length} objects · ${map.zombieSpawns.length} zombie spawns · ${strokes.length} paint strokes (${dabs} dabs)</div>
+      <div class="field-grid">
+        <div class="field wide"><label>Map name</label><input type="text" data-map-field="name" value="${escapeHtml(map.name || '')}"></div>
+      </div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Bounds (metres)</div>
+      <div class="field-grid">
+        <div class="field"><label>Min X</label><input type="number" step="1" data-map-field="minX" value="${b.minX}"></div>
+        <div class="field"><label>Max X</label><input type="number" step="1" data-map-field="maxX" value="${b.maxX}"></div>
+        <div class="field"><label>Min Z</label><input type="number" step="1" data-map-field="minZ" value="${b.minZ}"></div>
+        <div class="field"><label>Max Z</label><input type="number" step="1" data-map-field="maxZ" value="${b.maxZ}"></div>
+      </div>
+      <div class="field-note">Changing bounds resizes the editable ground paint canvas. Existing strokes stay in world space.</div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Player spawn</div>
+      <div class="field-grid">
+        <div class="field"><label>X</label><input type="number" step="0.5" data-spawn-field="x" value="${round3(sp.x ?? 0)}"></div>
+        <div class="field"><label>Z</label><input type="number" step="0.5" data-spawn-field="z" value="${round3(sp.z ?? 0)}"></div>
+        <div class="field"><label>Yaw (deg)</label><input type="number" step="5" data-spawn-field="yaw" value="${Math.round(deg(sp.yaw ?? 0))}"></div>
+      </div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Spawns</div>
+      <div class="insp-actions">
+        <button data-action="add-zombie-spawn">+ Zombie spawn here</button>
+      </div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Ground paint</div>
+      <div class="field-note" style="margin-top:0;margin-bottom:8px">Use the Paint tool (<kbd>P</kbd>) to brush cobble, dirt, grass, mud, ash or blood onto the ground. Strokes are saved in world space and also display in-game.</div>
+      <div class="insp-actions">
+        <button data-action="clear-paint" class="danger-ghost">Clear paint layer</button>
+      </div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">File</div>
+      <div class="insp-actions">
+        <button data-action="export-json">Export JSON</button>
+        <button data-action="copy-play-url">Copy play URL</button>
+        ${hasDraft ? '<button data-action="delete-draft" class="danger-ghost">Delete draft</button>' : ''}
+      </div>
+      <div class="field-note">${builtin ? 'Built-in map. Saved drafts override the source when loaded by the editor and game; Revert restores the source.' : 'Custom draft map. Export a JS module to add it permanently to the project.'}</div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Quick help</div>
+      <div class="help-text">Drag prefabs from the left onto the map. Click an object to select, drag to rearrange. Q / E rotates; Shift+click selects multiple; Ctrl+D duplicates; Delete removes.</div>
+    </div>
+  `;
+}
+
+function optionKeysFor(o) {
+  const def = catalogIndex[o.prefab]?.defaults || {};
+  const keys = new Set([...Object.keys(def), ...Object.keys(o)]);
+  keys.delete('prefab');
+  keys.delete('x'); keys.delete('z'); keys.delete('ry');
+  keys.delete('x1'); keys.delete('z1'); keys.delete('x2'); keys.delete('z2');
+  keys.delete('axis');
+  return [...keys];
+}
+
+function renderObjectInspector(idx) {
+  const o = map.objects[idx];
+  if (!o) { selection.delete(idx); renderMapInspector(); return; }
+  const meta = catalogIndex[o.prefab] || { label: o.prefab, defaults: {} };
+  const def = meta.defaults || {};
+  const rule = rotationRule(o.prefab);
+  const cat = o.prefab.split('.')[0];
+  const hasXY = !['structures.yard.fence', 'traversal.tightrope'].includes(o.prefab);
+  let html = `
+    <div class="insp-section">
+      <div class="insp-pill">${escapeHtml(cat)}</div>
+      <div class="insp-title">${escapeHtml(meta.label || o.prefab)}</div>
+      <div class="insp-sub">${escapeHtml(o.prefab)} · index ${idx}</div>
+      <div class="insp-actions">
+        <button data-action="duplicate" title="Ctrl+D">Duplicate</button>
+        <button data-action="rotate-left" title="Q">Rotate L</button>
+        <button data-action="rotate-right" title="E">Rotate R</button>
+        <button data-action="delete" class="danger-ghost" title="Delete">Delete</button>
+      </div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Transform</div>
+      <div class="field-grid">
+  `;
+  if (hasXY) {
+    html += fieldNumber('X', 'x', o.x ?? 0, { step: 0.5 });
+    html += fieldNumber('Z', 'z', o.z ?? 0, { step: 0.5 });
+  } else if (o.prefab === 'structures.yard.fence') {
+    html += fieldNumber('X1', 'x1', o.x1 ?? 0, { step: 0.5 });
+    html += fieldNumber('Z1', 'z1', o.z1 ?? 0, { step: 0.5 });
+    html += fieldNumber('X2', 'x2', o.x2 ?? 0, { step: 0.5 });
+    html += fieldNumber('Z2', 'z2', o.z2 ?? 0, { step: 0.5 });
+  }
+  if (rule !== 'none') {
+    if (rule === 'quarter') {
+      const degVal = Math.round((((deg(o.ry ?? 0) % 360) + 360) % 360));
+      html += `<div class="field"><label>Rotation (90° steps)</label><input type="number" step="90" data-prop="ry" data-type="rydeg" value="${degVal}"></div>`;
+    } else if (rule === 'free') {
+      const degVal = Math.round(deg(o.ry ?? 0) * 10) / 10;
+      html += `<div class="field"><label>Rotation (deg)</label><input type="number" step="${rotSnapDeg}" data-prop="ry" data-type="rydeg" value="${degVal}"></div>`;
+    } else if (rule === 'axis') {
+      html += `<div class="field wide"><label>Rotation axis</label><select data-prop="axis" data-type="text"><option value="x"${o.axis === 'x' ? ' selected' : ''}>Along X (east-west)</option><option value="z"${o.axis === 'z' ? ' selected' : ''}>Along Z (north-south)</option></select></div>`;
+    }
+  }
+  html += `</div>`;
+  if (rule === 'quarter' && o.prefab.startsWith('buildings.')) {
+    html += `<div class="field-note">Buildings rotate in 90° steps so colliders, roof slopes and eave climb lips stay aligned in-game.</div>`;
+  } else if (rule === 'quarter') {
+    html += `<div class="field-note">Rotates in 90° steps to match the rectangular booth/gate collider.</div>`;
+  } else if (rule === 'fence') {
+    html += `<div class="field-note">Fence runs rotate in 90° steps around their midpoint so colliders stay axis-aligned.</div>`;
+  } else if (rule === 'points') {
+    html += `<div class="field-note">Tightrope endpoints rotate around their midpoint in ${rotSnapDeg}° steps. Y heights are preserved.</div>`;
+  } else if (rule === 'none') {
+    html += `<div class="field-note">This prefab has no rotation.</div>`;
+  }
+  html += `</div>`;
+
+  // prefab options
+  const keys = optionKeysFor(o);
+  const optionHtml = [];
+  for (const key of keys) {
+    const val = o[key] !== undefined ? o[key] : def[key];
+    if (val === undefined) continue;
+    if (Array.isArray(val) && val.length === 3) {
+      optionHtml.push(fieldArray(prettyKey(key), key, val));
+    } else if (key === 'color') {
+      const num = typeof val === 'number' ? val : parseInt(String(val).replace('#', ''), 16) || 0;
+      const hex = '#' + (num & 0xffffff).toString(16).padStart(6, '0');
+      optionHtml.push(`<div class="field"><label>${escapeHtml(prettyKey(key))}</label><input type="color" data-prop="${key}" data-type="color" value="${hex}"></div>`);
+    } else if (key === 'axis') {
+      optionHtml.push(`<div class="field"><label>Axis</label><select data-prop="axis" data-type="text"><option value="x"${val === 'x' || !val ? ' selected' : ''}>X</option><option value="z"${val === 'z' ? ' selected' : ''}>Z</option></select></div>`);
+    } else if (key === 'tone') {
+      optionHtml.push(`<div class="field"><label>Tone</label><select data-prop="tone" data-type="text"><option value="red"${val === 'red' ? ' selected' : ''}>Red</option><option value="green"${val === 'green' ? ' selected' : ''}>Green</option></select></div>`);
+    } else if (typeof val === 'number') {
+      const step = Number.isInteger(def[key]) && Math.abs(def[key]) >= 1 ? 1 : 0.1;
+      optionHtml.push(fieldNumber(prettyKey(key), key, val, { step }));
+    } else if (typeof val === 'boolean') {
+      optionHtml.push(`<div class="field wide"><label><input type="checkbox" data-prop="${key}" data-type="bool" ${val ? 'checked' : ''}> ${escapeHtml(prettyKey(key))}</label></div>`);
+    } else if (typeof val === 'string') {
+      optionHtml.push(`<div class="field wide"><label>${escapeHtml(prettyKey(key))}</label><input type="text" data-prop="${key}" data-type="text" value="${escapeHtml(val)}"></div>`);
+    }
+  }
+  if (optionHtml.length) {
+    html += `<div class="insp-section"><div class="insp-section-title">Prefab options</div><div class="field-grid">${optionHtml.join('')}</div></div>`;
+  }
+  html += `<div class="insp-section"><div class="insp-section-title">Tips</div><div class="help-text">Drag the object on the map to move it. Arrow keys nudge by the grid size. Prefab coordinates and sizes update the live collision and roof data in-game.</div></div>`;
+  inspectorEl.innerHTML = html;
+}
+
+function renderMultiInspector() {
+  const list = [...selection].map((i) => map.objects[i]).filter(Boolean);
+  const counts = {};
+  for (const o of list) counts[o.prefab] = (counts[o.prefab] || 0) + 1;
+  const rows = Object.entries(counts).map(([k, v]) => `<div><kbd>${v}×</kbd> ${escapeHtml(k)}</div>`).join('');
+  inspectorEl.innerHTML = `
+    <div class="insp-section">
+      <div class="insp-pill">Selection</div>
+      <div class="insp-title">${list.length} objects selected</div>
+      <div class="insp-sub">Move the group by dragging any selected object.</div>
+      <div class="insp-actions">
+        <button data-action="duplicate">Duplicate</button>
+        <button data-action="rotate-left">Rotate L</button>
+        <button data-action="rotate-right">Rotate R</button>
+        <button data-action="delete" class="danger-ghost">Delete</button>
+      </div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Contents</div>
+      <div class="shortcut-list">${rows || '<span class="muted">None</span>'}</div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Tips</div>
+      <div class="help-text">Shift+click to add or remove objects from the selection. Q / E rotate each selected object around its own centre.</div>
+    </div>
+  `;
+}
+
+function renderSpawnInspector() {
+  if (selectedHandle.kind === 'playerSpawn') {
+    const sp = map.playerSpawn;
+    inspectorEl.innerHTML = `
+      <div class="insp-section">
+        <div class="insp-pill">Spawn</div>
+        <div class="insp-title">Player spawn</div>
+        <div class="insp-sub">Drag the green arrow on the map to move it. Yaw 0 faces north.</div>
+      </div>
+      <div class="insp-section">
+        <div class="insp-section-title">Transform</div>
+        <div class="field-grid">
+          <div class="field"><label>X</label><input type="number" step="0.5" data-handle-field="x" value="${round3(sp.x ?? 0)}"></div>
+          <div class="field"><label>Z</label><input type="number" step="0.5" data-handle-field="z" value="${round3(sp.z ?? 0)}"></div>
+          <div class="field"><label>Yaw (deg)</label><input type="number" step="5" data-handle-field="yaw" value="${round3(deg(sp.yaw ?? 0))}"></div>
+        </div>
+      </div>
+      <div class="insp-section"><div class="insp-section-title">Tips</div><div class="help-text">The player spawn is not an object in the prefab list; it is saved as map.playerSpawn.</div></div>
+    `;
+  } else if (selectedHandle.kind === 'zombie') {
+    const idx = selectedHandle.index;
+    const zs = map.zombieSpawns[idx] || { x: 0, z: 0 };
+    inspectorEl.innerHTML = `
+      <div class="insp-section">
+        <div class="insp-pill">Spawn</div>
+        <div class="insp-title">Zombie spawn #${idx + 1}</div>
+        <div class="insp-sub">Drag the red marker to move it.</div>
+        <div class="insp-actions">
+          <button data-action="delete" class="danger-ghost">Delete spawn</button>
+        </div>
+      </div>
+      <div class="insp-section">
+        <div class="insp-section-title">Position</div>
+        <div class="field-grid">
+          <div class="field"><label>X</label><input type="number" step="0.5" data-handle-field="x" value="${round3(zs.x ?? 0)}"></div>
+          <div class="field"><label>Z</label><input type="number" step="0.5" data-handle-field="z" value="${round3(zs.z ?? 0)}"></div>
+        </div>
+      </div>
+    `;
+  }
+}
+
+function refreshInspector() {
+  if (selectedHandle) { renderSpawnInspector(); updateInspectorHint(); return; }
+  if (selection.size === 0) { renderMapInspector(); updateInspectorHint(); return; }
+  if (selection.size === 1) { renderObjectInspector([...selection][0]); updateInspectorHint(); return; }
+  renderMultiInspector();
+  updateInspectorHint();
+}
+
+// inspector delegated events
+inspectorEl.addEventListener('change', (e) => {
+  const el = e.target;
+  if (!(el instanceof HTMLElement)) return;
+  const mapField = el.dataset.mapField;
+  if (mapField) {
+    const old = JSON.stringify(map);
+    if (mapField === 'name') {
+      map.name = el.value.trim() || currentMapId;
+    } else if (['minX', 'maxX', 'minZ', 'maxZ'].includes(mapField)) {
+      const v = parseFloat(el.value);
+      if (Number.isFinite(v)) map.bounds[mapField] = v;
+      if (map.bounds.minX >= map.bounds.maxX) map.bounds.maxX = map.bounds.minX + 1;
+      if (map.bounds.minZ >= map.bounds.maxZ) map.bounds.maxZ = map.bounds.minZ + 1;
+    }
+    if (JSON.stringify(map) !== old) {
+      if (mapField !== 'name') rebuildWorld();
+      refreshInspector(); refreshMapSelect(); pushHistory('Map ' + mapField);
+    }
+    return;
+  }
+  const spawnField = el.dataset.spawnField;
+  if (spawnField) {
+    const sp = map.playerSpawn;
+    const v = parseFloat(el.value);
+    if (Number.isFinite(v)) {
+      if (spawnField === 'x') sp.x = round3(clamp(v, map.bounds.minX, map.bounds.maxX));
+      else if (spawnField === 'z') sp.z = round3(clamp(v, map.bounds.minZ, map.bounds.maxZ));
+      else if (spawnField === 'yaw') sp.yaw = normAngle(rad(v));
+      rebuildWorld(); refreshInspector(); pushHistory('Player spawn');
+    }
+    return;
+  }
+  const handleField = el.dataset.handleField;
+  if (handleField && selectedHandle) {
+    const v = parseFloat(el.value);
+    if (!Number.isFinite(v)) return;
+    if (selectedHandle.kind === 'playerSpawn') {
+      const sp = map.playerSpawn;
+      if (handleField === 'x') sp.x = round3(clamp(v, map.bounds.minX, map.bounds.maxX));
+      else if (handleField === 'z') sp.z = round3(clamp(v, map.bounds.minZ, map.bounds.maxZ));
+      else if (handleField === 'yaw') sp.yaw = normAngle(rad(v));
+    } else if (selectedHandle.kind === 'zombie') {
+      const zs = map.zombieSpawns[selectedHandle.index];
+      if (zs) {
+        if (handleField === 'x') zs.x = round3(clamp(v, map.bounds.minX, map.bounds.maxX));
+        else if (handleField === 'z') zs.z = round3(clamp(v, map.bounds.minZ, map.bounds.maxZ));
+      }
+    }
+    rebuildWorld(); refreshInspector(); pushHistory('Edit spawn');
+    return;
+  }
+  const prop = el.dataset.prop;
+  if (!prop) return;
+  let targetObj = null;
+  if (selectedHandle) return;
+  if (selection.size === 1) targetObj = map.objects[[...selection][0]];
+  if (!targetObj) return;
+  const oldVal = Array.isArray(targetObj[prop]) ? clone(targetObj[prop]) : targetObj[prop];
+  const type = el.dataset.type;
+  if (type === 'number') {
+    const v = parseFloat(el.value);
+    if (!Number.isFinite(v)) { refreshInspector(); return; }
+    if (el.dataset.arr !== undefined) {
+      const arr = Array.isArray(targetObj[prop]) ? clone(targetObj[prop]) : [0, 0, 0];
+      arr[parseInt(el.dataset.arr, 10)] = round3(v);
+      targetObj[prop] = arr;
+    } else {
+      targetObj[prop] = round3(v);
+    }
+  } else if (type === 'rydeg') {
+    const v = parseFloat(el.value);
+    if (!Number.isFinite(v)) { refreshInspector(); return; }
+    const rule = rotationRule(targetObj.prefab);
+    let r = rad(v);
+    if (rule === 'quarter') r = Math.round(r / (Math.PI / 2)) * (Math.PI / 2);
+    targetObj.ry = normAngle(r);
+  } else if (type === 'color') {
+    targetObj[prop] = parseInt(el.value.slice(1), 16) || 0;
+  } else if (type === 'bool') {
+    targetObj[prop] = !!el.checked;
+  } else {
+    targetObj[prop] = el.value;
+  }
+  if (JSON.stringify(targetObj[prop]) === JSON.stringify(oldVal)) return;
+  rebuildWorld();
+  refreshInspector();
+  pushHistory(`Edit ${prop}`);
+});
+
+inspectorEl.addEventListener('click', (e) => {
+  const btn = e.target instanceof HTMLElement ? e.target.closest('button[data-action]') : null;
+  if (!btn) return;
+  const action = btn.dataset.action;
+  if (action === 'duplicate') duplicateSelection();
+  else if (action === 'delete') deleteSelection();
+  else if (action === 'rotate-left') rotateSelection(1);
+  else if (action === 'rotate-right') rotateSelection(-1);
+  else if (action === 'clear-paint') clearGroundPaint();
+  else if (action === 'export-json') exportJson();
+  else if (action === 'delete-draft') {
+    if (!confirm(`Delete the saved local draft for "${currentMapId}"?`)) return;
+    deleteDraftMap(currentMapId);
+    showToast('Deleted local draft');
+    refreshMapSelect(); refreshInspector();
+  } else if (action === 'copy-play-url') {
+    const url = new URL(`./?map=${encodeURIComponent(currentMapId)}`, location.href).href;
+    navigator.clipboard?.writeText(url).then(() => showToast('Play URL copied'), () => showToast('Clipboard unavailable', true));
+  } else if (action === 'add-zombie-spawn') {
+    const p = clampToBounds(snapValue(panX), snapValue(panZ));
+    map.zombieSpawns.push({ x: p.x, z: p.z });
+    selectedHandle = { kind: 'zombie', index: map.zombieSpawns.length - 1 };
+    selection.clear();
+    rebuildWorld(); refreshInspector(); pushHistory('Add zombie spawn');
+  }
+});
+
+// ---------------------------------------------------------------- camera
+function updateCamera() {
+  const w = viewport.clientWidth || 1, h = viewport.clientHeight || 1;
+  const aspect = w / h;
+  const halfH = GROUND_CONSTANT / 2;
+  camera.left = -halfH * aspect;
+  camera.right = halfH * aspect;
+  camera.top = halfH;
+  camera.bottom = -halfH;
+  camera.zoom = zoom;
+  camera.position.set(panX, 120, panZ);
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+  statusZoom.textContent = `${Math.round(zoom * 100)}%`;
+}
+
+function fitView() {
+  const b = map.bounds;
+  const bw = Math.max(1, b.maxX - b.minX), bd = Math.max(1, b.maxZ - b.minZ);
+  const w = viewport.clientWidth || 1, h = viewport.clientHeight || 1;
+  const aspect = w / h;
+  const viewH = GROUND_CONSTANT;
+  const viewW = viewH * aspect;
+  zoom = clamp(Math.min(viewH * 0.86 / bd, viewW * 0.86 / bw), 0.05, 8);
+  panX = (b.minX + b.maxX) / 2;
+  panZ = (b.minZ + b.maxZ) / 2;
+  updateCamera();
+}
+
+function eventNDC(e) {
+  const r = canvas.getBoundingClientRect();
+  pointerNDC.x = ((e.clientX - r.left) / r.width) * 2 - 1;
+  pointerNDC.y = -((e.clientY - r.top) / r.height) * 2 + 1;
+  return pointerNDC;
+}
+
+function eventWorld(e) {
+  eventNDC(e);
+  raycaster.setFromCamera(pointerNDC, camera);
+  const hit = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(groundPlane, hit)) return { x: hit.x, y: hit.y, z: hit.z };
+  return { x: panX, y: 0, z: panZ };
+}
+
+function resize() {
+  const w = viewport.clientWidth || 1, h = viewport.clientHeight || 1;
+  renderer.setSize(w, h, false);
+  updateCamera();
+}
+
+// ---------------------------------------------------------------- picking
+function findMapIndex(obj) {
+  let o = obj;
+  while (o) {
+    if (o.userData && o.userData.mapIndex !== undefined) return o.userData.mapIndex;
+    o = o.parent;
+  }
+  return undefined;
+}
+
+function findHandle(obj) {
+  let o = obj;
+  while (o) {
+    if (o.userData && o.userData.editorHandle) return o.userData.editorHandle;
+    o = o.parent;
+  }
+  return null;
+}
+
+function pickAt(e) {
+  eventNDC(e);
+  raycaster.setFromCamera(pointerNDC, camera);
+  const roots = [markersRoot, herbRoot, container];
+  const hits = raycaster.intersectObjects(roots, true);
+  for (const h of hits) {
+    if (!h.object.visible) continue;
+    const handle = findHandle(h.object);
+    if (handle) return { handle };
+    const idx = findMapIndex(h.object);
+    if (idx !== undefined) return { mapIndex: idx };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- drag state
+function startObjectDrag(e) {
+  const world0 = eventWorld(e);
+  const items = [];
+  for (const i of selection) {
+    const g = groupByIndex.get(i);
+    if (!g) continue;
+    items.push({ index: i, group: g, start: g.position.clone() });
+  }
+  const firstObj = map.objects[[...selection][0]];
+  const c = objectCenter(firstObj);
+  dragState = {
+    kind: 'objects', startWorld: world0, initialCenter: c,
+    items, moved: false, dx: 0, dz: 0,
+  };
+}
+
+function startHandleDrag(e, handle) {
+  const world0 = eventWorld(e);
+  const mg = selectedMarkerGroup();
+  dragState = {
+    kind: handle.kind === 'playerSpawn' ? 'playerSpawn' : 'zombie',
+    handle,
+    startWorld: world0,
+    marker: mg,
+    startPos: mg ? mg.position.clone() : new THREE.Vector3(),
+    startData: handle.kind === 'playerSpawn'
+      ? { x: map.playerSpawn.x ?? 0, z: map.playerSpawn.z ?? 0 }
+      : { x: map.zombieSpawns[handle.index]?.x ?? 0, z: map.zombieSpawns[handle.index]?.z ?? 0 },
+    moved: false, dx: 0, dz: 0,
+  };
+}
+
+function updateDrag(e) {
+  if (!dragState) return;
+  const w = eventWorld(e);
+  const rawDx = w.x - dragState.startWorld.x;
+  const rawDz = w.z - dragState.startWorld.z;
+  let dx = rawDx, dz = rawDz;
+  if (dragState.kind === 'objects') {
+    const tx = dragState.initialCenter.x + rawDx;
+    const tz = dragState.initialCenter.z + rawDz;
+    const sx = snapValue(tx), sz = snapValue(tz);
+    dx = sx - dragState.initialCenter.x;
+    dz = sz - dragState.initialCenter.z;
+    for (const it of dragState.items) {
+      it.group.position.x = it.start.x + dx;
+      it.group.position.z = it.start.z + dz;
+    }
+  } else {
+    const sx = snapValue(dragState.startData.x + rawDx);
+    const sz = snapValue(dragState.startData.z + rawDz);
+    const p = clampToBounds(sx, sz);
+    dx = p.x - dragState.startData.x;
+    dz = p.z - dragState.startData.z;
+    if (dragState.marker) {
+      dragState.marker.position.x = dragState.startPos.x + dx;
+      dragState.marker.position.z = dragState.startPos.z + dz;
+    }
+  }
+  dragState.dx = dx; dragState.dz = dz;
+  if (Math.abs(dx) > 1e-4 || Math.abs(dz) > 1e-4) dragState.moved = true;
+  refreshSelectionOutline();
+  statusCursor.textContent = `x ${round3((dragState.kind === 'objects' ? dragState.initialCenter.x : dragState.startData.x) + dx).toFixed(2)} · z ${round3((dragState.kind === 'objects' ? dragState.initialCenter.z : dragState.startData.z) + dz).toFixed(2)}`;
+}
+
+function endDrag() {
+  if (!dragState) return;
+  const d = dragState;
+  dragState = null;
+  if (!d.moved) { refreshSelectionOutline(); return; }
+  if (d.kind === 'objects') {
+    for (const i of selection) translateObject(map.objects[i], d.dx, d.dz);
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Move');
+  } else if (d.kind === 'playerSpawn') {
+    map.playerSpawn.x = round3(d.startData.x + d.dx);
+    map.playerSpawn.z = round3(d.startData.z + d.dz);
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Move player spawn');
+  } else if (d.kind === 'zombie') {
+    const zs = map.zombieSpawns[d.handle.index];
+    if (zs) {
+      zs.x = round3(d.startData.x + d.dx);
+      zs.z = round3(d.startData.z + d.dz);
+    }
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Move zombie spawn');
+  }
+}
+
+// ---------------------------------------------------------------- painting
+function brushRadius() { return brush.size / 2; }
+
+function updateBrushRing(worldPt) {
+  if (tool !== 'paint') { brushGroup.visible = false; return; }
+  const b = map.bounds;
+  if (worldPt.x < b.minX || worldPt.x > b.maxX || worldPt.z < b.minZ || worldPt.z > b.maxZ) {
+    brushGroup.visible = false;
+    return;
+  }
+  brushGroup.visible = true;
+  brushGroup.position.set(worldPt.x, 0.24, worldPt.z);
+  brushRing.scale.setScalar(brushRadius());
+  brushRingMat.color.set(brush.tex === 'erase' ? 0xffb4a0 : 0xf2e8d0);
+}
+
+function setupBrushSwatches() {
+  const root = $('brushSwatches');
+  root.innerHTML = '';
+  const add = (tex, label, bg) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'swatch' + (brush.tex === tex ? ' active' : '') + (tex === 'erase' ? ' eraser' : '');
+    if (bg) b.style.backgroundImage = `url(${bg})`;
+    b.title = label;
+    b.dataset.tex = tex;
+    b.innerHTML = `<span>${label}</span>`;
+    b.addEventListener('click', () => {
+      brush.tex = tex;
+      for (const s of root.querySelectorAll('.swatch')) s.classList.toggle('active', s.dataset.tex === tex);
+      showToast(tex === 'erase' ? 'Eraser brush' : `Brush: ${label}`);
+    });
+    root.appendChild(b);
+  };
+  for (const [key, info] of Object.entries(GROUND_TEXTURE_INFO)) {
+    add(key, info.label, texturePreviewDataUrl(key));
+  }
+  add('erase', 'Erase', null);
+}
+
+function clearGroundPaint() {
+  if (!map.groundPaint?.strokes?.length) { showToast('Paint layer is already empty'); return; }
+  map.groundPaint.strokes = [];
+  if (paintCtx && world?.paint?.canvas) paintCtx.clearRect(0, 0, world.paint.canvas.width, world.paint.canvas.height);
+  paintDirty = true;
+  pushHistory('Clear ground paint');
+  refreshInspector();
+  showToast('Cleared ground paint layer');
+}
+
+function stampPaintDab(x, z, stroke, lastPoint) {
+  const paint = world?.paint;
+  if (!paint || !paintCtx) return;
+  const rect = paint.rect;
+  const b = map.bounds;
+  // allow stroke endpoints slightly outside to feather toward the edge, but
+  // skip dabs entirely outside the editable bounds.
+  if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) return;
+  const r = brushRadius();
+  const rot = Math.random() * Math.PI * 2;
+  const a = brush.opacity;
+  const dab = [round3(x), round3(z), round3(r), round3(rot), round3(a)];
+  stroke.dabs.push(dab);
+  drawPaintDab(paintCtx, rect, paint.canvas.width, paint.canvas.height, dab, stroke.tex, stroke.mode);
+  paintDirty = true;
+  void lastPoint;
+}
+
+function startPaint(e) {
+  const w = eventWorld(e);
+  ensureMapShape(map);
+  const mode = brush.tex === 'erase' ? 'erase' : 'paint';
+  const stroke = {
+    tex: mode === 'erase' ? null : brush.tex,
+    mode,
+    dabs: [],
+  };
+  // append now so live dabs are part of the map data; undo snapshot happens on pointerup
+  map.groundPaint.strokes.push(stroke);
+  paintState = { stroke, last: { x: w.x, z: w.z } };
+  stampPaintDab(w.x, w.z, stroke, null);
+}
+
+function movePaint(e) {
+  if (!paintState) return;
+  const w = eventWorld(e);
+  const r = brushRadius();
+  const spacing = Math.max(0.06, r * 0.28);
+  const dx = w.x - paintState.last.x, dz = w.z - paintState.last.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist > 0) {
+    const steps = Math.min(240, Math.max(1, Math.ceil(dist / spacing)));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      stampPaintDab(paintState.last.x + dx * t, paintState.last.z + dz * t, paintState.stroke, null);
+    }
+  }
+  paintState.last = { x: w.x, z: w.z };
+}
+
+function endPaint() {
+  if (!paintState) return;
+  const st = paintState.stroke;
+  paintState = null;
+  if (!st.dabs.length) {
+    const arr = map.groundPaint.strokes;
+    const i = arr.lastIndexOf(st);
+    if (i >= 0) arr.splice(i, 1);
+    return;
+  }
+  pushHistory('Paint ground');
+  if (!selection.size && !selectedHandle) refreshInspector();
+}
+
+// ---------------------------------------------------------------- pointer events
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  if (e.button === 1 || e.button === 2 || (e.button === 0 && spaceHeld)) {
+    panState = { lastX: e.clientX, lastY: e.clientY };
+    canvas.classList.add('panning');
+    e.preventDefault();
+    return;
+  }
+  if (e.button !== 0) return;
+  if (tool === 'paint') {
+    startPaint(e);
+    e.preventDefault();
+    return;
+  }
+  const hit = pickAt(e);
+  if (hit?.handle) {
+    selection.clear();
+    selectedHandle = hit.handle;
+    refreshSelectionOutline();
+    refreshInspector();
+    updateStatus();
+    startHandleDrag(e, hit.handle);
+  } else if (hit && hit.mapIndex !== undefined) {
+    const idx = hit.mapIndex;
+    if (e.shiftKey) {
+      if (selection.has(idx)) selection.delete(idx);
+      else selection.add(idx);
+      selectedHandle = null;
+      refreshSelectionOutline(); refreshInspector(); updateStatus();
+    } else {
+      if (!selection.has(idx)) { selection.clear(); selection.add(idx); }
+      selectedHandle = null;
+      refreshSelectionOutline(); refreshInspector(); updateStatus();
+      startObjectDrag(e);
+    }
+  } else {
+    if (!e.shiftKey) {
+      selection.clear();
+      selectedHandle = null;
+      refreshSelectionOutline(); refreshInspector(); updateStatus();
+    }
+  }
+  e.preventDefault();
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  const w = eventWorld(e);
+  pointerWorld = w;
+  if (panState) {
+    const dx = e.clientX - panState.lastX, dy = e.clientY - panState.lastY;
+    panState.lastX = e.clientX; panState.lastY = e.clientY;
+    const h = viewport.clientHeight || 1;
+    const worldPerPx = (GROUND_CONSTANT / zoom) / h;
+    panX -= dx * worldPerPx;
+    panZ -= dy * worldPerPx;
+    updateCamera();
+    return;
+  }
+  if (!dragState && !paintState) {
+    const b = map?.bounds;
+    if (b && w.x >= b.minX && w.x <= b.maxX && w.z >= b.minZ && w.z <= b.maxZ) {
+      statusCursor.textContent = `x ${w.x.toFixed(2)} · z ${w.z.toFixed(2)}`;
+    } else {
+      statusCursor.textContent = 'outside map bounds';
+    }
+  }
+  updateBrushRing(w);
+  if (paintState) { movePaint(e); return; }
+  if (dragState) { updateDrag(e); return; }
+});
+
+function finishPointer(e) {
+  try { canvas.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+  if (panState) {
+    panState = null;
+    canvas.classList.remove('panning');
+  }
+  if (paintState) endPaint();
+  if (dragState) endDrag();
+}
+canvas.addEventListener('pointerup', finishPointer);
+canvas.addEventListener('pointercancel', finishPointer);
+canvas.addEventListener('pointerleave', () => { brushGroup.visible = false; });
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const before = eventWorld(e);
+  const factor = Math.exp(-e.deltaY * 0.0012);
+  const nextZoom = clamp(zoom * factor, 0.05, 8);
+  if (nextZoom === zoom) return;
+  zoom = nextZoom;
+  updateCamera();
+  const after = eventWorld(e);
+  panX += before.x - after.x;
+  panZ += before.z - after.z;
+  updateCamera();
+}, { passive: false });
+
+// palette drag/drop
+viewport.addEventListener('dragover', (e) => {
+  if (!paletteDragActive && !e.dataTransfer?.types?.includes('text/plain')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+  $('dropHint').classList.remove('hidden');
+});
+viewport.addEventListener('dragleave', (e) => {
+  if (!viewport.contains(e.relatedTarget)) $('dropHint').classList.add('hidden');
+});
+viewport.addEventListener('drop', (e) => {
+  e.preventDefault();
+  $('dropHint').classList.add('hidden');
+  paletteDragActive = false;
+  const prefabId = e.dataTransfer.getData('text/plain') || document.body.dataset.draggingPrefab;
+  if (!prefabId || !catalogIndex[prefabId]) return;
+  const w = eventWorld(e);
+  const x = clamp(snapValue(w.x), map.bounds.minX, map.bounds.maxX);
+  const z = clamp(snapValue(w.z), map.bounds.minZ, map.bounds.maxZ);
+  addPrefabAt(prefabId, x, z, true);
+});
+
+// ---------------------------------------------------------------- keyboard
+window.addEventListener('keydown', (e) => {
+  const tag = (e.target && e.target.tagName) || '';
+  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (e.code === 'Space' && !typing) {
+    spaceHeld = true;
+    e.preventDefault();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (!$('helpModal').classList.contains('hidden')) { $('helpModal').classList.add('hidden'); return; }
+    if (typing) { e.target.blur(); return; }
+    selection.clear(); selectedHandle = null;
+    refreshSelectionOutline(); refreshInspector(); updateStatus();
+    return;
+  }
+  if (typing) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveCurrent(); return; }
+  if (mod && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) redo(); else undo();
+    return;
+  }
+  if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+  if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateSelection(); return; }
+  if (mod && e.key.toLowerCase() === 'a') {
+    e.preventDefault();
+    selection = new Set(map.objects.map((_, i) => i));
+    selectedHandle = null;
+    refreshSelectionOutline(); refreshInspector(); updateStatus();
+    return;
+  }
+  if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelection(); return; }
+  if (e.key === 'q' || e.key === 'Q') { rotateSelection(1); e.preventDefault(); return; }
+  if (e.key === 'e' || e.key === 'E') { rotateSelection(-1); e.preventDefault(); return; }
+  if (e.key === 'v' || e.key === 'V') { setTool('select'); return; }
+  if (e.key === 'p' || e.key === 'P') { setTool('paint'); return; }
+  if (e.key === 'g' || e.key === 'G') {
+    showGrid = !showGrid;
+    $('gridToggle').checked = showGrid;
+    gridGroup.visible = showGrid;
+    return;
+  }
+  if (e.key === 'f' || e.key === 'F') { fitView(); return; }
+  if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+    $('helpModal').classList.toggle('hidden');
+    return;
+  }
+  if (e.key === '[' || e.key === ']') {
+    brush.size = clamp(round3(brush.size + (e.key === ']' ? 0.4 : -0.4)), 0.5, 12);
+    $('brushSize').value = brush.size;
+    $('brushSizeVal').textContent = `${brush.size.toFixed(1)} m`;
+    updateBrushRing(pointerWorld);
+    return;
+  }
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    e.preventDefault();
+    const step = snapToGrid ? gridSize : 0.5;
+    const dx = e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0;
+    const dz = e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0;
+    if (selection.size || selectedHandle) {
+      nudgeSelection(dx, dz);
+    } else {
+      panX += dx * 3; panZ += dz * 3;
+      updateCamera();
+    }
+  }
+});
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'Space') spaceHeld = false;
+});
+window.addEventListener('blur', () => { spaceHeld = false; });
+
+// ---------------------------------------------------------------- tool / topbar UI
+function setTool(next) {
+  tool = next === 'paint' ? 'paint' : 'select';
+  $('toolSelect').classList.toggle('active', tool === 'select');
+  $('toolPaint').classList.toggle('active', tool === 'paint');
+  $('brushPanel').classList.toggle('hidden', tool !== 'paint');
+  canvas.classList.toggle('tool-paint', tool === 'paint');
+  if (tool !== 'paint') brushGroup.visible = false;
+  else updateBrushRing(pointerWorld);
+}
+
+$('toolSelect').addEventListener('click', () => setTool('select'));
+$('toolPaint').addEventListener('click', () => setTool('paint'));
+$('rotLBtn').addEventListener('click', () => rotateSelection(1));
+$('rotRBtn').addEventListener('click', () => rotateSelection(-1));
+$('dupBtn').addEventListener('click', duplicateSelection);
+$('delBtn').addEventListener('click', deleteSelection);
+$('fitBtn').addEventListener('click', fitView);
+
+$('gridToggle').addEventListener('change', (e) => {
+  showGrid = e.target.checked;
+  gridGroup.visible = showGrid;
+});
+$('snapToggle').addEventListener('change', (e) => { snapToGrid = e.target.checked; });
+$('gridSizeSelect').addEventListener('change', (e) => {
+  gridSize = parseFloat(e.target.value) || 0.5;
+  buildGrid();
+});
+$('rotSnapSelect').addEventListener('change', (e) => { rotSnapDeg = parseFloat(e.target.value) || 15; });
+
+$('brushSize').addEventListener('input', (e) => {
+  brush.size = parseFloat(e.target.value);
+  $('brushSizeVal').textContent = `${brush.size.toFixed(1)} m`;
+  updateBrushRing(pointerWorld);
+});
+$('brushOpacity').addEventListener('input', (e) => {
+  brush.opacity = parseFloat(e.target.value);
+  $('brushOpacityVal').textContent = `${Math.round(brush.opacity * 100)}%`;
+});
+$('clearPaintBtn').addEventListener('click', clearGroundPaint);
+
+$('mapSelect').addEventListener('change', (e) => {
+  const next = e.target.value;
+  if (dirty && !confirm(`Discard unsaved edits to "${currentMapId}" and load "${next}"?`)) {
+    refreshMapSelect();
+    return;
+  }
+  loadMap(next);
+});
+$('newMapBtn').addEventListener('click', newMap);
+$('revertBtn').addEventListener('click', revertMap);
+$('undoBtn').addEventListener('click', undo);
+$('redoBtn').addEventListener('click', redo);
+$('saveBtn').addEventListener('click', saveCurrent);
+$('exportJsBtn').addEventListener('click', exportJs);
+$('importBtn').addEventListener('click', () => $('importFile').click());
+$('importFile').addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => importText(String(reader.result || ''), file.name);
+  reader.readAsText(file);
+  e.target.value = '';
+});
+$('playBtn').addEventListener('click', playMap);
+
+$('helpBtn').addEventListener('click', () => $('helpModal').classList.remove('hidden'));
+$('helpCloseBtn').addEventListener('click', () => $('helpModal').classList.add('hidden'));
+$('helpModal').addEventListener('click', (e) => { if (e.target === $('helpModal')) $('helpModal').classList.add('hidden'); });
+
+paletteSearch.addEventListener('input', filterPalette);
+
+window.addEventListener('beforeunload', (e) => {
+  if (dirty) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// ---------------------------------------------------------------- render loop / init
+function animate() {
+  requestAnimationFrame(animate);
+  if (paintDirty && paintTexture) {
+    paintTexture.needsUpdate = true;
+    paintDirty = false;
+  }
+  renderer.render(scene, camera);
+}
+
+function resizeObserverInit() {
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => resize()).observe(viewport);
+  }
+  window.addEventListener('resize', resize);
+}
+
+function init() {
+  setupBrushSwatches();
+  resizeObserverInit();
+  resize();
+  loadMap(currentMapId, { silent: true });
+  buildPalette();
+  refreshMapSelect();
+  refreshInspector();
+  setTool('select');
+  updateTopbar();
+  updateStatus();
+  animate();
+}
+
+window.__editor = {
+  get map() { return map; },
+  get world() { return world; },
+  get selection() { return selection; },
+  get currentMapId() { return currentMapId; },
+  get historyInfo() { return { index: historyIdx, length: history.length, dirty }; },
+  addPrefabAt, rotateSelection, translateObject, rotateObject, objectCenter,
+  undo, redo, saveCurrent, loadMap, setTool, rebuildWorld, refreshInspector,
+  fitView, exportJs, exportJson, importText, clearGroundPaint,
+  brush, get camera() { return camera; }, get scene() { return scene; },
+  get container() { return container; },
+  get paintState() { return paintState; },
+};
+
+init();

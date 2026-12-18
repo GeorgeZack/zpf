@@ -12,9 +12,9 @@
 //   - Artisans' yard (west): hay/crate/barrel hopping line, balance-beam
 //     fences and a storage cluster.
 //   - Livery corral (east): fenced paddock with cart, hay and barrels.
-//   - Rooftop network: 39 buildings whose roofs are linked by tightropes,
-//     including a 9.2 m rope across the main street and a rope out of the
-//     corner watchtower.
+//   - Rooftop network: 40 roofed buildings whose roofs are linked by 11
+//     tightropes, including 8-10 m ropes across the main/high streets and
+//     ropes off the corner watchtowers.
 //
 // Objects still build in category order (buildings -> structures -> props ->
 // traversal -> pickups), so traversal anchors find roofs/walls automatically.
@@ -123,16 +123,18 @@ export const MARKET_TOWN = {
     // -- market square: well, ten stall awnings, carts, tables ---------------
     { prefab: 'structures.market.well', x: 0, z: 5 },
 
-    { prefab: 'structures.market.stall', x: -13, z: -8, ry: Math.PI * 0.78, tone: 'red' },
-    { prefab: 'structures.market.stall', x: -6.5, z: -9.5, ry: 0.35, tone: 'green' },
-    { prefab: 'structures.market.stall', x: 7.5, z: -9, ry: -0.35, tone: 'red' },
-    { prefab: 'structures.market.stall', x: 14, z: -7, ry: -Math.PI * 0.8, tone: 'green' },
-    { prefab: 'structures.market.stall', x: -15, z: 7, ry: Math.PI * 0.7, tone: 'green' },
-    { prefab: 'structures.market.stall', x: 15, z: 8.5, ry: -Math.PI * 0.7, tone: 'red' },
-    { prefab: 'structures.market.stall', x: -11, z: 19, ry: Math.PI * 0.9, tone: 'red' },
-    { prefab: 'structures.market.stall', x: 11, z: 19, ry: -Math.PI * 0.9, tone: 'green' },
-    { prefab: 'structures.market.stall', x: -4.5, z: 21.5, ry: Math.PI * 0.95, tone: 'green' },
-    { prefab: 'structures.market.stall', x: 4.5, z: 21.5, ry: -Math.PI * 0.95, tone: 'red' },
+    // Booths use rectangular colliders; keep ry to quarter turns (0, +-PI/2, PI)
+    // so the axis-aligned box matches the rotated booth exactly.
+    { prefab: 'structures.market.stall', x: -13, z: -8, ry: 0, tone: 'red' },              // north row, faces south
+    { prefab: 'structures.market.stall', x: -6.5, z: -9.5, ry: 0, tone: 'green' },         // north row, faces south
+    { prefab: 'structures.market.stall', x: 7.5, z: -9, ry: 0, tone: 'red' },              // north row, faces south
+    { prefab: 'structures.market.stall', x: 14, z: -7, ry: -Math.PI / 2, tone: 'green' },  // north-east, faces west
+    { prefab: 'structures.market.stall', x: -15, z: 7, ry: Math.PI / 2, tone: 'green' },   // west side, faces east
+    { prefab: 'structures.market.stall', x: 15, z: 8.5, ry: -Math.PI / 2, tone: 'red' },   // east side, faces west
+    { prefab: 'structures.market.stall', x: -11, z: 19, ry: Math.PI / 2, tone: 'red' },    // south-west, faces east
+    { prefab: 'structures.market.stall', x: 11, z: 19, ry: -Math.PI / 2, tone: 'green' },  // south-east, faces west
+    { prefab: 'structures.market.stall', x: -4.5, z: 21.5, ry: Math.PI, tone: 'green' },   // south gate, faces north
+    { prefab: 'structures.market.stall', x: 4.5, z: 21.5, ry: Math.PI, tone: 'red' },      // south gate, faces north
 
     { prefab: 'structures.market.cart', x: -17.5, z: 14.5, ry: 0.7 },
     { prefab: 'structures.market.cart', x: 17.5, z: 15.5, ry: -0.6 },
@@ -196,7 +198,7 @@ export const MARKET_TOWN = {
     { prefab: 'props.crate', x: -16.6, z: -9.6, s: 0.78, ry: 0.7 },
     { prefab: 'props.barrel', x: -10.2, z: -10.3, s: 1.0 },
     { prefab: 'props.barrel', x: -14.6, z: -10.2, s: 0.95 },
-    { prefab: 'props.sack', x: -8.8, z: -12.0 },
+    { prefab: 'props.sack', x: -9.2, z: -11.4 },
     { prefab: 'props.crate', x: -4.0, z: -8.2, s: 0.8, ry: 0.2 },
     { prefab: 'props.barrel', x: -8.5, z: -7.8, s: 1.0 },
     { prefab: 'props.hayBale', x: 10.8, z: -5.8, ry: 0.4 },
@@ -280,29 +282,31 @@ export const MARKET_TOWN = {
     { prefab: 'props.barrel', x: -49.0, z: -26.0, s: 1.0 },
 
     // ============================================================ TRAVERSAL
-    // -- tightropes (anchor y = roof surface + 0.08; see validation notes) ---
-    // NW row: timber roof across the alley to stone2 roof
-    { prefab: 'traversal.tightrope', from: [-33.5, 5.643, -20], to: [-40.5, 5.48, -20] },
-    // NW back row: timber down to wooden roof
-    { prefab: 'traversal.tightrope', from: [-33, 6.08, -33], to: [-42, 4.88, -33] },
-    // NE: house roof across the lane to the tavern roof
-    { prefab: 'traversal.tightrope', from: [10, 4.962, -21], to: [10, 5.676, -27] },
-    // East row: stone2 roof across to the timber roof
-    { prefab: 'traversal.tightrope', from: [-36.5, 5.98, -8.5], to: [-29.5, 5.58, -8.5] },
-    // East of market: sloped rope between two south-facing roofs
-    { prefab: 'traversal.tightrope', from: [29, 5.88, 14], to: [29, 3.83, 21] },
-    // South-west row: timber roof across to stone roof
-    { prefab: 'traversal.tightrope', from: [-31, 5.08, 15], to: [-38, 5.88, 15] },
-    // South main street: 9.2 m rope spanning the road just north of the gate
-    { prefab: 'traversal.tightrope', from: [-4.6, 4.78, 40.5], to: [4.6, 4.48, 40.5] },
+    // -- tightropes ----------------------------------------------------------
+    // Endpoints sit just inside the roof edge facing the gap (y = roof surface
+    // + 0.08), so the rope leaves the roof immediately instead of clipping it.
+    // NW: timber roof across the north-south lane to the stone2 roof
+    { prefab: 'traversal.tightrope', from: [-29.5, 4.108, -16.76], to: [-29.5, 3.905, -12.49] },
+    // NW back row: timber down to wooden roof across the east-west alley
+    { prefab: 'traversal.tightrope', from: [-36.98, 6.08, -33], to: [-40.02, 4.88, -33] },
+    // NE: tavern roof across the lane to the stone2 roof
+    { prefab: 'traversal.tightrope', from: [21.45, 6.145, -29], to: [24.55, 5.38, -29] },
+    // NE back row: timber roof across the alley to the stone roof
+    { prefab: 'traversal.tightrope', from: [27.45, 4.68, -37.5], to: [30.55, 4.98, -37.5] },
+    // East high street: 10 m rope spanning the road between two roofs
+    { prefab: 'traversal.tightrope', from: [29, 3.106, 0.24], to: [29, 4.108, 10.26] },
+    // East of market: rope between two south-facing roofs
+    { prefab: 'traversal.tightrope', from: [29, 4.108, 17.74], to: [29, 3.305, 19.76] },
+    // South main street: 8 m rope spanning the road just north of the gate
+    { prefab: 'traversal.tightrope', from: [-4.01, 4.78, 40.5], to: [4.01, 4.48, 40.5] },
     // South-east row: rope across the alley between two roofs
-    { prefab: 'traversal.tightrope', from: [12, 4.48, 40.5], to: [17.5, 4.98, 40.5] },
-    // South-west back row: rope across the alley
-    { prefab: 'traversal.tightrope', from: [-24, 5.08, 40.5], to: [-31, 4.38, 40.5] },
-    // SW corner watchtower down to the stone2 roof on the south wall lane
-    { prefab: 'traversal.tightrope', from: [-56, 6.97, 46], to: [-48, 4.68, 40.5] },
-    // SE corner watchtower down to the south-east roof
-    { prefab: 'traversal.tightrope', from: [56, 6.97, 46], to: [48.5, 4.72, 40.5] },
+    { prefab: 'traversal.tightrope', from: [12.95, 4.48, 40.5], to: [15.55, 4.98, 40.5] },
+    // South-west row: rope across the alley between two roofs
+    { prefab: 'traversal.tightrope', from: [-12.95, 4.78, 40.5], to: [-15.55, 5.08, 40.5] },
+    // SW corner watchtower edge down to the stone2 roof on the south wall lane
+    { prefab: 'traversal.tightrope', from: [-54.74, 6.97, 45.31], to: [-50.45, 3.555, 42.95] },
+    // SE corner watchtower edge down to the south-east roof
+    { prefab: 'traversal.tightrope', from: [54.74, 6.97, 45.24], to: [50.95, 3.555, 42.95] },
 
     // -- flags (ground banners in square + streets; two rooftop banners) -----
     { prefab: 'traversal.flag', x: -11.5, z: 12, poleH: 4.8, color: 0xc23b32, ry: 0 },
@@ -376,15 +380,15 @@ export const MARKET_TOWN = {
     // market square / main roads
     { x: -8, z: 12 }, { x: 8, z: 10 }, { x: 0, z: 15 }, { x: -13, z: 4 },
     { x: 12, z: 2 }, { x: -2, z: -7 }, { x: 0, z: 31 }, { x: -2, z: 38 },
-    { x: 35, z: 5 }, { x: -35, z: 5 }, { x: 3, z: 6 }, { x: -17, z: 12 },
+    { x: 37.5, z: 5 }, { x: -37.5, z: 5 }, { x: 3, z: 6 }, { x: -17, z: 12 },
     // north-east / tavern quarter
-    { x: 7, z: -18 }, { x: 20, z: -24 }, { x: 28, z: -18 }, { x: 38, z: -22 },
-    { x: 30, z: -34 }, { x: 40, z: -37.5 }, { x: 44, z: -12 }, { x: 27, z: 5 },
+    { x: 6, z: -25 }, { x: 20, z: -24 }, { x: 28, z: -18 }, { x: 38, z: -22 },
+    { x: 30, z: -34 }, { x: 38, z: -33.5 }, { x: 50, z: -12 }, { x: 27, z: 5 },
     // north-west / church close
-    { x: -10, z: -17.5 }, { x: -9, z: -29 }, { x: -25, z: -14 }, { x: -28, z: -27 },
+    { x: -10, z: -17.5 }, { x: -5.2, z: -27.8 }, { x: -26.5, z: -14.5 }, { x: -28, z: -27 },
     { x: -41, z: -13 }, { x: -30, z: -4 }, { x: -7, z: -24 }, { x: -15, z: -14 },
     // south-east / south-west
-    { x: 18, z: 36 }, { x: 28, z: 37 }, { x: 42, z: 37 }, { x: 5.2, z: 38 },
+    { x: 18, z: 36 }, { x: 26.2, z: 36.8 }, { x: 42, z: 37 }, { x: 2.5, z: 39.5 },
     { x: -19, z: 36 }, { x: -28, z: 38 }, { x: -48, z: 36 }, { x: -20, z: 14 },
     { x: -48, z: 14 }, { x: -36, z: 5 },
   ],

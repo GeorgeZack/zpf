@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { groundTexture, grassTexture, dirtTexture, mulberry32 } from './textures.js';
 import { createCatalog } from './prefabs.js';
 import { MAPS, getMap } from './map.js';
+import { renderGroundPaint, paintRect } from './ground-paint.js';
 
 const std = (opts) => new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.0, ...opts });
 
@@ -30,11 +31,12 @@ function metaTree(node) {
   return out;
 }
 
-export function buildVillage(scene) {
+export function buildVillage(scene, opts = {}) {
   const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
-  const mapKey = params ? params.get('map') : null;
-  const map = getMap(mapKey);
-  const mapId = Object.keys(MAPS).find((k) => MAPS[k] === map) || 'village';
+  const mapKey = opts.mapKey ?? (params ? params.get('map') : null);
+  const ignoreDraft = !!opts.ignoreDraft || (params ? params.get('source') === '1' : false);
+  const map = opts.map || getMap(mapKey, { ignoreDraft });
+  const mapId = opts.mapId || Object.keys(MAPS).find((k) => MAPS[k] === map) || 'village';
   const rand = mulberry32(2026);
   const colliders = [];        // AABBs {minX,maxX,minZ,maxZ,topY,minY}
   const circles = [];          // {x,z,r,topY}
@@ -74,9 +76,13 @@ export function buildVillage(scene) {
   function surfaceHeightAt(x, z) {
     let g = 0;
     for (const pr of buildingProfiles) {
+      const ry = pr.ry || 0;
+      const dx = x - pr.x, dz = z - pr.z;
+      const c = Math.cos(ry), s = Math.sin(ry);
+      const lx = dx * c - dz * s, lz = dx * s + dz * c;
       const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
-      if (Math.abs(x - pr.x) < hw && Math.abs(z - pr.z) < hd) {
-        const t = Math.max(0, 1 - Math.abs(z - pr.z) / hd);
+      if (Math.abs(lx) < hw && Math.abs(lz) < hd) {
+        const t = Math.max(0, 1 - Math.abs(lz) / hd);
         g = Math.max(g, pr.wallH + pr.roofH * t);
       }
     }
@@ -126,7 +132,7 @@ export function buildVillage(scene) {
     .map((obj, i) => ({ obj, i, cat: obj.prefab.split('.')[0] }))
     .sort((a, b) => (CATEGORY_ORDER[a.cat] ?? 9) - (CATEGORY_ORDER[b.cat] ?? 9) || a.i - b.i);
 
-  for (const { obj, cat } of sorted) {
+  for (const { obj, cat, i } of sorted) {
     const def = index[obj.prefab];
     if (!def) { console.warn(`[zpf] unknown prefab "${obj.prefab}" — skipped`); continue; }
     const o = { ...def.defaults, ...obj };
@@ -134,10 +140,10 @@ export function buildVillage(scene) {
     g.name = obj.prefab;
     g.position.set(o.x ?? 0, 0, o.z ?? 0);
     g.rotation.y = o.ry ?? 0;
-    g.userData = { prefab: obj.prefab, category: cat, options: o };
+    g.userData = { prefab: obj.prefab, category: cat, options: o, mapIndex: i };
     (roots[cat] || roots.props).add(g);
     def.build(o, g);
-    instances.push({ prefab: obj.prefab, group: g, options: o });
+    instances.push({ prefab: obj.prefab, group: g, options: o, mapIndex: i });
   }
 
   // ---------- ground / backdrop (terrain context for the test area) ----------
@@ -165,13 +171,15 @@ export function buildVillage(scene) {
     scene.add(outer);
     if (g.base) {
       const b = g.base;
-      const base = new THREE.Mesh(new THREE.PlaneGeometry(b.w, b.d), groundMat(b.tex, b.w, b.d));
+      const bh = b.h ?? b.d;
+      const base = new THREE.Mesh(new THREE.PlaneGeometry(b.w, bh), groundMat(b.tex, b.w, bh));
       base.rotation.x = -Math.PI / 2; base.position.set(b.x ?? 0, 0.01, b.z ?? 0); base.receiveShadow = true;
       base.name = 'ground-town';
       scene.add(base);
     }
     (g.overlays || []).forEach((ov, i) => {
-      const m = new THREE.Mesh(new THREE.PlaneGeometry(ov.w, ov.d), groundMat(ov.tex, ov.w, ov.d));
+      const oh = ov.h ?? ov.d;
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(ov.w, oh), groundMat(ov.tex, ov.w, oh));
       m.rotation.x = -Math.PI / 2;
       m.position.set(ov.x ?? 0, 0.03 + i * 0.004, ov.z ?? 0);
       m.receiveShadow = true;
@@ -199,6 +207,34 @@ export function buildVillage(scene) {
     yard.rotation.x = -Math.PI / 2; yard.position.set(-6.8, 0.03, -9.5); yard.receiveShadow = true; scene.add(yard);
   }
 
+  // ---------- editor-painted ground layer (optional world-space paint strokes) ----------
+  let paint = null;
+  const paintStrokes = map.groundPaint?.strokes || [];
+  if (paintStrokes.length > 0 || opts.forcePaintCanvas) {
+    const rect = paintRect(map);
+    const canvas = renderGroundPaint(map, paintStrokes, { maxDim: opts.paintMaxDim || 1024 });
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.generateMipmaps = false;
+    const material = std({
+      map: texture, roughness: 1, transparent: true, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -2,
+    });
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(rect.maxX - rect.minX, rect.maxZ - rect.minZ),
+      material,
+    );
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set((rect.minX + rect.maxX) / 2, 0.06, (rect.minZ + rect.maxZ) / 2);
+    mesh.receiveShadow = true;
+    mesh.renderOrder = 1;
+    mesh.name = 'ground-paint';
+    scene.add(mesh);
+    paint = { canvas, texture, material, mesh, rect };
+  }
+
   // ---------- grapple solids: every standable box/cylinder top + roof ridges ----------
   const solids3d = [];
   for (const c of colliders) {
@@ -210,11 +246,17 @@ export function buildVillage(scene) {
     solids3d.push({ minX: c.x - c.r, maxX: c.x + c.r, minY: 0, maxY: c.topY, minZ: c.z - c.r, maxZ: c.z + c.r });
   }
   for (const pr of buildingProfiles) {
-    // Roof grapple volume spans the full overhanging roof width.
+    // Roof grapple volume spans the full overhanging roof width. For
+    // quarter-turned buildings the ridge (local X) runs along world Z.
     const rw = pr.roofW ?? pr.w;
+    const oddTurn = Math.abs(Math.sin(pr.ry || 0)) > 0.5;
     solids3d.push({
-      minX: pr.x - rw / 2, maxX: pr.x + rw / 2,
-      minY: pr.wallH, maxY: pr.wallH + pr.roofH, minZ: pr.z - 0.35, maxZ: pr.z + 0.35,
+      minX: oddTurn ? pr.x - 0.35 : pr.x - rw / 2,
+      maxX: oddTurn ? pr.x + 0.35 : pr.x + rw / 2,
+      minY: pr.wallH,
+      maxY: pr.wallH + pr.roofH,
+      minZ: oddTurn ? pr.z - rw / 2 : pr.z - 0.35,
+      maxZ: oddTurn ? pr.z + rw / 2 : pr.z + 0.35,
     });
   }
 
@@ -228,6 +270,7 @@ export function buildVillage(scene) {
     flags,
     instances,
     roots,
+    paint,
     torches: [],
     flameMats: [],
     minimapRects,
