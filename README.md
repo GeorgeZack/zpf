@@ -189,8 +189,10 @@ toward it to catch it; running or falling past never snags you.
   cart, fences): solid and jump-on-able; they block walking instead of being
   ghosted through.
 
-**Touch devices** (auto-detected): left stick moves (full tilt = sprint), drag
-anywhere else to look, `JUMP` / `HOOK` / `PUNCH` buttons and a pause button.
+**Touch devices** (auto-detected): tap anywhere on the left half of the screen
+to place the floating movement stick under your thumb (full tilt = sprint); drag
+the right side to look. `JUMP` / `HOOK` / `PUNCH` buttons and a pause button sit
+on the right.
 Climbing is initiated by `JUMP`: stick into a purple surface and tap `JUMP` to
 grab. On a ledge, a neutral stick climbs, sideways shimmies, down drops and
 `JUMP` leaps. Tightropes: push onto a rope from a roof endpoint to walk it;
@@ -215,6 +217,7 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   - `setThirdPerson(true)`, `setThirdPersonDistance(6)`
   - `debugState()`, `physics()`, `catalog`, `instances`, `ropes`, `flags`
   - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
+  - `perf()`, `invincible()`
 
 ## Catalog & hand-authored map
 
@@ -298,7 +301,26 @@ chimneys, torches, trees or scenery left in the test area.
 - **Fall damage** — hard landings hurt, scaled by impact speed. Normal jumps
   and drops under ~2.75 m are safe; falling from a roof costs HP (about 12 HP
   from 4 m, ~62 HP from 14 m) and can kill you. Health still regenerates after
-  a few seconds out of trouble.
+  a few seconds out of trouble. **Temporary god mode (`PLAYER_INVINCIBLE = true`
+  in `js/game.js`) currently disables all player damage for tuning — flip it to
+  `false` to restore normal hits/falls.**
+- **Performance on the big map** — the game batches all static prefab meshes
+  by spatial chunk/material at startup (`js/batch.js`), splitting multi-material
+  roofs into the same batches; animated flag cloth and editor picking stay
+  live. Shared solid-colour materials are cached per catalog build. On the
+  176 × 158 m market town this cuts draw calls from ~3,700 to ~400–550, with a
+  capped device pixel ratio (1.5 desktop / 1.25 touch) and cheaper shadow
+  filtering. The large map's tunnel ceilings also block ledge grabs, so
+  jumping inside a tunnel can no longer mantle through the roof onto a
+  building ledge above ground.
+- **Zombie swarms + flow fields** — zombies are grouped into swarm entities
+  that share one state machine (idle/intrigued/aggressive), one alert trigger
+  (if any member hears/sees/is hit, the whole group reacts) and one Dijkstra
+  flow field computed over a cached 1 m obstacle grid covering the map bounds.
+  Members steer by bilinearly sampling the shared flow direction, with local
+  separation and collision; no per-zombie A*/pathfinder. The **Swarm 100**
+  debug button or `H` clears the field and triggers a 100-zombie aggressive
+  swarm for testing.
 - **Zombie sprites & behavior** — live zombies use a baked 3D Quaternius CC0
   zombie model (Poly Pizza) rendered into a 24-view directional sprite atlas:
   8 low-angle directions + 8 high-angle directions + 8 overhead directions,
@@ -324,6 +346,7 @@ editor.html         level editor page shell
 css/style.css       HUD / overlay / crosshair / touch controls
 css/editor.css      level editor UI styling
 js/game.js          renderer, controller, climbing/grapple/traversal, combat, debug tools
+js/batch.js         runtime static-mesh batching (chunk/material merges for game FPS)
 js/editor.js        top-down level editor (drag/drop, transforms, undo/redo, save/load)
 js/ground-paint.js  shared world-space ground paint / decal brush engine
 js/prefabs.js       prefab catalog tree + builders (the object library)
@@ -344,9 +367,8 @@ run.sh              python3 -m http.server 8317 (loopback)
 
 - Copy prefab ids from `window.__zpf.catalog` into `js/map.js` to expand the
   map; add new prefabs as leaves in the catalog tree under the right category.
-- Zombie swarms: group triggering + shared flow-field navigation instead of
-  individual direct steering/pathfinding (current individual state machine is
-  ready to consume a shared flow direction).
+- Swarm polish: dynamic flow-field replanning budgets, door/roof chokepoint
+  avoidance, and formation pressure for very large hordes.
 - Weapons beyond fists; rooftop escape routes remain the counterplay to swarms.
 - Re-bake the zombie atlas after changing the model/bake script:
   `node --experimental-websocket tools/bake-zombie.mjs` (local server on 8317).

@@ -44,7 +44,8 @@
 </div>
 
 <canvas id="minimap" width="184" height="128"></canvas>
-<div id="controlsHint">WASD move · SPACE jump/climb · RMB/G hook · LMB punch · E kick · SHIFT sprint · B boxes · T 3rd-person · M map</div>
+<div id="controlsHint">WASD move · SPACE jump/climb · RMB/G hook · LMB punch · E kick · SHIFT sprint · B boxes · T 3rd-person · M map · H swarm</div>
+<button id="swarmDebugBtn" type="button" title="Debug: trigger a 100-zombie flow-field swarm (H)">Swarm 100</button>
 
 <div id="touchControls">
   <div id="joyBase"><div id="joyKnob"></div></div>
@@ -64,7 +65,7 @@
     <p id="overlayText">A quiet test village under a bright sky — every roof, pole, stall and rope is yours to climb. The dead shamble in the mist; noise draws their attention, and once they fix on you they will stumble after you in a hungry pack.</p>
     <div id="overlayBtn">Click to play</div>
     <div class="controls">
-      <span><b>WASD</b> move</span>
+      <span><b>WASD</b> move (touch: tap left side to place the floating stick, drag right side to look)</span>
       <span><b>Mouse</b> look</span>
       <span><b>Space</b> jump / wall-jump</span>
       <span><b>Right-click / G</b> grapple (hold to reel, release to fly)</span>
@@ -74,13 +75,13 @@
       <span><b>Jump at purple walls, stalls &amp; poles</b> grab &amp; climb — hands, rungs and holds are all climbable</span>
       <span><b>Jump at a roof's eave overhang lip</b> grab &amp; hang from the purple eave edge (sloping eave sides only — sheer gable ends don't grab from the overhang)</span>
       <span><b>Tightropes</b> walk onto a purple rope from either roof endpoint to balance across; jump into the middle to hang beneath it and inch along slowly</span>
-      <span><b>Fall damage</b> hard landings hurt — drops beyond ~2.75 m cost HP</span>
+      <span><b>Fall damage</b> hard landings hurt in normal play — drops beyond ~2.75 m cost HP (currently invincible for tuning)</span>
       <span><b>Jump at a flag banner</b> wrap &amp; swing — steer with WASD, Space flies off</span>
       <span><b>On a ledge</b> toward wall climbs · sideways shimmies · away drops · Space leaps</span>
       <span><b>B</b> collision wireframes · <b>T</b> third-person debug (wheel zooms)</span>
       <span><b>M</b> minimap · <b>R</b> reset</span>
     </div>
-    <div class="flavour">Purple marks everything you can use: handholds, pole rungs, stall grips, tightropes and flag trim. Jump to commit.<br>Debug: press B for collision wireframes, T for third-person. `?demo=1` runs an autopilot scene.</div>
+    <div class="flavour">Purple marks everything you can use: handholds, pole rungs, stall grips, tightropes and flag trim. Jump to commit.<br>Debug: press B for collision wireframes, T for third-person, H (or the Swarm 100 button) to trigger a 100-zombie flow-field swarm. `?demo=1` runs an autopilot scene.</div>
   </div>
 </div>
 

@@ -21,7 +21,25 @@
 import * as THREE from 'three';
 import { woodTexture } from './textures.js';
 
-const std = (opts) => new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.0, ...opts });
+// Cache solid-colour materials per catalog build. Prefabs create hundreds of
+// same-coloured boxes/cylinders; sharing the material lets the runtime
+// static batcher merge them into a handful of draw calls. Textured/object
+// option values (maps, colors) stay uncached since their textures are unique.
+let stdCache = new Map();
+function std(opts = {}) {
+  for (const v of Object.values(opts)) {
+    if (v && typeof v === 'object') {
+      return new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.0, ...opts });
+    }
+  }
+  const key = Object.keys(opts).sort().map((k) => `${k}:${String(opts[k])}`).join('|');
+  let m = stdCache.get(key);
+  if (!m) {
+    m = new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.0, ...opts });
+    stdCache.set(key, m);
+  }
+  return m;
+}
 
 function cloneTex(base, rx, ry) {
   const t = base.clone();
@@ -33,6 +51,7 @@ function cloneTex(base, rx, ry) {
 const leaf = (id, label, defaults, build) => ({ id, label, defaults, build });
 
 export function createCatalog(ctx) {
+  stdCache = new Map(); // editor rebuilds dispose old materials; don't reuse them
   const rand = ctx.rand;
   const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
 
@@ -76,18 +95,30 @@ export function createCatalog(ctx) {
   const ROOF_TINTS = [0x5e4c45, 0x554f4c, 0x4d5760, 0x64524a, 0x58504a];
   const ROOF_OVERHANG = 0.55; // eave/gable overhang included in the roof collision profile
 
+  const wallMats = new Map();
   function styleWall(style) {
-    const mat = std({ color: WALL_COLORS[style] ?? 0x999999, roughness: 0.95 });
-    mat.color.offsetHSL(0, 0, (rand() - 0.5) * 0.04);
+    rand(); // preserve the historical RNG stream for procedural placements
+    let mat = wallMats.get(style);
+    if (!mat) {
+      mat = std({ color: WALL_COLORS[style] ?? 0x999999, roughness: 0.95 });
+      wallMats.set(style, mat);
+    }
     return mat;
   }
+  const roofMats = ROOF_TINTS.map((c) => std({ color: c, roughness: 0.95 }));
   function roofMat() {
-    return std({ color: ROOF_TINTS[(rand() * ROOF_TINTS.length) | 0], roughness: 0.95 });
+    return roofMats[(rand() * roofMats.length) | 0];
   }
+  const grimeMats = new Map();
   function grimeMat(style) {
-    const c = new THREE.Color(WALL_COLORS[style] ?? 0x999999).multiplyScalar(0.58);
-    c.offsetHSL(0, -0.05, 0);
-    return std({ color: c, roughness: 1 });
+    let mat = grimeMats.get(style);
+    if (!mat) {
+      const c = new THREE.Color(WALL_COLORS[style] ?? 0x999999).multiplyScalar(0.58);
+      c.offsetHSL(0, -0.05, 0);
+      mat = std({ color: c.getHex(), roughness: 1 });
+      grimeMats.set(style, mat);
+    }
+    return mat;
   }
 
   function addBox(parent, w, h, d, mat, x, y, z, opts = {}) {

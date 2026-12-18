@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { buildVillage } from './world.js';
+import { batchStaticWorld } from './batch.js';
 import { makeZombieMaterials, fistTexture, kickFootTexture, glowMaterial } from './sprites.js';
 import { mulberry32 } from './textures.js';
 import { Sfx } from './audio.js';
@@ -25,10 +26,10 @@ const rand = mulberry32(4242);
 // ---------------------------------------------------------------- renderer
 const container = document.getElementById('app');
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio, touchUI ? 1.5 : 2));
+renderer.setPixelRatio(Math.min(devicePixelRatio, touchUI ? 1.25 : 1.5));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.04;
 container.appendChild(renderer.domElement);
@@ -65,6 +66,10 @@ scene.add(coolFill);
 
 // ---------------------------------------------------------------- world
 const world = buildVillage(scene);
+// Merge static prefab meshes into spatial chunks for the game runtime (the
+// editor keeps loose meshes for picking/selection). Flag cloth pivots remain
+// dynamic and are excluded from batching.
+const batchInfo = batchStaticWorld(world, scene, { chunk: 96 });
 const sfx = new Sfx();
 
 // ---------------------------------------------------------------- distance culling + perf stats
@@ -84,6 +89,16 @@ const instanceCullEntries = world.instances.map((inst) => {
   }
   return { inst, center: sphere.center.clone(), radius: sphere.radius };
 });
+// Batched chunks are culled by distance just like whole prefab instances.
+for (const mesh of batchInfo.chunks) {
+  const sphere = mesh.geometry.boundingSphere;
+  if (!sphere) continue;
+  instanceCullEntries.push({
+    inst: { group: mesh },
+    center: sphere.center.clone(),
+    radius: sphere.radius,
+  });
+}
 let cullTimer = 0;
 let visibleInstanceCount = instanceCullEntries.length;
 function updateDistanceCulling(dt, force = false) {
@@ -471,11 +486,14 @@ const mctx = minimapCanvas.getContext('2d');
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Left stick</b> move (full tilt = sprint)</span><span><b>Drag</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at purple walls, stalls, poles &amp; eave overhang lips</b> grab &amp; climb · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>Tightropes</b> walk onto a rope from either roof endpoint to balance across · hit it mid-span to hang slowly beneath</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Tap left side</b> place the movement stick under your thumb; drag to move (full tilt = sprint)</span><span><b>Drag right side</b> look</span><span><b>JUMP</b> jump / wall-jump</span><span><b>HOOK</b> grapple — hold to reel, release to fly</span><span><b>PUNCH</b> punch</span><span><b>JUMP at purple walls, stalls, poles &amp; eave overhang lips</b> grab &amp; climb · on a ledge: neutral climbs, sideways shimmies, down drops, JUMP leaps</span><span><b>Tightropes</b> walk onto a rope from either roof endpoint to balance across · hit it mid-span to hang slowly beneath</span><span><b>JUMP at a flag banner</b> grab &amp; swing · stick steers · JUMP flies off</span>';
 }
 
 // ---------------------------------------------------------------- game state
 let mode = DEMO ? 'playing' : 'menu'; // menu | playing | paused | dead
+// Temporary god mode for tuning/tests: no zombie hits, falls, or knockback.
+// Flip to false when real damage is wanted again.
+const PLAYER_INVINCIBLE = true;
 let locked = false;
 let hp = 100, lastHurtT = 99, kills = 0, wave = 1;
 let bobPhase = 0, bobBlend = 0, shakeAmt = 0, hitT = 0, damageFlashAmt = 0, landDip = 0;
@@ -492,7 +510,7 @@ const player = {
 const keys = new Set();
 const mouse = { down: false, right: false };
 const sway = { x: 0, y: 0, vx: 0, vy: 0 };
-const touch = { joyId: null, lookId: null, lx: 0, ly: 0, x: 0, y: 0, mag: 0 };
+const touch = { joyId: null, lookId: null, lx: 0, ly: 0, x: 0, y: 0, mag: 0, joyCx: 0, joyCy: 0 };
 
 // punch state
 let punchSide = 1;
@@ -943,6 +961,11 @@ function perimeterS(rect, px, pz) {
 // reeled in by the grapple). You hang there — methodical, not a teleport up.
 function tryGrabLedge() {
   if (!climbArmed || hang || climb || climbCooldown > 0 || hangCooldownT > 0) return false;
+  // No ledge grabs while there's a ceiling overhead (inside a tunnel, hollow
+  // building, or under a lintel/loft). Otherwise jumping next to an interior
+  // wall grabbed a climb target and mantled straight through the roof/out
+  // onto a rooftop ledge above ground.
+  if (Number.isFinite(ceilingHeightAt(player.pos.x, player.pos.z, player.pos.y))) return false;
   let best = null;
   for (const c of climbTargets) {
     if (c === hangCooldownRect) continue;
@@ -1468,6 +1491,11 @@ const zombieMats = await makeZombieMaterials();
 const ZOMBIE_W = 1.366, ZOMBIE_H = 2.05;
 const ZOMBIE_CENTER_H = 0.86;
 let zombies = [];
+let swarms = [];
+let swarmSeq = 1;
+const FLOW_CELL = 1.0;
+let flowGrid = null;
+let flowHeapI = null, flowHeapC = null;
 
 function pointFree(x, z, r = 0.4) {
   for (const c of colliders) if (pointInCollider(c, x, z, r)) return false;
@@ -1475,7 +1503,7 @@ function pointFree(x, z, r = 0.4) {
   return true;
 }
 
-function createZombie(x, z, hpVal) {
+function createZombie(x, z, hpVal, swarm = null) {
   const variants = zombieMats.meta.variantTints.length;
   const variant = (rand() * variants) | 0;
   const sprite = new THREE.Sprite(zombieMats.material('idle', 0, 'low', 0, variant, false));
@@ -1501,9 +1529,434 @@ function createZombie(x, z, hpVal) {
     attackTimer: 0, attackCd: 0.7 + rand() * 1.0, attackHitDone: true,
     painT: 0, flashT: 0, groanT: 2 + rand() * 6,
     dead: false, deathT: 0, matKey: '',
+    swarm,
   };
   zombies.push(zb);
+  if (swarm) swarm.zombies.push(zb);
   return zb;
+}
+
+// ---------------------------------------------------------------- swarms + flow fields
+function createSwarm(opts = {}) {
+  const sw = {
+    id: swarmSeq++,
+    debug: !!opts.debug,
+    zombies: [],
+    state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
+    sawPlayer: false, nearestDist: Infinity, senseTimer: 0,
+    lastSeenX: player.pos.x, lastSeenZ: player.pos.z,
+    flowDist: null, flowDirX: null, flowDirZ: null,
+    flowCols: 0, flowRows: 0,
+    flowTargetX: 0, flowTargetZ: 0, flowTimer: 0, flowReady: false,
+  };
+  swarms.push(sw);
+  return sw;
+}
+
+function setSwarmState(sw, state) {
+  if (!sw || sw.state === state) return;
+  sw.state = state;
+  sw.stateT = 0;
+  for (const z of sw.zombies) {
+    if (z.dead) continue;
+    z.state = state;
+    z.stateT = 0;
+  }
+  if (state === 'intrigued') {
+    sw.interest = Math.min(sw.interest || 0, 0.12);
+    sw.loseT = 0;
+  } else if (state === 'aggressive') {
+    sw.interest = 1;
+    sw.loseT = 0;
+    sw.flowTimer = 0;
+    sw.flowReady = false;
+    sw.senseTimer = 0;
+  } else if (state === 'idle') {
+    sw.interest = 0;
+    sw.alertT = 0;
+    sw.loseT = 0;
+    sw.flowReady = false;
+    for (const z of sw.zombies) {
+      if (z.dead) continue;
+      z.lookT = 1.2 + rand() * 2.8;
+      z.lookTarget = z.face + (rand() - 0.5) * 2.0;
+    }
+  }
+}
+
+function alertSwarm(sw, x, z, opts = {}) {
+  if (!sw) return false;
+  sw.lastSeenX = x; sw.lastSeenZ = z;
+  sw.alertT = Math.max(sw.alertT, opts.duration ?? 5.5);
+  if (opts.aggressive) {
+    sw.flowTimer = 0; sw.flowReady = false;
+    setSwarmState(sw, 'aggressive');
+  } else if (sw.state === 'idle') {
+    setSwarmState(sw, 'intrigued');
+  }
+  return true;
+}
+
+function buildFlowGrid() {
+  if (flowGrid) return flowGrid;
+  const cell = FLOW_CELL;
+  const minX = bounds.minX, minZ = bounds.minZ;
+  const cols = Math.max(2, Math.ceil((bounds.maxX - bounds.minX) / cell));
+  const rows = Math.max(2, Math.ceil((bounds.maxZ - bounds.minZ) / cell));
+  const blocked = new Uint8Array(cols * rows);
+  const markCollider = (c) => {
+    const thick = Number.isFinite(c.topY) ? c.topY - (c.minY || 0) : Infinity;
+    // Ignore thin floors/platforms and overhead beams/ceiling slabs.
+    if (thick < 0.7 || ((c.minY || 0) > 0.8 && thick < 1.4)) return;
+    const pad = 0.36;
+    const ix0 = Math.max(0, Math.floor((c.minX - pad - minX) / cell));
+    const ix1 = Math.min(cols - 1, Math.floor((c.maxX + pad - minX) / cell));
+    const iz0 = Math.max(0, Math.floor((c.minZ - pad - minZ) / cell));
+    const iz1 = Math.min(rows - 1, Math.floor((c.maxZ + pad - minZ) / cell));
+    for (let iz = iz0; iz <= iz1; iz++) {
+      const cz = minZ + (iz + 0.5) * cell;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const cx = minX + (ix + 0.5) * cell;
+        if (pointInCollider(c, cx, cz, pad)) blocked[iz * cols + ix] = 1;
+      }
+    }
+  };
+  for (const c of colliders) markCollider(c);
+  for (const c of circles) {
+    // low hopable props still block ground flow; tiny floor discs are rare
+    const rr = c.r + 0.32;
+    const ix0 = Math.max(0, Math.floor((c.x - rr - minX) / cell));
+    const ix1 = Math.min(cols - 1, Math.floor((c.x + rr - minX) / cell));
+    const iz0 = Math.max(0, Math.floor((c.z - rr - minZ) / cell));
+    const iz1 = Math.min(rows - 1, Math.floor((c.z + rr - minZ) / cell));
+    for (let iz = iz0; iz <= iz1; iz++) {
+      const cz = minZ + (iz + 0.5) * cell;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const cx = minX + (ix + 0.5) * cell;
+        const dx = cx - c.x, dz = cz - c.z;
+        if (dx * dx + dz * dz < rr * rr) blocked[iz * cols + ix] = 1;
+      }
+    }
+  }
+  // Keep cells whose centers fall outside map bounds blocked.
+  for (let iz = 0; iz < rows; iz++) {
+    const cz = minZ + (iz + 0.5) * cell;
+    for (let ix = 0; ix < cols; ix++) {
+      const cx = minX + (ix + 0.5) * cell;
+      if (cx < bounds.minX || cx > bounds.maxX || cz < bounds.minZ || cz > bounds.maxZ) blocked[iz * cols + ix] = 1;
+    }
+  }
+  flowGrid = { cell, minX, minZ, cols, rows, blocked };
+  return flowGrid;
+}
+
+function findNearestOpenCell(g, ix, iz) {
+  const { cols, rows, blocked } = g;
+  ix = Math.max(0, Math.min(cols - 1, ix));
+  iz = Math.max(0, Math.min(rows - 1, iz));
+  if (!blocked[iz * cols + ix]) return iz * cols + ix;
+  for (let r = 1; r <= 18; r++) {
+    let best = -1, bestD = Infinity;
+    for (let dz = -r; dz <= r; dz++) {
+      const jz = iz + dz;
+      if (jz < 0 || jz >= rows) continue;
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const jx = ix + dx;
+        if (jx < 0 || jx >= cols) continue;
+        const idx = jz * cols + jx;
+        if (blocked[idx]) continue;
+        const d = dx * dx + dz * dz;
+        if (d < bestD) { bestD = d; best = idx; }
+      }
+    }
+    if (best >= 0) return best;
+  }
+  return -1;
+}
+
+function computeFlowField(sw, tx, tz) {
+  const g = buildFlowGrid();
+  const { cols, rows, blocked } = g;
+  const n = cols * rows;
+  const tix = Math.floor((tx - g.minX) / g.cell);
+  const tiz = Math.floor((tz - g.minZ) / g.cell);
+  const ti = findNearestOpenCell(g, tix, tiz);
+  if (ti < 0) return false;
+  if (!sw.flowDist || sw.flowDist.length !== n) {
+    sw.flowDist = new Float32Array(n);
+    sw.flowDirX = new Float32Array(n);
+    sw.flowDirZ = new Float32Array(n);
+    sw.flowCols = cols; sw.flowRows = rows;
+  }
+  const dist = sw.flowDist;
+  const dirX = sw.flowDirX, dirZ = sw.flowDirZ;
+  dist.fill(Infinity);
+  dirX.fill(0); dirZ.fill(0);
+
+  // Dijkstra integration field (8-way, no corner cutting through blocked cells).
+  // Reusable worst-case heap (up to ~8 edge relaxations per cell).
+  if (!flowHeapI || flowHeapI.length < n * 8 + 32) {
+    flowHeapI = new Int32Array(n * 8 + 32);
+    flowHeapC = new Float32Array(n * 8 + 32);
+  }
+  const heapI = flowHeapI, heapC = flowHeapC;
+  let hsize = 0;
+  const hpush = (idx, cost) => {
+    let k = ++hsize;
+    while (k > 1) {
+      const p = k >> 1;
+      if (heapC[p] <= cost) break;
+      heapI[k] = heapI[p]; heapC[k] = heapC[p];
+      k = p;
+    }
+    heapI[k] = idx; heapC[k] = cost;
+  };
+  dist[ti] = 0;
+  hpush(ti, 0);
+  const D = 1.41421356;
+  while (hsize > 0) {
+    const idx = heapI[1];
+    const cost = heapC[1];
+    // pop
+    const li = heapI[hsize], lc = heapC[hsize];
+    hsize--;
+    let k = 1;
+    while (k * 2 <= hsize) {
+      let ch = k * 2;
+      if (ch + 1 <= hsize && heapC[ch + 1] < heapC[ch]) ch++;
+      if (heapC[ch] >= lc) break;
+      heapI[k] = heapI[ch]; heapC[k] = heapC[ch];
+      k = ch;
+    }
+    heapI[k] = li; heapC[k] = lc;
+    if (cost > dist[idx] + 1e-5) continue;
+    const ix = idx % cols, iz = (idx / cols) | 0;
+    for (let dz = -1; dz <= 1; dz++) {
+      const jz = iz + dz;
+      if (jz < 0 || jz >= rows) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dz) continue;
+        const jx = ix + dx;
+        if (jx < 0 || jx >= cols) continue;
+        const ni = jz * cols + jx;
+        if (blocked[ni]) continue;
+        if (dx && dz && (blocked[iz * cols + jx] || blocked[jz * cols + ix])) continue;
+        const nc = cost + (dx && dz ? D : 1);
+        if (nc < dist[ni]) {
+          dist[ni] = nc;
+          hpush(ni, nc);
+        }
+      }
+    }
+  }
+  // Direction vectors: point toward the lowest-cost neighbour.
+  for (let iz = 0; iz < rows; iz++) {
+    for (let ix = 0; ix < cols; ix++) {
+      const idx = iz * cols + ix;
+      if (blocked[idx] || !Number.isFinite(dist[idx])) continue;
+      let best = dist[idx], bx = 0, bz = 0;
+      for (let dz = -1; dz <= 1; dz++) {
+        const jz = iz + dz;
+        if (jz < 0 || jz >= rows) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dz) continue;
+          const jx = ix + dx;
+          if (jx < 0 || jx >= cols) continue;
+          const ni = jz * cols + jx;
+          if (blocked[ni]) continue;
+          if (dx && dz && (blocked[iz * cols + jx] || blocked[jz * cols + ix])) continue;
+          if (dist[ni] < best) { best = dist[ni]; bx = dx; bz = dz; }
+        }
+      }
+      if (bx || bz) {
+        const l = Math.hypot(bx, bz);
+        dirX[idx] = bx / l; dirZ[idx] = bz / l;
+      }
+    }
+  }
+  return true;
+}
+
+function sampleFlowDir(sw, x, z) {
+  if (!sw || !sw.flowDirX || !flowGrid) return null;
+  const g = flowGrid;
+  const { cell, minX, minZ, cols, rows, blocked } = g;
+  const arrX = sw.flowDirX, arrZ = sw.flowDirZ;
+  const fx = (x - minX) / cell - 0.5;
+  const fz = (z - minZ) / cell - 0.5;
+  const ix0 = Math.floor(fx), iz0 = Math.floor(fz);
+  const tx = fx - ix0, tz = fz - iz0;
+  let vx = 0, vz = 0, wsum = 0;
+  for (let dz = 0; dz < 2; dz++) {
+    const jz = iz0 + dz;
+    if (jz < 0 || jz >= rows) continue;
+    const wz = dz ? tz : 1 - tz;
+    for (let dx = 0; dx < 2; dx++) {
+      const jx = ix0 + dx;
+      if (jx < 0 || jx >= cols) continue;
+      const j = jz * cols + jx;
+      if (blocked[j]) continue;
+      const w = (dx ? tx : 1 - tx) * wz;
+      vx += arrX[j] * w; vz += arrZ[j] * w; wsum += w;
+    }
+  }
+  if (wsum > 0.05) {
+    const l = Math.hypot(vx, vz);
+    if (l > 0.05) return { x: vx / l, z: vz / l };
+  }
+  // Fallback: nearest cell (or 3x3 neighbour) with a valid direction.
+  const ix = Math.floor((x - minX) / cell), iz = Math.floor((z - minZ) / cell);
+  if (ix < 0 || iz < 0 || ix >= cols || iz >= rows) return null;
+  const idx = iz * cols + ix;
+  if (!blocked[idx] && (arrX[idx] || arrZ[idx])) return { x: arrX[idx], z: arrZ[idx] };
+  for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+    const jx = ix + dx, jz = iz + dz;
+    if (jx < 0 || jz < 0 || jx >= cols || jz >= rows) continue;
+    const j = jz * cols + jx;
+    if (!blocked[j] && (arrX[j] || arrZ[j])) return { x: arrX[j], z: arrZ[j] };
+  }
+  return null;
+}
+
+function updateSwarms(dt) {
+  for (const sw of swarms) {
+    let alive = false;
+    for (const z of sw.zombies) { if (!z.dead) { alive = true; break; } }
+    if (!alive) continue;
+    sw.stateT += dt;
+    sw.alertT = Math.max(0, sw.alertT - dt);
+    sw.senseTimer -= dt;
+    if (sw.senseTimer <= 0) {
+      sw.senseTimer = 0.16;
+      let nearest = Infinity, nearestZ = null;
+      for (const z of sw.zombies) {
+        if (z.dead) continue;
+        const d = Math.hypot(player.pos.x - z.x, player.pos.z - z.z);
+        if (d < nearest) { nearest = d; nearestZ = z; }
+      }
+      let canSee = false;
+      if (nearestZ) {
+        const dy = player.pos.y - nearestZ.y;
+        const vertical = dy < 7.5 && dy > -4;
+        const visRange = sw.state === 'idle' ? 15 : 24;
+        if (vertical && nearest < visRange && hasLOS(nearestZ.x, nearestZ.z, player.pos.x, player.pos.z)) canSee = true;
+        if (!canSee && vertical && nearest < visRange + 6) {
+          const stride = Math.max(1, Math.floor(sw.zombies.length / 12));
+          let checked = 0;
+          for (let i = 0; i < sw.zombies.length && checked < 12; i += stride) {
+            const z = sw.zombies[i];
+            if (z.dead) continue;
+            checked++;
+            const d = Math.hypot(player.pos.x - z.x, player.pos.z - z.z);
+            if (d < visRange && hasLOS(z.x, z.z, player.pos.x, player.pos.z)) { canSee = true; nearest = Math.min(nearest, d); break; }
+          }
+        }
+        const pSpeed = Math.hypot(player.vel.x, player.vel.z);
+        if (vertical && Math.abs(dy) < 2.8) {
+          if ((pSpeed > 4.3 && nearest < 10.5) || (pSpeed > 0.8 && nearest < 6.2)) canSee = true;
+        }
+      }
+      sw.sawPlayer = canSee;
+      sw.nearestDist = nearest;
+    }
+
+    if (sw.state === 'idle') {
+      if (sw.alertT > 0 || sw.sawPlayer) {
+        sw.lastSeenX = player.pos.x; sw.lastSeenZ = player.pos.z;
+        setSwarmState(sw, 'intrigued');
+      }
+    } else if (sw.state === 'intrigued') {
+      if (sw.sawPlayer) {
+        sw.interest += dt * 0.55;
+        sw.lastSeenX = player.pos.x; sw.lastSeenZ = player.pos.z;
+      } else if (sw.alertT > 0) sw.interest += dt * 0.15;
+      else sw.interest = Math.max(0, sw.interest - dt * 0.22);
+      if (sw.stateT > 0.65 && sw.sawPlayer && (sw.nearestDist < 7 || sw.interest >= 0.65)) {
+        setSwarmState(sw, 'aggressive');
+        if (sw.nearestDist < 26) sfx.groan(Math.max(4, sw.nearestDist * 0.4));
+      } else if (!sw.sawPlayer && sw.alertT <= 0 && sw.stateT > 5.5) {
+        setSwarmState(sw, 'idle');
+      }
+    } else if (sw.state === 'aggressive') {
+      if (sw.sawPlayer) {
+        sw.loseT = 0; sw.interest = 1;
+        sw.lastSeenX = player.pos.x; sw.lastSeenZ = player.pos.z;
+      } else {
+        sw.loseT += dt;
+        if (sw.loseT > 7.5) { sw.alertT = 0; setSwarmState(sw, 'intrigued'); }
+      }
+    }
+    if (sw.state === 'intrigued' || sw.state === 'aggressive') {
+      const tx = sw.state === 'aggressive' ? player.pos.x : sw.lastSeenX;
+      const tz = sw.state === 'aggressive' ? player.pos.z : sw.lastSeenZ;
+      sw.flowTimer -= dt;
+      const moved = !sw.flowReady || Math.hypot(tx - sw.flowTargetX, tz - sw.flowTargetZ) > 0.7;
+      if (!sw.flowReady || (sw.flowTimer <= 0 && moved)) {
+        computeFlowField(sw, tx, tz);
+        sw.flowTargetX = tx; sw.flowTargetZ = tz;
+        sw.flowTimer = 0.35; sw.flowReady = true;
+      }
+    } else {
+      sw.flowReady = false;
+    }
+  }
+}
+
+function triggerSwarmDebugUI() {
+  if (mode === 'dead') { resetGame(); mode = 'menu'; }
+  const r = triggerDebugSwarm(100);
+  if (mode !== 'playing') {
+    if (touchUI) {
+      overlay.style.display = 'none';
+      mode = 'playing';
+    } else if (mode === 'menu' || mode === 'paused') {
+      try { const pr = canvas.requestPointerLock(); if (pr && pr.catch) pr.catch(() => {}); } catch { /* ignore */ }
+    }
+  }
+  return r;
+}
+
+function triggerDebugSwarm(count = 100) {
+  // Clean slate for repeatable swarm/flow-field tests.
+  for (const z of zombies) scene.remove(z.sprite);
+  zombies = [];
+  swarms = [];
+  const swarm = createSwarm({ debug: true });
+  const spots = (world.zombieSpawns && world.zombieSpawns.length) ? world.zombieSpawns : [{ x: player.pos.x, z: player.pos.z }];
+  const hpVal = 100;
+  let created = 0, attempts = 0;
+  const maxAttempts = count * 80 + 200;
+  while (created < count && attempts < maxAttempts) {
+    attempts++;
+    let x, z;
+    if (attempts < count * 3) {
+      const s = spots[attempts % spots.length];
+      const ring = Math.floor(attempts / spots.length);
+      const a = rand() * Math.PI * 2;
+      const r = ring === 0 ? rand() * 1.2 : 1.2 + rand() * Math.min(9, ring * 2.2);
+      x = s.x + Math.cos(a) * r; z = s.z + Math.sin(a) * r;
+    } else {
+      const a = rand() * Math.PI * 2;
+      const r = 7 + rand() * Math.min(38, Math.max(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ) * 0.42);
+      x = player.pos.x + Math.cos(a) * r; z = player.pos.z + Math.sin(a) * r;
+    }
+    x = Math.max(bounds.minX + 0.5, Math.min(bounds.maxX - 0.5, x));
+    z = Math.max(bounds.minZ + 0.5, Math.min(bounds.maxZ - 0.5, z));
+    if (!pointFree(x, z, 0.28)) continue;
+    const zb = createZombie(x, z, hpVal, swarm);
+    zb.debug = true;
+    created++;
+  }
+  swarm.lastSeenX = player.pos.x; swarm.lastSeenZ = player.pos.z;
+  swarm.alertT = 12;
+  setSwarmState(swarm, 'aggressive');
+  if (computeFlowField(swarm, player.pos.x, player.pos.z)) {
+    swarm.flowTargetX = player.pos.x; swarm.flowTargetZ = player.pos.z;
+    swarm.flowReady = true; swarm.flowTimer = 0.35;
+  }
+  updateHUD(true);
+  return { created, swarm };
 }
 
 function setZombieState(z, state) {
@@ -1528,16 +1981,32 @@ function setZombieState(z, state) {
 // Noise/intrigue propagation: nearby idle zombies become intrigued; aggressive
 // alerts (attacks/hits) send them straight to the aggressive state.
 function alertZombies(x, z, radius, opts = {}) {
+  const seen = new Set();
   let any = false;
   for (const zb of zombies) {
-    if (zb.dead) continue;
-    const d = Math.hypot(zb.x - x, zb.z - z);
-    if (d > radius) continue;
+    if (zb.dead || seen.has(zb.swarm)) continue;
+    // Group entity: if any member is in the alert radius, its whole swarm reacts.
+    const members = zb.swarm ? zb.swarm.zombies : [zb];
+    let inRange = false;
+    for (const m of members) {
+      if (m.dead) continue;
+      if (Math.hypot(m.x - x, m.z - z) <= radius) { inRange = true; break; }
+    }
+    if (!inRange) continue;
     any = true;
-    zb.lastSeenX = x; zb.lastSeenZ = z;
-    zb.alertT = Math.max(zb.alertT, opts.duration ?? 5.5);
-    if (opts.aggressive) setZombieState(zb, 'aggressive');
-    else if (zb.state === 'idle') setZombieState(zb, 'intrigued');
+    if (zb.swarm) {
+      seen.add(zb.swarm);
+      for (const m of members) if (!m.dead) {
+        m.lastSeenX = x; m.lastSeenZ = z;
+        m.alertT = Math.max(m.alertT, opts.duration ?? 5.5);
+      }
+      alertSwarm(zb.swarm, x, z, opts);
+    } else {
+      zb.lastSeenX = x; zb.lastSeenZ = z;
+      zb.alertT = Math.max(zb.alertT, opts.duration ?? 5.5);
+      if (opts.aggressive) setZombieState(zb, 'aggressive');
+      else if (zb.state === 'idle') setZombieState(zb, 'intrigued');
+    }
   }
   return any;
 }
@@ -1545,6 +2014,7 @@ function alertZombies(x, z, radius, opts = {}) {
 function removeZombieSprites() {
   for (const z of zombies) scene.remove(z.sprite);
   zombies = [];
+  swarms = [];
 }
 
 function spawnWave(n, announce = true) {
@@ -1553,7 +2023,9 @@ function spawnWave(n, announce = true) {
     if (z.dead) { scene.remove(z.sprite); return false; }
     return true;
   });
+  swarms = swarms.filter(sw => sw.zombies.some(z => !z.dead && zombies.includes(z)));
   const count = 4 + n * 2;
+  const waveSwarm = createSwarm({ debug: false });
   const spots = [...world.zombieSpawns]
     .map(s => ({ ...s, d: Math.hypot(s.x - player.pos.x, s.z - player.pos.z) + rand() * 4 }))
     .sort((a, b) => b.d - a.d);
@@ -1566,7 +2038,7 @@ function spawnWave(n, announce = true) {
     let x = s.x + jx, z = s.z + jz;
     if (!pointFree(x, z)) { x = s.x; z = s.z; }
     if (!pointFree(x, z, 0.2)) continue; // blocked spot — fall through to the next one
-    createZombie(x, z, hpVal);
+    createZombie(x, z, hpVal, waveSwarm);
     created++;
   }
   // one zombie always comes for you right away — action first, questions later
@@ -1577,8 +2049,7 @@ function spawnWave(n, announce = true) {
     first.y = Number.isFinite(gy) ? gy : 0;
     first.sprite.position.set(first.x, first.y, first.z);
     first.face = Math.atan2(player.pos.x - first.x, player.pos.z - first.z);
-    first.lastSeenX = player.pos.x; first.lastSeenZ = player.pos.z;
-    setZombieState(first, 'intrigued');
+    first.state = waveSwarm.state;
   }
   if (announce && !DEMO) sfx.waveHorn();
   waveAnnounced = announce;
@@ -1596,7 +2067,8 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
   if (!z.dead) {
     z.alertT = 8;
     z.lastSeenX = player.pos.x; z.lastSeenZ = player.pos.z;
-    setZombieState(z, 'aggressive');
+    if (z.swarm) alertSwarm(z.swarm, player.pos.x, player.pos.z, { aggressive: true, duration: 8 });
+    else setZombieState(z, 'aggressive');
   }
   const bloodCols = [0x8f1d12, 0xa82514, 0x6e130c, 0xbf3520];
   burst(z.x + dirX * 0.35, 1.18, z.z + dirZ * 0.35, 18, bloodCols, 2.6, 0.7, 7.5, 1.8);
@@ -1617,7 +2089,7 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
 }
 
 function damagePlayer(amount, fromX, fromZ) {
-  if (DEMO || mode !== 'playing') return;
+  if (DEMO || mode !== 'playing' || PLAYER_INVINCIBLE) return;
   hp -= amount;
   lastHurtT = 0;
   damageFlashAmt = 0.85;
@@ -1704,6 +2176,10 @@ function updateZombie(z, dt) {
     return;
   }
 
+  const sw = z.swarm;
+  const state = sw ? sw.state : z.state;
+  if (z.state !== state) z.state = state;
+
   z.flashT = Math.max(0, z.flashT - dt);
   z.painT = Math.max(0, z.painT - dt);
   z.attackCd = Math.max(0, z.attackCd - dt);
@@ -1713,19 +2189,8 @@ function updateZombie(z, dt) {
   const dxP = player.pos.x - z.x, dzP = player.pos.z - z.z;
   const distP = Math.hypot(dxP, dzP);
   const dyP = player.pos.y - z.y;
-  const pSpeed = Math.hypot(player.vel.x, player.vel.z);
 
-  // --- perception: sight (line-of-sight + range) and player movement noise ---
-  const verticalSense = dyP < 7.5 && dyP > -4.0;
-  const canSee = verticalSense && distP < (z.state === 'idle' ? 15 : 24)
-    && hasLOS(z.x, z.z, player.pos.x, player.pos.z);
-  const movementNoise = Math.abs(dyP) < 2.8 && pSpeed > 0.8 && distP < (pSpeed > 4.3 ? 8.5 : 4.2);
-  if (canSee || movementNoise) {
-    z.lastSeenX = player.pos.x; z.lastSeenZ = player.pos.z;
-    z.alertT = Math.max(z.alertT, 0.9);
-  }
-
-  // --- attack timing ---
+  // --- attack timing (local hit check per member; swarm state drives intent) ---
   if (z.attackTimer > 0) {
     z.attackTimer = Math.max(0, z.attackTimer - dt);
     if (!z.attackHitDone && z.attackTimer <= 0.24) {
@@ -1736,85 +2201,62 @@ function updateZombie(z, dt) {
     }
   }
 
-  // --- state transitions: idle -> intrigued -> aggressive ---
-  if (z.painT <= 0) {
-    if (z.state === 'idle') {
-      if (canSee || movementNoise || z.alertT > 0) {
-        setZombieState(z, 'intrigued');
-      } else {
-        z.lookT -= dt;
-        if (z.lookT <= 0) {
-          z.lookT = 1.8 + rand() * 3.8;
-          z.lookTarget = z.face + (rand() - 0.5) * 2.8;
-        }
-      }
-    } else if (z.state === 'intrigued') {
-      if (canSee) z.interest += dt * (distP < 8 ? 0.7 : 0.42);
-      else if (z.alertT > 0) z.interest += dt * 0.18;
-      else z.interest = Math.max(0, z.interest - dt * 0.28);
-      const ready = z.stateT > 0.65 && canSee && (distP < 5.5 || z.interest >= 0.78);
-      if (ready) {
-        setZombieState(z, 'aggressive');
-        if (distP < 15) sfx.groan(distP);
-      } else if (!canSee && z.alertT <= 0 && z.stateT > 4.5) {
-        setZombieState(z, 'idle');
-      }
-    } else if (z.state === 'aggressive') {
-      if (canSee) { z.loseT = 0; z.interest = 1; }
-      else {
-        z.loseT += dt;
-        if (z.loseT > 6.5) {
-          z.alertT = 0;
-          setZombieState(z, 'intrigued');
-          z.stateT = 0;
-        }
-      }
-      if (z.state === 'aggressive' && z.painT <= 0 && z.attackTimer <= 0 && z.attackCd <= 0
-        && distP < 1.45 && Math.abs(dyP) < 1.7) {
-        z.attackTimer = 0.5;
-        z.attackCd = 1.05 + rand() * 0.35;
-        z.attackHitDone = false;
-        z.face = Math.atan2(dxP, dzP);
-        if (distP < 12) sfx.groan(distP);
-      }
+  // --- aggressive melee lunge trigger ---
+  if (state === 'aggressive' && z.painT <= 0 && z.attackTimer <= 0 && z.attackCd <= 0
+    && distP < 1.45 && Math.abs(dyP) < 1.7) {
+    z.attackTimer = 0.5;
+    z.attackCd = 1.05 + rand() * 0.35;
+    z.attackHitDone = false;
+    z.face = Math.atan2(dxP, dzP);
+    if (distP < 12) sfx.groan(distP);
+  }
+
+  if (state === 'idle' && z.painT <= 0) {
+    z.lookT -= dt;
+    if (z.lookT <= 0) {
+      z.lookT = 1.8 + rand() * 3.8;
+      z.lookTarget = z.face + (rand() - 0.5) * 2.8;
     }
   }
 
-  // --- desired movement per state ---
+  // --- desired movement: swarm state + shared flow field direction ---
   let desX = 0, desZ = 0, speed = 0;
+  let flowTargetX = player.pos.x, flowTargetZ = player.pos.z;
   if (z.painT > 0 || z.attackTimer > 0) {
-    // stunned or attacking: root in place and face the player
     speed = 0;
-  } else {
-    if (z.state === 'intrigued') {
-      const tx = z.lastSeenX, tz = z.lastSeenZ;
-      const dx = tx - z.x, dz = tz - z.z, d = Math.hypot(dx, dz);
-      if (d > 0.05) { desX = dx / d; desZ = dz / d; }
-      if (d > 0.85 && (canSee || z.alertT > 0 || z.stateT < 8)) {
-        speed = z.intriguedSpeed;
-      } else if (!canSee && z.alertT <= 0) {
-        z.idleHereT = (z.idleHereT || 0) + dt;
-        if (z.idleHereT > 2.2) { setZombieState(z, 'idle'); z.idleHereT = 0; }
-      } else z.idleHereT = 0;
-    } else if (z.state === 'aggressive') {
-      const d = distP;
-      if (d > 0.05) { desX = dxP / d; desZ = dzP / d; }
+  } else if (state === 'intrigued' || state === 'aggressive') {
+    const tx = state === 'aggressive' ? player.pos.x : (sw ? sw.lastSeenX : player.pos.x);
+    const tz = state === 'aggressive' ? player.pos.z : (sw ? sw.lastSeenZ : player.pos.z);
+    flowTargetX = tx; flowTargetZ = tz;
+    const flow = sw ? sampleFlowDir(sw, z.x, z.z) : null;
+    if (flow) { desX = flow.x; desZ = flow.z; }
+    else {
+      const ddx = tx - z.x, ddz = tz - z.z, dd = Math.hypot(ddx, ddz);
+      if (dd > 0.05) { desX = ddx / dd; desZ = ddz / dd; }
+    }
+    if (state === 'intrigued') {
+      if (Math.hypot(tx - z.x, tz - z.z) > 0.85) speed = z.intriguedSpeed;
+    } else {
       const canReach = Math.abs(dyP) < 1.65;
       if (!canReach) {
-        if (d > 1.5) speed = z.aggressiveSpeed * 0.55;
-      } else if (d > 1.05) {
+        if (distP > 1.5) speed = z.aggressiveSpeed * 0.55;
+      } else if (distP > 1.05) {
         speed = z.aggressiveSpeed;
       }
     }
   }
 
-  // --- separation from other zombies so they don't stack into one sprite ---
+  // --- local separation from nearby zombies (cheap spatial pass) ---
   let sepX = 0, sepZ = 0;
   for (const o of zombies) {
     if (o === z || o.dead) continue;
     const ox = z.x - o.x, oz = z.z - o.z;
-    const od = Math.hypot(ox, oz);
-    if (od > 0.01 && od < 0.72) { sepX += (ox / od) * (0.72 - od); sepZ += (oz / od) * (0.72 - od); }
+    const od2 = ox * ox + oz * oz;
+    if (od2 > 0.0001 && od2 < 0.72 * 0.72) {
+      const od = Math.sqrt(od2);
+      const push = (0.72 - od) / od;
+      sepX += ox * push; sepZ += oz * push;
+    }
   }
 
   const wishX = desX * speed + sepX * 1.5;
@@ -1838,13 +2280,12 @@ function updateZombie(z, dt) {
   }
 
   // --- facing ---
-  let turnTarget = null;
+  let turnTarget = z.lookTarget;
   const moving = speed > 0.05 || Math.hypot(z.vx, z.vz) > 0.25;
   if (z.attackTimer > 0) turnTarget = Math.atan2(dxP, dzP);
   else if (moving && (desX !== 0 || desZ !== 0)) turnTarget = Math.atan2(desX, desZ);
-  else if (z.state === 'intrigued') turnTarget = Math.atan2(z.lastSeenX - z.x, z.lastSeenZ - z.z);
-  else if (z.state === 'aggressive') turnTarget = Math.atan2(dxP, dzP);
-  else turnTarget = z.lookTarget;
+  else if (state === 'aggressive') turnTarget = Math.atan2(dxP, dzP);
+  else if (state === 'intrigued') turnTarget = Math.atan2(flowTargetX - z.x, flowTargetZ - z.z);
   if (turnTarget !== null && Number.isFinite(turnTarget)) {
     z.face += angleDiff(turnTarget, z.face) * Math.min(1, dt * (moving ? 7 : 2.2));
   }
@@ -1870,11 +2311,11 @@ function updateZombie(z, dt) {
   }
   updateZombieSprite(z, anim, frame, dt, realSpeed);
 
-  // groans drifting out of the fog
+  // groans drifting out of the fog (less frequent in big swarms)
   z.groanT -= dt;
   if (z.groanT <= 0) {
-    z.groanT = z.state === 'aggressive' ? (2.5 + rand() * 4) : (4 + rand() * 7);
-    if (distP < 12) sfx.groan(distP);
+    z.groanT = state === 'aggressive' ? (2.8 + rand() * 5) : (4.5 + rand() * 7);
+    if (distP < 12 && (sw ? sw.zombies.length < 20 || rand() < 0.35 : true)) sfx.groan(distP);
   }
 }
 
@@ -2380,6 +2821,10 @@ function startFromOverlay() {
 }
 
 overlay.addEventListener('click', startFromOverlay);
+{
+  const dbgBtn = document.getElementById('swarmDebugBtn');
+  if (dbgBtn) dbgBtn.addEventListener('click', (e) => { e.stopPropagation(); triggerSwarmDebugUI(); });
+}
 
 document.addEventListener('pointerlockchange', () => {
   locked = document.pointerLockElement === canvas;
@@ -2428,6 +2873,7 @@ addEventListener('keydown', (e) => {
   }
   if (e.code === 'KeyB') setCollisionDebug(!debugBoxes);
   if (e.code === 'KeyT') setThirdPerson(!thirdPerson);
+  if (e.code === 'KeyH') triggerSwarmDebugUI();
   if (e.code === 'KeyF') {
     if (mode === 'playing' && locked) tryPunch();
   }
@@ -2461,43 +2907,48 @@ addEventListener('resize', () => {
 });
 
 // ---------------------------------------------------------------- touch controls
+// The left half of the screen is a floating movement stick: touching anywhere
+// on the left places the stick under your thumb, and dragging from there moves
+// the player. Touches on the right half drag the camera/look direction.
 const joyBase = $('joyBase'), joyKnob = $('joyKnob');
 function moveJoy(t) {
-  const rect = joyBase.getBoundingClientRect();
-  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
-  const maxR = rect.width / 2 - 8;
-  let dx = t.clientX - cx, dy = t.clientY - cy;
+  const maxR = joyBase.offsetWidth / 2 - 8;
+  let dx = t.clientX - touch.joyCx, dy = t.clientY - touch.joyCy;
   const len = Math.hypot(dx, dy);
   if (len > maxR) { dx *= maxR / len; dy *= maxR / len; }
   joyKnob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
   touch.x = dx / maxR; touch.y = dy / maxR; touch.mag = Math.min(1, len / maxR);
 }
+function startJoy(t) {
+  touch.joyId = t.identifier;
+  const r = joyBase.offsetWidth / 2 || 62;
+  touch.joyCx = THREE.MathUtils.clamp(t.clientX, r + 4, Math.max(r + 4, innerWidth - r - 4));
+  touch.joyCy = THREE.MathUtils.clamp(t.clientY, r + 4, Math.max(r + 4, innerHeight - r - 4));
+  joyBase.style.left = `${touch.joyCx}px`;
+  joyBase.style.top = `${touch.joyCy}px`;
+  joyBase.classList.add('active');
+  moveJoy(t);
+}
 function resetJoy() {
   touch.joyId = null; touch.x = 0; touch.y = 0; touch.mag = 0;
+  joyBase.classList.remove('active');
   joyKnob.style.transform = 'translate(-50%, -50%)';
 }
-joyBase.addEventListener('touchstart', (e) => {
-  activateTouchUI();
-  if (touch.joyId === null) { const t = e.changedTouches[0]; touch.joyId = t.identifier; moveJoy(t); }
-  e.preventDefault();
-}, { passive: false });
-joyBase.addEventListener('touchmove', (e) => {
-  for (const t of e.changedTouches) if (t.identifier === touch.joyId) moveJoy(t);
-  e.preventDefault();
-}, { passive: false });
-const joyEnd = (e) => { for (const t of e.changedTouches) if (t.identifier === touch.joyId) resetJoy(); };
-joyBase.addEventListener('touchend', joyEnd);
-joyBase.addEventListener('touchcancel', joyEnd);
 
 canvas.addEventListener('touchstart', (e) => {
   activateTouchUI();
   for (const t of e.changedTouches) {
+    if (t.clientX < innerWidth * 0.5) {
+      if (touch.joyId === null) startJoy(t);
+      continue;
+    }
     if (touch.lookId === null) { touch.lookId = t.identifier; touch.lx = t.clientX; touch.ly = t.clientY; }
   }
   e.preventDefault();
 }, { passive: false });
 canvas.addEventListener('touchmove', (e) => {
   for (const t of e.changedTouches) {
+    if (t.identifier === touch.joyId) { moveJoy(t); continue; }
     if (t.identifier !== touch.lookId) continue;
     const dx = t.clientX - touch.lx, dy = t.clientY - touch.ly;
     touch.lx = t.clientX; touch.ly = t.clientY;
@@ -2510,9 +2961,14 @@ canvas.addEventListener('touchmove', (e) => {
   }
   e.preventDefault();
 }, { passive: false });
-const lookEnd = (e) => { for (const t of e.changedTouches) if (t.identifier === touch.lookId) touch.lookId = null; };
-canvas.addEventListener('touchend', lookEnd);
-canvas.addEventListener('touchcancel', lookEnd);
+const touchEnd = (e) => {
+  for (const t of e.changedTouches) {
+    if (t.identifier === touch.joyId) resetJoy();
+    if (t.identifier === touch.lookId) touch.lookId = null;
+  }
+};
+canvas.addEventListener('touchend', touchEnd);
+canvas.addEventListener('touchcancel', touchEnd);
 
 function bindTouchBtn(id, down, up) {
   const el = $(id);
@@ -2560,6 +3016,7 @@ function animate() {
   if (mode === 'playing') {
     updatePlayer(dt);
     updatePunch(dt);
+    updateSwarms(dt);
     for (const z of zombies) updateZombie(z, dt);
     checkWaveClear(dt);
     updateHUD();
@@ -2617,6 +3074,13 @@ window.__zpf = {
   scene, camera, player, zombies: () => zombies, damageZombie, tryPunch, tryKick, resetGame,
   setMode: (m) => { mode = m; },
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, surfaceSoftnessAt, tryFireGrapple, releaseGrapple,
+  invincible: () => PLAYER_INVINCIBLE,
+  triggerSwarm: (n = 100) => { const r = triggerDebugSwarm(n); return { created: r.created, swarmId: r.swarm.id }; },
+  swarmInfo: () => swarms.map(sw => ({
+    id: sw.id, debug: sw.debug, state: sw.state, stateT: +sw.stateT.toFixed(2),
+    alive: sw.zombies.filter(z => !z.dead).length,
+    flowReady: sw.flowReady, flowTarget: [sw.flowTargetX, sw.flowTargetZ],
+  })),
   terrainHeightAt: (x, z) => (world.terrainHeightAt ? world.terrainHeightAt(x, z) : 0),
   rawTerrainHeightAt: (x, z) => (world.rawTerrainHeightAt ? world.rawTerrainHeightAt(x, z) : 0),
   jump: () => { jumpBufT = 0.12; },
@@ -2645,6 +3109,8 @@ window.__zpf = {
       renderablesVisible: visibleMeshes,
       frustumCullingDisabled: frustumOff,
       fogFar: scene.fog?.far ?? null,
+      batchedSourceMeshes: batchInfo.sourceMeshes,
+      batchedChunks: batchInfo.batches,
     };
   },
   physics: () => ({
