@@ -150,6 +150,8 @@ let pointerWorld = { x: 0, z: 0 };
 let spaceHeld = false;
 let panState = null;
 let orbitState = null;
+const moveKeys = new Set();
+let shiftHeld = false;
 let dragState = null;
 let paintState = null;
 let paletteDragActive = false;
@@ -1921,6 +1923,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (typing) return;
+  if (e.key === 'Shift') shiftHeld = true;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveCurrent(); return; }
   if (mod && e.key.toLowerCase() === 'z') {
@@ -1938,6 +1941,11 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelection(); return; }
+  if (!mod && ['w', 'a', 's', 'd'].includes(e.key.toLowerCase())) {
+    moveKeys.add(e.key.toLowerCase());
+    e.preventDefault();
+    return;
+  }
   if (e.key === 'q' || e.key === 'Q') { rotateSelection(1); e.preventDefault(); return; }
   if (e.key === 'e' || e.key === 'E') { rotateSelection(-1); e.preventDefault(); return; }
   if (e.key === 'v' || e.key === 'V') { setTool('select'); return; }
@@ -1976,8 +1984,10 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('keyup', (e) => {
   if (e.code === 'Space') spaceHeld = false;
+  if (e.key === 'Shift') shiftHeld = false;
+  moveKeys.delete((e.key || '').toLowerCase());
 });
-window.addEventListener('blur', () => { spaceHeld = false; });
+window.addEventListener('blur', () => { spaceHeld = false; shiftHeld = false; moveKeys.clear(); });
 
 // ---------------------------------------------------------------- tool / topbar UI
 function setTool(next) {
@@ -2057,8 +2067,28 @@ window.addEventListener('beforeunload', (e) => {
 });
 
 // ---------------------------------------------------------------- render loop / init
+let lastFrameT = performance.now();
 function animate() {
   requestAnimationFrame(animate);
+  const now = performance.now();
+  const dt = Math.min(0.05, Math.max(0, (now - lastFrameT) / 1000));
+  lastFrameT = now;
+  if (moveKeys.size) {
+    const speed = clamp(camDist * 0.28, 6, 60) * (shiftHeld ? 2.2 : 1);
+    const fx = -Math.sin(camYaw), fz = -Math.cos(camYaw);
+    const rx = Math.cos(camYaw), rz = -Math.sin(camYaw);
+    let mx = 0, mz = 0;
+    if (moveKeys.has('w')) { mx += fx; mz += fz; }
+    if (moveKeys.has('s')) { mx -= fx; mz -= fz; }
+    if (moveKeys.has('d')) { mx += rx; mz += rz; }
+    if (moveKeys.has('a')) { mx -= rx; mz -= rz; }
+    const len = Math.hypot(mx, mz);
+    if (len > 1e-5) {
+      panX += (mx / len) * speed * dt;
+      panZ += (mz / len) * speed * dt;
+      updateCamera();
+    }
+  }
   if (paintDirty && paintTexture) {
     paintTexture.needsUpdate = true;
     paintDirty = false;

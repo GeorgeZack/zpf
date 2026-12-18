@@ -94,11 +94,12 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
   `Export JS` downloads a ready-to-use `js/maps/<id>.js` module; `Export JSON`
   / `Import` exchange editable JSON/modules. `Play` saves and opens the map in
   the game.
-- **3D view**: the editor uses a perspective orbit camera by default. Right-drag
-  orbits around the target, middle-drag / `Shift+right-drag` / `Space+drag` pans,
-  wheel zooms toward the cursor, `F` fits the map, and `T` toggles top-down/3D
-  view (toolbar `Top`/`3D` button). Picking, dragging, painting and dropping all
-  raycast against the ground in 3D.
+- **3D view**: the editor uses a perspective orbit camera by default. `W A S D`
+  moves the camera across the ground (`Shift` faster), right-drag orbits around
+  the target, middle-drag / `Shift+right-drag` / `Space+drag` pans, wheel zooms
+  toward the cursor, `F` fits the map, and `T` toggles top-down/3D view (toolbar
+  `Top`/`3D` button). Picking, dragging, painting and dropping all raycast
+  against the ground in 3D.
 - **QoL**: undo/redo (`Ctrl+Z`, `Ctrl+Shift+Z` / `Ctrl+Y`), grid + snap sizes,
   arrow-key nudge, palette search, unsaved indicator, and a `?` shortcuts
   panel. Inspector edits keep input focus while the world updates live.
