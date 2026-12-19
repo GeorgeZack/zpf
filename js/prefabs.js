@@ -412,6 +412,14 @@ export function createCatalog(ctx) {
     } else {
       ctx.addCollider(o.x, o.z, w, d, h + 0.09, 0, ry);
     }
+    // Flat tower cap is a walkable roof target too (used by horde pyramids and
+    // the ?test=1 church-tower extreme stacking scenario).
+    ctx.buildingProfiles.push({
+      x: o.x, z: o.z, w, d,
+      roofW: w, roofD: d,
+      wallH: g.position.y + h + 0.09, roofH: 0, ry,
+      hollow: !!o.hollow, tower: true,
+    });
     const fp = rotatedFootprint(o, w, d);
     ctx.minimapRects.push({ x: o.x, z: o.z, w: fp.w, d: fp.d, color: MINIMAP_COLORS[style] || '#b0a696' });
   }

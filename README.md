@@ -72,40 +72,41 @@ larger footprints; the village keeps its original hard-coded ground.
 Open `http://localhost:8317/?test=1` (it **always forces the built-in
 market-town map**, ignoring `?map=` and saved drafts):
 
-- **Top-down camera 32 m above the map centre** (FOV 78), starting straight
-  down with the normal HUD hidden; a small top-left test status panel shows
-  the bait countdown, zombie/horde/pack/loner counts, the current phase and
-  live roof-climb stats (`on roof`, stacked ladder zombies, active climbers).
-  Press `F1` for the normal debug stats overlay.
+- **Top-down camera 32 m above the church tower** (FOV 78), starting straight
+  down over the tower with the normal HUD hidden; a small top-left test status
+  panel shows the bait countdown, zombie/horde/pack/loner counts, the current
+  phase and live tower-climb stats (`on tower`, zombie-pyramid piled/size,
+  active climbers, dissipating notice). Press `F1` for the normal debug stats
+  overlay.
 - The camera **turns with the normal look controls**: click the canvas to
   capture the mouse and move it like normal FPS look (yaw spins the overhead
   view, pitch tilts from straight down up toward the horizon so you can look
   across the map), or click-drag without capturing; on touch, drag the right
   side. `Esc` releases the mouse without pausing, and clicking recaptures it.
-  The camera stays anchored at its observation height above the centre.
+  The camera stays anchored 32 m above the church tower (falling back to the
+  map centre if no tower is present).
 - Spawns a **1,000-zombie natural horde** (not a debug horde) around the map; it
-  converges on the centre.
+  converges on the church tower.
 - A visible **bait avatar** (the normal player body rig, with **no camera
-  attached**) holds at the centre for 8 s, then drifts around a wide **12 m
-  circle** (~72 s per orbit) to attract the horde; the horde's flow field and
-  steering are observable from above.
-- **After 30 s of circling** (at 38 s total) the bait **leaps up onto a nearby
-  low roof** (automatically chosen from the map's building profiles — in
-  market-town the house west of the square at `(-28, 5, 15)`) and stays there
-  until the bait disappears. The active horde travels to the wall, stacks a
-  zombie ant-ladder against it and sends climbers crawling over the stack onto
-  the roof to test the roof-climbing behaviour.
+  attached**) **starts perched on top of the church tower** (market-town
+  `(-7.8, 9.29, -32.5)`, the nearest tall church tower) and holds there for
+  the whole run until it disappears. This is the extreme horde/stacking test:
+  the 9.2 m tower forces the maximum **8-tier zombie pyramid** (rows
+  8-7-6-5-4-3-2-1 = **36 base zombies**) before climbers can crawl over the
+  pile and reach the tiny tower top.
 - At **90 s** the bait disappears (rig hidden, removed from zombie
-  senses/attacks). Hordes then search the last bait spot, lose interest after
-  the search timeout, and go through the normal idle split/dissolve lifecycle
-  until they are independent loners again.
-- Console helpers: `__zpf.testInfo()` (includes phase/roof/ladder counts and
-  camera look yaw/pitch), `__zpf.ladderInfo()` (active ladder anchors,
-  stack/climber counts and totals) and `__zpf.setTestTime(seconds)` for
-  scripting/skipping time in tests.
-- Camera position is independent of the bait and stays anchored at the map
-  centre while its look direction follows the test player's look input; the
-  sun/shadow frustum also stays centred on the map.
+  senses/attacks). The horde searches the last bait spot, loses interest after
+  the search timeout, resumes sweeping, and then **dissipates gradually**:
+  outer packs peel off one at a time while the rest of the horde keeps moving
+  (the HUD shows `horde dissipating`), rather than all packs snapping to idle
+  in one frame.
+- Console helpers: `__zpf.testInfo()` (includes phase/tower/pyramid/stacking
+  counts, dissipating hordes and camera look yaw/pitch), `__zpf.ladderInfo()`
+  (active pyramid anchors, layers, base/climber counts and totals) and
+  `__zpf.setTestTime(seconds)` for scripting/skipping time in tests.
+- Camera position is independent of the bait and stays anchored above the
+  church tower while its look direction follows the test player's look input;
+  the sun/shadow frustum also stays centred on the tower.
 - The test camera renders zombies with the baked **top-down overhead sprite
   band** (all 8 yaw views) aligned to screen axes. Top-down billboards are
   lifted ~0.14 units above the ground to prevent z-fighting with the ground
@@ -435,17 +436,36 @@ chimneys, torches, trees or scenery left in the test area.
   carts, troughs, fences, gravestones and similar clutter) are ignored as
   walls by the surface flow grid; zombies step/collide onto their tops with a
   smooth short climb and drop down the far side, while taller obstacles
-  (stalls, haystacks, walls, buildings) still block. **Horde ant-ladders:**
-  when an active horde with enough packs (≥3 packs / ≥18 zombies) is hunting
-  or searching prey that is up on a roof, it picks an unobstructed wall/eave
-  foot near the horde and stacks 2–4 base zombies vertically against the wall
-  like ants (leaning inward up to 0.95 m per body). The rest of the ground
-  horde flows to that foot; nearby zombies climb up the stack and crawl over
-  the roof edge (up to two concurrent climbers, with roof occupancy capped by
-  roof area at 8–24 so the roof doesn't overload), while roof zombies bypass
-  the ground flow field and steer directly for the prey/last-seen roof spot.
-  Ladders are released cleanly when the horde dissolves, merges, loses enough
-  members, or the target leaves the roof. **Instanced zombie
+  (stalls, haystacks, walls, buildings) still block. **Horde ant-pyramids:**
+  small hordes can no longer climb roofs: the pile requires a large active
+  horde of **at least 6 packs / 72 living zombies** hunting or searching prey
+  up on a roof or tower. It picks an unobstructed wall/eave foot near the
+  horde wide enough for the pile's base, then zombies that have physically
+  gathered near the wall (within ~5.5–6.6 m depending on pile size) pile into
+  a **triangular zombie pyramid**. Tier count scales with the climb height:
+  3 layers (6 zombies, rows 3-2-1) up to the maximum **8 layers (36 zombies,
+  rows 8-7-6-5-4-3-2-1)** for the 9.2 m church tower, with 0.95 m tier height,
+  0.85 m side-by-side spacing and higher tiers leaning 0.12 m per tier toward
+  the wall. The pile grows bottom row first; **no climbers launch until the
+  entire pyramid is assembled**. The rest of the ground horde flows to that
+  foot, then nearby zombies climb up the pile and crawl over the roof edge
+  (up to two concurrent climbers, with roof occupancy capped by roof area at
+  8–24 so the roof doesn't overload), while roof zombies bypass the ground
+  flow field and steer directly for the prey/last-seen roof spot. Pyramids
+  are released cleanly when the horde starts dissipating, dissolves, merges,
+  loses enough members, or the target leaves the roof. **Gradual horde
+  breakup:** when a natural horde's virus swell expires (or attrition drops
+  it below 3 packs), it does not snap apart all at once. It enters a
+  **dissipating** phase: outer packs (farthest from the horde centroid) are
+  peeled off one at a time while the remaining packs keep sweeping — interval
+  is scaled to pack count (target ~14 s total, clamped 0.35–1.4 s with
+  jitter). Each released pack becomes a normal idle pack drifting outward
+  with an 18 s reformation cooldown, then resumes the existing idle shedding
+  (one outer zombie every ~2.6 s after 9 s quiet) so the horde thins out
+  layer by layer into independent packs and loners. Dissipating hordes do
+  not hunt/alert, recruit packs, merge, or build pyramids, and the horde
+  entry disappears once its last pack peels away.
+  **Instanced zombie
   rendering**: all live/dying zombies render in ONE camera-facing
   `InstancedMesh` sampling the single zombie atlas texture (per-instance UV
   cell + tint/flash), and all corpses render in a second `InstancedMesh` over a
