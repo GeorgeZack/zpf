@@ -214,6 +214,31 @@ export class Sfx {
     [98, 147, 196].forEach((f, i) => this.tone('sawtooth', f, f * 0.99, 0.9, 0.1 + i * 0.02, i * 0.04));
   }
 
+  hordeSwell() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    // Ominous low dissonant brass/virus drone + layered distant chorus growl
+    [55, 61.7, 82.4, 110].forEach((f, i) => {
+      const osc = this.ctx.createOscillator();
+      osc.type = i % 2 === 0 ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(f * 0.94, t + i * 0.06);
+      osc.frequency.linearRampToValueAtTime(f * 1.03, t + 0.75 + i * 0.06);
+      osc.frequency.linearRampToValueAtTime(f * 0.86, t + 1.85);
+      const filt = this.ctx.createBiquadFilter();
+      filt.type = 'lowpass';
+      filt.frequency.setValueAtTime(220, t);
+      filt.frequency.linearRampToValueAtTime(520, t + 0.65);
+      filt.frequency.linearRampToValueAtTime(180, t + 1.85);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t + i * 0.06);
+      g.gain.linearRampToValueAtTime(0.08 + i * 0.012, t + 0.48 + i * 0.06);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 1.9);
+      osc.connect(filt); filt.connect(g); g.connect(this.master);
+      osc.start(t + i * 0.06); osc.stop(t + 1.95);
+    });
+    this.noise(1.15, 0.14, 'bandpass', 380, 190, 2.2, 0.15);
+  }
+
   jump() {
     this.noise(0.13, 0.1, 'bandpass', 520, 180, 1.2);
   }

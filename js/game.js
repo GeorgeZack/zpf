@@ -510,13 +510,14 @@ function applyTestCamera() {
 }
 function updateTestHud() {
   if (!testHud || !TEST_MODE) return;
-  let alive = 0, hordes = 0, loners = 0;
-  for (const z of zombies) if (!z.dead) { alive++; if (!z.swarm) loners++; }
-  for (const sw of swarms) if (swarmAliveCount(sw) > 0) hordes++;
+  let alive = 0, loners = 0, activePacks = 0, activeHordes = 0;
+  for (const z of zombies) if (!z.dead) { alive++; if (!z.pack) loners++; }
+  for (const pk of packs) if (packAliveCount(pk) > 0) activePacks++;
+  for (const h of hordes) if (hordeAliveCount(h) > 0) activeHordes++;
   const left = Math.max(0, TEST_BAIT_LIFETIME - testTime);
   const mm = Math.floor(left / 60), ss = String(Math.floor(left % 60)).padStart(2, '0');
   const status = testBaitActive ? `BAIT ACTIVE · disappears in ${mm}:${ss}` : 'BAIT GONE · observing dispersal';
-  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${hordes} horde(s) · ${loners} loner(s)\nTop-down camera · F1 stats`;
+  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${activeHordes} horde(s) · ${activePacks} pack(s) · ${loners} loner(s)\nTop-down camera · F1 stats`;
 }
 function setupTestMode() {
   document.body.classList.add('test-mode');
@@ -543,6 +544,8 @@ function updateTestMode(dt) {
       // Hide bait from surface senses/attacks while keeping its last XZ so
       // hordes search around that spot before giving up.
       player.pos.y = -3;
+      for (const pk of packs) { pk.sawPlayer = false; pk.senseTimer = 0; }
+      for (const h of hordes) { h.sawPlayer = false; }
     } else {
       const t = Math.max(0, testTime - TEST_HOLD);
       const ang = t * (Math.PI * 2 / TEST_CIRCLE_PERIOD);
@@ -572,9 +575,8 @@ let mode = DEMO ? 'playing' : 'menu'; // menu | playing | paused | dead
 // Flip to false when real damage is wanted again.
 const PLAYER_INVINCIBLE = true;
 let locked = false;
-let hp = 100, lastHurtT = 99, kills = 0, wave = 1;
+let hp = 100, lastHurtT = 99, kills = 0;
 let bobPhase = 0, bobBlend = 0, shakeAmt = 0, hitT = 0, damageFlashAmt = 0, landDip = 0;
-let waveClearT = 0, waveAnnounced = false;
 let stepAlt = false, elapsed = 0;
 let minimapOn = true;
 // F1 debug overlay (hidden by default; cheap counters only accumulate while on).
@@ -1737,26 +1739,45 @@ const ZOMBIE_GIVEUP_TIME = 6.0;
 const ZOMBIE_SEARCH_TIME = 16.0;
 const ZOMBIE_SEARCH_RADIUS = 7.5;
 const ZOMBIE_SEARCH_RETARGET = 2.2;
-const HORDE_SPLIT_QUIET = 8.0;      // idle horde splits into smaller hordes
-const HORDE_DISSOLVE_QUIET = 14.0;  // idle horde dissolves into loners
-const HORDE_REFORM_COOLDOWN = 16.0; // loners stay independent before regrouping
-const HORDE_SPLIT_MERGE_GRACE = 12.0;
-// Natural horde rules: individuals stay independent until 12+ zombies cluster
-// together. Formed hordes move with one shared mind, recruit nearby loners and
-// merge with other hordes on contact (snowballing over time).
-const HORDE_MIN = 12;
-const HORDE_FORM_LINK = 3.2;     // max gap between neighbouring solos in a cluster
-const HORDE_RECRUIT_DIST = 4.4;  // a horde absorbs lone zombies this close
-const HORDE_MERGE_DIST = 5.0;    // two hordes touching within this combine
-const HORDE_TICK = 0.45;         // seconds between organisation passes
-const HORDE_GRID_CELL = 5.5;     // spatial hash cell (> merge distance)
-const HORDE_ROAM_SCENT = 60;     // max distance to pick up a lone zombie as a roam goal
+const MAX_CORPSES = 180;
+
+// Three-tier social hierarchy: Loner -> Pack -> Horde.
+// - Packs are spatially coherent groups of 6..12 zombies acting as one
+//   individual with many parts. Zombies never leave a pack except through
+//   inactivity edge-shedding (at which point another pack can adopt them).
+// - Hordes form when 3+ packs come together. Virus swells make hordes
+//   automatically aggressive and sweep across the map in multi-pack flanks.
+//   A swell naturally dies down over time unless prey is active & known.
+const PACK_MIN = 6;
+const PACK_CAP = 12;
+const PACK_FORM_LINK = 3.6;        // max gap between neighbouring loners forming a pack
+const PACK_RECRUIT_DIST = 4.8;     // pack (< cap) adopts a nearby loner
+const PACK_ROAM_SCENT = 56;        // max distance to drift toward a loner or neighbour pack
+const PACK_SHED_START = 9.0;       // idle pack seconds before outer members start breaking off
+const PACK_SHED_INTERVAL = 2.6;    // seconds between shedding one outer/trailing member
+const PACK_REJOIN_COOLDOWN = 14.0; // cannot rejoin the pack it shed from; other packs can adopt it
+const PACK_DISSOLVE_FORM_CD = 8.0; // brief anti-re-clump cooldown on full dissolve
+
+const HORDE_MIN_PACKS = 3;         // packs required to form/sustain a horde
+const HORDE_TOUCH_DIST = 6.5;      // member-to-member contact distance linking packs into a horde
+const HORDE_LINK_DIST = 11.5;      // pack centroid proximity linking/absorbing packs into a horde
+const HORDE_MERGE_DIST = 12.5;     // two hordes within this combine
+const HORDE_REFORM_COOLDOWN = 18.0;// packs stay independent after a horde swell subsides
+const HORDE_SWELL_MIN = 30.0;      // natural virus swell duration (seconds without prey awareness)
+const HORDE_SWELL_MAX = 48.0;
+const HORDE_FLANK_OFFSET = 8.5;    // lateral spread of left/right packs during map sweeps
+const HORDE_HUNT_FLANK = 5.5;      // lateral flanking offset when surrounding known prey
+const HORDE_TICK = 0.45;           // seconds between pack/horde organisation passes
+const HORDE_GRID_CELL = 7.0;       // spatial hash cell (>= HORDE_TOUCH_DIST)
 const HORDE_STATE_RANK = { idle: 0, intrigued: 1, aggressive: 2 };
+
 let hordeTickT = 0;
 let hordeCols = 0, hordeRows = 0, hordeHead = null, hordeNext = null;
 let zombies = [];
-let swarms = [];
-let swarmSeq = 1;
+let packs = [];
+let hordes = [];
+let packSeq = 1;
+let hordeSeq = 1;
 
 // ---------------------------------------------------------------- instanced zombie rendering
 // Instead of one THREE.Sprite (one draw call + scene object) per zombie, all
@@ -1910,9 +1931,11 @@ const FLOW_CELL = 1.0;
 let flowGrid = null;
 let flowHeapI = null, flowHeapC = null;
 const flowFieldCache = new Map();
-const FLOW_FIELD_CACHE_MAX = 12;
+const FLOW_FIELD_CACHE_MAX = 24;
+const FLOW_COMPUTE_BUDGET_PER_FRAME = 3;
+let flowComputesLeft = FLOW_COMPUTE_BUDGET_PER_FRAME;
 // Lone aggressive zombies all path toward the player through this shared
-// field (not a horde; just reuse one Dijkstra field for solo movement).
+// field (not a pack; just reuse one Dijkstra field for solo movement).
 const soloFlow = {
   flowDist: null, flowDirX: null, flowDirZ: null,
   flowGoalLayer: -1, flowGoalIx: -1, flowGoalIz: -1,
@@ -1922,7 +1945,7 @@ const soloFlow = {
 function updateSoloFlow(dt) {
   let need = false;
   for (const z of zombies) {
-    if (!z.dead && !z.swarm && z.state === 'aggressive') { need = true; break; }
+    if (!z.dead && !z.pack && z.state === 'aggressive') { need = true; break; }
   }
   if (!need) { soloFlow.flowReady = false; return; }
   // Smooth the solo directing node too so it glides instead of snapping cells.
@@ -1989,7 +2012,7 @@ function pointFree(x, z, r = 0.4) {
   return true;
 }
 
-function createZombie(x, z, hpVal, swarm = null) {
+function createZombie(x, z, hpVal = 100, pack = null) {
   const variants = zombieMats.meta.variantTints.length;
   const variant = (rand() * variants) | 0;
   const gy = groundHeightAt(x, z, 1000);
@@ -2014,14 +2037,16 @@ function createZombie(x, z, hpVal, swarm = null) {
     lastSeenX: x, lastSeenY: startY, lastSeenZ: z,
     searchT: 0, searchGoalX: x, searchGoalY: startY, searchGoalZ: z,
     _flow: null,
-    hordeCooldown: 0,
+    shedPackId: 0,
+    shedCooldown: 0,
+    formCooldown: 0,
     steerX: 0, steerZ: 0,
-    aggressiveSpeed: 2.45 + rand() * 0.55 + Math.min(0.45, (wave - 1) * 0.05),
-    intriguedSpeed: 1.05 + rand() * 0.35,
+    aggressiveSpeed: 2.50 + rand() * 0.58,
+    intriguedSpeed: 1.08 + rand() * 0.35,
     viewBand: 'low', viewDir: 0,
     animT: rand() * 10,
     // Per-zombie steering personality: herd slot around a shared goal, weave
-    // phase, and response rate keep horde members from moving in lockstep.
+    // phase, and response rate keep pack members from moving in lockstep.
     slotA: rand() * Math.PI * 2, slotR: 0.55 + rand() * 1.15,
     weavePhase: rand() * Math.PI * 2, steerRate: 4.8 + rand() * 2.4,
     wanderT: rand() * 2.0, wanderX: 0, wanderZ: 0,
@@ -2031,39 +2056,89 @@ function createZombie(x, z, hpVal, swarm = null) {
     attackTimer: 0, attackCd: 0.7 + rand() * 1.0, attackHitDone: true,
     painT: 0, flashT: 0, groanT: 2 + rand() * 6,
     dead: false, deathT: 0, matKey: '',
-    swarm,
+    pack,
   };
   const wa = rand() * Math.PI * 2;
   zb.wanderX = Math.cos(wa); zb.wanderZ = Math.sin(wa);
   zombies.push(zb);
-  if (swarm) swarm.zombies.push(zb);
+  if (pack) pack.zombies.push(zb);
   return zb;
 }
 
-// ---------------------------------------------------------------- swarms + flow fields
-function createSwarm(opts = {}) {
-  const sw = {
-    id: swarmSeq++,
-    debug: !!opts.debug,
-    natural: !!opts.natural,
-    zombies: [],
-    state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
-    sawPlayer: false, nearestDist: Infinity, nearestY: 0, senseTimer: 0,
-    lastSeenX: player.pos.x, lastSeenY: player.pos.y, lastSeenZ: player.pos.z,
-    // Hordes share a goal/object, never a single movement vector:
-    // members steer individually toward this goal via the shared flow field.
-    roamGoalX: player.pos.x, roamGoalY: 0, roamGoalZ: player.pos.z,
-    roamTarget: null, roamKind: 'point', roamT: rand() * 1.4,
-    aimX: NaN, aimZ: NaN, // smoothed targeting node
-    searchGoalX: player.pos.x, searchGoalZ: player.pos.z, searchT: 0,
-    quietT: 0, mergeGrace: 0,
+// ---------------------------------------------------------------- packs, hordes & flow fields
+function createFlowCarrier() {
+  return {
     flowDist: null, flowDirX: null, flowDirZ: null,
     flowCols: 0, flowRows: 0,
     flowGoalLayer: -1, flowGoalIx: -1, flowGoalIz: -1,
-    flowTargetX: 0, flowTargetZ: 0, flowTimer: 0, flowReady: false,
+    flowTargetX: NaN, flowTargetZ: NaN, flowTimer: 0, flowReady: false,
+    aimX: NaN, aimZ: NaN,
   };
-  swarms.push(sw);
-  return sw;
+}
+
+function createPack(opts = {}) {
+  const pk = {
+    id: packSeq++,
+    debug: !!opts.debug,
+    natural: opts.natural !== false,
+    zombies: [],
+    horde: null,
+    lane: 0, // -1 left flank, 0 center vanguard, +1 right flank when in a horde
+    cx: player.pos.x, cy: 0, cz: player.pos.z, radius: 1.5,
+    state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
+    sawPlayer: false, nearestDist: Infinity, nearestY: 0, senseTimer: rand() * 0.12,
+    lastSeenX: player.pos.x, lastSeenY: player.pos.y, lastSeenZ: player.pos.z,
+    // Independent packs share one roam goal, never one rigid vector.
+    roamGoalX: player.pos.x, roamGoalY: 0, roamGoalZ: player.pos.z,
+    roamTarget: null, roamKind: 'point', roamT: rand() * 1.4,
+    aimX: NaN, aimZ: NaN,
+    searchGoalX: player.pos.x, searchGoalY: 0, searchGoalZ: player.pos.z, searchT: 0,
+    quietT: 0, shedT: 0, hordeCooldown: 0,
+    flowDist: null, flowDirX: null, flowDirZ: null,
+    flowCols: 0, flowRows: 0,
+    flowGoalLayer: -1, flowGoalIx: -1, flowGoalIz: -1,
+    flowTargetX: NaN, flowTargetZ: NaN, flowTimer: 0, flowReady: false,
+  };
+  packs.push(pk);
+  return pk;
+}
+
+function createHorde(opts = {}) {
+  const h = {
+    id: hordeSeq++,
+    debug: !!opts.debug,
+    natural: opts.natural !== false,
+    directorSpawned: !!opts.directorSpawned,
+    packs: [],
+    // Hordes are automatically aggressive virus swells: sweeping -> hunting -> searching -> sweeping -> dissolve.
+    mode: 'sweeping', // 'sweeping' | 'hunting' | 'searching'
+    state: 'aggressive',
+    stateT: 0,
+    swellT: 0,
+    swellDuration: opts.swellDuration ?? (HORDE_SWELL_MIN + rand() * (HORDE_SWELL_MAX - HORDE_SWELL_MIN)),
+    cx: player.pos.x, cy: 0, cz: player.pos.z,
+    sawPlayer: false,
+    nearestDist: Infinity,
+    nearestY: 0,
+    alertT: 0,
+    loseT: 0,
+    lastSeenX: player.pos.x, lastSeenY: player.pos.y, lastSeenZ: player.pos.z,
+    // Sweeping route across the map
+    waypoints: [],
+    wpIdx: 0,
+    wpStuckT: 0,
+    sweepDirX: 1, sweepDirZ: 0,
+    // Three shared flow-field lanes (0 = center, 1 = left flank, 2 = right flank)
+    // so even an 80-pack horde solves at most 3 Dijkstra fields.
+    lanes: [createFlowCarrier(), createFlowCarrier(), createFlowCarrier()],
+    laneSearchGoals: [
+      { x: player.pos.x, y: 0, z: player.pos.z, t: 0 },
+      { x: player.pos.x, y: 0, z: player.pos.z, t: 0 },
+      { x: player.pos.x, y: 0, z: player.pos.z, t: 0 },
+    ],
+  };
+  hordes.push(h);
+  return h;
 }
 
 function scatterZombieIdle(z) {
@@ -2072,17 +2147,14 @@ function scatterZombieIdle(z) {
   z.wanderT = 1.2 + rand() * 2.8;
 }
 
-// When interest is lost, fan the crowd outward instead of leaving everyone
-// frozen in a central clump: each idle zombie gets a biased outward wander
-// direction (plus separation), then keeps slowly meandering and re-scattering.
-function scatterSwarmIdle(sw) {
+function scatterPackIdle(pk) {
   let sx = 0, sz = 0, n = 0;
-  for (const z of sw.zombies) {
+  for (const z of pk.zombies) {
     if (z.dead) continue;
     sx += z.x; sz += z.z; n++;
   }
   const cx = n ? sx / n : 0, cz = n ? sz / n : 0;
-  for (const z of sw.zombies) {
+  for (const z of pk.zombies) {
     if (z.dead) continue;
     const dx = z.x - cx, dz = z.z - cz;
     let a;
@@ -2093,51 +2165,73 @@ function scatterSwarmIdle(sw) {
   }
 }
 
-function setSwarmState(sw, state) {
-  if (!sw || sw.state === state) return;
-  sw.state = state;
-  sw.stateT = 0;
-  for (const z of sw.zombies) {
+function setPackState(pk, state) {
+  if (!pk || pk.state === state) return;
+  pk.state = state;
+  pk.stateT = 0;
+  for (const z of pk.zombies) {
     if (z.dead) continue;
     z.state = state;
     z.stateT = 0;
   }
   if (state === 'intrigued') {
-    sw.interest = Math.min(sw.interest || 0, 0.12);
-    sw.loseT = 0;
+    pk.interest = Math.min(pk.interest || 0, 0.12);
+    pk.loseT = 0;
+    pk.quietT = 0; pk.shedT = 0;
   } else if (state === 'aggressive') {
-    sw.interest = 1;
-    sw.loseT = 0;
-    sw.searchT = 0;
-    sw.flowTimer = 0;
-    sw.flowReady = false;
-    sw.senseTimer = 0;
+    pk.interest = 1;
+    pk.loseT = 0;
+    pk.searchT = 0;
+    pk.quietT = 0; pk.shedT = 0;
+    pk.flowTimer = 0;
+    pk.flowReady = false;
+    pk.senseTimer = 0;
   } else if (state === 'idle') {
-    sw.interest = 0;
-    sw.alertT = 0;
-    sw.loseT = 0;
-    sw.flowReady = false;
-    sw.roamT = 0;
-    for (const z of sw.zombies) {
+    pk.interest = 0;
+    pk.alertT = 0;
+    pk.loseT = 0;
+    pk.flowReady = false;
+    pk.roamT = 0;
+    for (const z of pk.zombies) {
       if (z.dead) continue;
       z.lookT = 1.2 + rand() * 2.8;
       z.lookTarget = z.face + (rand() - 0.5) * 2.0;
     }
-    scatterSwarmIdle(sw);
+    scatterPackIdle(pk);
   }
 }
 
-function alertSwarm(sw, x, z, opts = {}) {
-  if (!sw) return false;
-  sw.lastSeenX = x; sw.lastSeenZ = z;
-  sw.lastSeenY = Number.isFinite(opts.y) ? opts.y : player.pos.y;
-  sw.loseT = 0; sw.searchT = 0;
-  sw.alertT = Math.max(sw.alertT, opts.duration ?? 5.5);
+function alertHorde(h, x, z, opts = {}) {
+  if (!h) return false;
+  const y = Number.isFinite(opts.y) ? opts.y : player.pos.y;
+  h.lastSeenX = x; h.lastSeenZ = z; h.lastSeenY = y;
+  h.loseT = 0;
+  h.alertT = Math.max(h.alertT, opts.duration ?? 6.5);
+  h.mode = 'hunting';
+  // Active prey keeps the virus swell alive — reset swell pressure back slightly.
+  h.swellT = Math.max(0, h.swellT - 4.0);
+  for (const g of h.laneSearchGoals) g.t = 0;
+  for (const pk of h.packs) {
+    pk.lastSeenX = x; pk.lastSeenZ = z; pk.lastSeenY = y;
+    pk.alertT = Math.max(pk.alertT, opts.duration ?? 6.5);
+    pk.loseT = 0; pk.quietT = 0; pk.shedT = 0;
+    setPackState(pk, 'aggressive');
+  }
+  return true;
+}
+
+function alertPack(pk, x, z, opts = {}) {
+  if (!pk) return false;
+  if (pk.horde) return alertHorde(pk.horde, x, z, opts);
+  pk.lastSeenX = x; pk.lastSeenZ = z;
+  pk.lastSeenY = Number.isFinite(opts.y) ? opts.y : player.pos.y;
+  pk.loseT = 0; pk.searchT = 0; pk.quietT = 0; pk.shedT = 0;
+  pk.alertT = Math.max(pk.alertT, opts.duration ?? 5.5);
   if (opts.aggressive) {
-    sw.flowTimer = 0; sw.flowReady = false;
-    setSwarmState(sw, 'aggressive');
-  } else if (sw.state === 'idle') {
-    setSwarmState(sw, 'intrigued');
+    pk.flowTimer = 0; pk.flowReady = false;
+    setPackState(pk, 'aggressive');
+  } else if (pk.state === 'idle') {
+    setPackState(pk, 'intrigued');
   }
   return true;
 }
@@ -2334,6 +2428,8 @@ function computeFlowField(sw, tx, tz, targetY = 0) {
     sw.flowCols = cols; sw.flowRows = rows;
     return true;
   }
+  if (flowComputesLeft <= 0) return false;
+  flowComputesLeft--;
   if (flowFieldCache.size >= FLOW_FIELD_CACHE_MAX) {
     flowFieldCache.delete(flowFieldCache.keys().next().value);
   }
@@ -2534,46 +2630,182 @@ function sampleFlowDir(sw, x, z, y = 0) {
   return null;
 }
 
-// Pick one shared goal for an idle horde: preferably a nearby lone zombie
-// ("object" to converge on — hill), otherwise a wandering point. Members all
-// steer toward this same goal, but as a flock with individual slots/steering.
-function chooseHordeRoamGoal(sw) {
-  let cx = 0, cz = 0, n = 0;
-  for (const z of sw.zombies) {
-    if (z.dead) continue;
-    cx += z.x; cz += z.z; n++;
-  }
-  if (!n) return;
-  cx /= n; cz /= n;
-  let cy = 0, anyY = false;
-  for (const z of sw.zombies) { if (!z.dead) { cy += z.y || 0; anyY = true; } }
-  cy = anyY ? cy / n : 0;
-  let best = null, bestD2 = HORDE_ROAM_SCENT * HORDE_ROAM_SCENT;
-  for (const z of zombies) {
-    if (z.dead || z.swarm || z.hordeCooldown > 0) continue;
-    const dx = z.x - cx, dz = z.z - cz;
-    const d2 = dx * dx + dz * dz;
-    if (d2 < bestD2) { bestD2 = d2; best = z; }
-  }
-  if (best && bestD2 > HORDE_RECRUIT_DIST * HORDE_RECRUIT_DIST) {
-    sw.roamTarget = best; sw.roamKind = 'zombie';
-    sw.roamGoalX = best.x; sw.roamGoalZ = best.z; sw.roamGoalY = best.y || 0;
-  } else {
-    sw.roamTarget = null; sw.roamKind = 'point';
-    const a = rand() * Math.PI * 2;
-    const r = 10 + rand() * 18;
-    sw.roamGoalX = THREE.MathUtils.clamp(cx + Math.cos(a) * r, bounds.minX + 0.8, bounds.maxX - 0.8);
-    sw.roamGoalZ = THREE.MathUtils.clamp(cz + Math.sin(a) * r, bounds.minZ + 0.8, bounds.maxZ - 0.8);
-    sw.roamGoalY = cy < -0.9 ? cy : 0;
-  }
-  sw.roamT = 4.5 + rand() * 4.0;
-  sw.flowReady = false; sw.flowTimer = 0;
+// ---------------------------------------------------------------- packs & hordes brain
+function packAliveCount(pk) {
+  let n = 0;
+  for (const z of pk.zombies) if (!z.dead) n++;
+  return n;
 }
 
-// Horde members share a goal, not a movement vector. Each zombie samples the
-// shared flow field at its own position, blends toward a persistent personal
-// slot around the goal when close, and adds its own gentle weave. This keeps
-// a flock moving toward the same target without synchronized lockstep jitter.
+function hordeLivingPacks(h) {
+  let n = 0;
+  for (const pk of h.packs) if (packAliveCount(pk) > 0) n++;
+  return n;
+}
+
+function hordeAliveCount(h) {
+  let n = 0;
+  for (const pk of h.packs) n += packAliveCount(pk);
+  return n;
+}
+
+function updatePackCentroid(pk) {
+  let sx = 0, sy = 0, sz = 0, n = 0;
+  for (const z of pk.zombies) {
+    if (z.dead) continue;
+    sx += z.x; sy += z.y || 0; sz += z.z; n++;
+  }
+  if (!n) return 0;
+  pk.cx = sx / n; pk.cy = sy / n; pk.cz = sz / n;
+  let maxD2 = 0;
+  for (const z of pk.zombies) {
+    if (z.dead) continue;
+    const dx = z.x - pk.cx, dz = z.z - pk.cz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 > maxD2) maxD2 = d2;
+  }
+  pk.radius = Math.max(1.4, Math.sqrt(maxD2));
+  return n;
+}
+
+function updateHordeCentroid(h) {
+  let sx = 0, sy = 0, sz = 0, w = 0;
+  for (const pk of h.packs) {
+    const n = updatePackCentroid(pk);
+    if (!n) continue;
+    sx += pk.cx * n; sy += pk.cy * n; sz += pk.cz * n; w += n;
+  }
+  if (!w) return 0;
+  h.cx = sx / w; h.cy = sy / w; h.cz = sz / w;
+  return w;
+}
+
+function assignPackSlots(pk) {
+  let i = 0;
+  for (const z of pk.zombies) {
+    if (z.dead) continue;
+    z.slotA = i * 2.39996323; // golden-angle distribution around the pack's shared goal
+    z.slotR = 0.55 + ((i * 0.61803398875) % 1) * 1.25;
+    i++;
+  }
+}
+
+function assignHordeLanes(h) {
+  const living = h.packs.filter((pk) => packAliveCount(pk) > 0);
+  if (!living.length) return;
+  const fx = h.sweepDirX || 1, fz = h.sweepDirZ || 0;
+  const lx = -fz, lz = fx;
+  // Sort packs by their current lateral coordinate so left packs take left flank,
+  // center packs take vanguard, and right packs take right flank without crossing.
+  living.sort((a, b) => {
+    const la = (a.cx - h.cx) * lx + (a.cz - h.cz) * lz;
+    const lb = (b.cx - h.cx) * lx + (b.cz - h.cz) * lz;
+    return la - lb;
+  });
+  const m = living.length;
+  for (let i = 0; i < m; i++) {
+    if (m === 1) living[i].lane = 0;
+    else if (m === 2) living[i].lane = i === 0 ? -1 : 1;
+    else {
+      const frac = i / (m - 1);
+      living[i].lane = frac < 0.30 ? -1 : frac > 0.70 ? 1 : 0;
+    }
+  }
+}
+
+function clampToMap(x, z, margin = 3.5) {
+  return {
+    x: THREE.MathUtils.clamp(x, bounds.minX + margin, bounds.maxX - margin),
+    z: THREE.MathUtils.clamp(z, bounds.minZ + margin, bounds.maxZ - margin),
+  };
+}
+
+// Build a sweeping multi-waypoint trajectory across map sectors so a Horde
+// relentlessly sweeps streets and squares instead of pacing in one spot.
+function pickHordeSweepRoute(h, biasPlayer = false) {
+  updateHordeCentroid(h);
+  const minX = bounds.minX + 6, maxX = bounds.maxX - 6;
+  const minZ = bounds.minZ + 6, maxZ = bounds.maxZ - 6;
+  const midX = (minX + maxX) * 0.5, midZ = (minZ + maxZ) * 0.5;
+  const spanX = Math.max(12, maxX - minX), spanZ = Math.max(12, maxZ - minZ);
+  const wps = [];
+  if (biasPlayer) {
+    // Head through the player's general sector (non-omniscient jitter), then sweep across.
+    const ja = rand() * Math.PI * 2;
+    const jr = 7 + rand() * 11;
+    const p1 = clampToMap(player.pos.x + Math.cos(ja) * jr, player.pos.z + Math.sin(ja) * jr, 5);
+    wps.push({ x: p1.x, z: p1.z, y: 0 });
+  }
+  // Pick a sweeping loop across four quadrants starting opposite the horde centroid.
+  const baseAng = Math.atan2(midZ - h.cz, midX - h.cx) + (rand() - 0.5) * 0.7;
+  const spin = rand() < 0.5 ? 1 : -1;
+  for (let k = 0; k < 4; k++) {
+    const a = baseAng + spin * (k * Math.PI * 0.52 + (rand() - 0.5) * 0.35);
+    const rx = spanX * (0.28 + rand() * 0.16);
+    const rz = spanZ * (0.28 + rand() * 0.16);
+    const pt = clampToMap(midX + Math.cos(a) * rx, midZ + Math.sin(a) * rz, 5);
+    wps.push({ x: pt.x, z: pt.z, y: 0 });
+  }
+  h.waypoints = wps;
+  h.wpIdx = 0;
+  h.wpStuckT = 0;
+  const first = wps[0];
+  const dx = first.x - h.cx, dz = first.z - h.cz;
+  const dl = Math.hypot(dx, dz) || 1;
+  h.sweepDirX = dx / dl; h.sweepDirZ = dz / dl;
+  assignHordeLanes(h);
+  for (const lane of h.lanes) { lane.flowReady = false; lane.flowTimer = 0; lane.aimX = NaN; lane.aimZ = NaN; }
+}
+
+// Pick one shared roam goal for an independent idle pack:
+// - If under cap, gravitate toward a nearby adoptable loner (snowballing up to 12)
+// - Or drift toward a neighbouring independent pack to organically build Hordes
+// - Otherwise pick a smooth roaming point across the map
+function choosePackRoamGoal(pk) {
+  const n = updatePackCentroid(pk);
+  if (!n) return;
+  const hasRoom = n < PACK_CAP;
+  let bestLoner = null, bestLonerD2 = PACK_ROAM_SCENT * PACK_ROAM_SCENT;
+  if (hasRoom) {
+    for (const z of zombies) {
+      if (z.dead || z.pack) continue;
+      if (z.shedCooldown > 0 && z.shedPackId === pk.id) continue;
+      const dx = z.x - pk.cx, dz = z.z - pk.cz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestLonerD2 && d2 > PACK_RECRUIT_DIST * PACK_RECRUIT_DIST) {
+        bestLonerD2 = d2; bestLoner = z;
+      }
+    }
+  }
+  // Occasionally gravitate toward another independent pack so packs meet and spark Hordes.
+  let bestPack = null, bestPackD2 = 48 * 48;
+  if (pk.hordeCooldown <= 0 && (!bestLoner || rand() < 0.35)) {
+    for (const o of packs) {
+      if (o === pk || o.horde || o.hordeCooldown > 0) continue;
+      if (packAliveCount(o) < PACK_MIN) continue;
+      const dx = o.cx - pk.cx, dz = o.cz - pk.cz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestPackD2 && d2 > 36) { bestPackD2 = d2; bestPack = o; }
+    }
+  }
+  if (bestPack && (!bestLoner || bestPackD2 < bestLonerD2 * 1.4)) {
+    pk.roamTarget = bestPack; pk.roamKind = 'pack';
+    pk.roamGoalX = bestPack.cx; pk.roamGoalZ = bestPack.cz; pk.roamGoalY = bestPack.cy < -0.9 ? bestPack.cy : 0;
+  } else if (bestLoner) {
+    pk.roamTarget = bestLoner; pk.roamKind = 'zombie';
+    pk.roamGoalX = bestLoner.x; pk.roamGoalZ = bestLoner.z; pk.roamGoalY = bestLoner.y || 0;
+  } else {
+    pk.roamTarget = null; pk.roamKind = 'point';
+    const a = rand() * Math.PI * 2;
+    const r = 12 + rand() * 20;
+    const pt = clampToMap(pk.cx + Math.cos(a) * r, pk.cz + Math.sin(a) * r, 2.0);
+    pk.roamGoalX = pt.x; pk.roamGoalZ = pt.z;
+    pk.roamGoalY = pk.cy < -0.9 ? pk.cy : 0;
+  }
+  pk.roamT = 5.0 + rand() * 4.5;
+  pk.flowReady = false; pk.flowTimer = 0;
+}
+
 function getSoloTargetFlow(z, tx, tz, ty) {
   let c = z._flow;
   if (!c) {
@@ -2593,11 +2825,37 @@ function getSoloTargetFlow(z, tx, tz, ty) {
   return c;
 }
 
-function steerTowardGoal(z, sw, goalX, goalZ, soloCarrier = null) {
+function laneIndexForPack(pk) {
+  return pk.lane < 0 ? 1 : pk.lane > 0 ? 2 : 0;
+}
+
+function getHordeLaneGoal(h, laneIdx) {
+  const fx = h.sweepDirX || 1, fz = h.sweepDirZ || 0;
+  const lx = -fz, lz = fx;
+  const side = laneIdx === 1 ? -1 : laneIdx === 2 ? 1 : 0;
+  if (h.mode === 'hunting') {
+    if (side === 0) return { x: h.lastSeenX, y: h.lastSeenY, z: h.lastSeenZ };
+    // Flanking packs offset around the prey's last seen position to cut off escape lanes.
+    const ax = h.lastSeenX - h.cx, az = h.lastSeenZ - h.cz;
+    const al = Math.hypot(ax, az) || 1;
+    const flx = -az / al, flz = ax / al;
+    const pt = clampToMap(h.lastSeenX + flx * side * HORDE_HUNT_FLANK, h.lastSeenZ + flz * side * HORDE_HUNT_FLANK, 1.5);
+    return { x: pt.x, y: h.lastSeenY, z: pt.z };
+  }
+  if (h.mode === 'searching') {
+    const g = h.laneSearchGoals[laneIdx];
+    return { x: g.x, y: g.y, z: g.z };
+  }
+  // Sweeping mode: vanguard + left/right flanks spread across streets & alleys.
+  const wp = h.waypoints[h.wpIdx] || { x: h.cx, z: h.cz, y: 0 };
+  if (side === 0) return { x: wp.x, y: wp.y || 0, z: wp.z };
+  const pt = clampToMap(wp.x + lx * side * HORDE_FLANK_OFFSET, wp.z + lz * side * HORDE_FLANK_OFFSET, 2.5);
+  return { x: pt.x, y: wp.y || 0, z: pt.z };
+}
+
+function steerTowardGoal(z, carrier, goalX, goalZ, isPackMember = false) {
   let dx = 0, dz = 0;
-  const flow = sw
-    ? sampleFlowDir(sw, z.x, z.z, z.y || 0)
-    : (soloCarrier ? sampleFlowDir(soloCarrier, z.x, z.z, z.y || 0) : null);
+  const flow = carrier ? sampleFlowDir(carrier, z.x, z.z, z.y || 0) : null;
   if (flow) { dx = flow.x; dz = flow.z; }
   else {
     const gx = goalX - z.x, gz = goalZ - z.z;
@@ -2605,7 +2863,7 @@ function steerTowardGoal(z, sw, goalX, goalZ, soloCarrier = null) {
     if (gl > 0.05) { dx = gx / gl; dz = gz / gl; }
   }
   let ptx = goalX, ptz = goalZ;
-  if (sw) {
+  if (isPackMember) {
     ptx += Math.cos(z.slotA) * z.slotR;
     ptz += Math.sin(z.slotA) * z.slotR;
     const pdx = ptx - z.x, pdz = ptz - z.z;
@@ -2628,169 +2886,269 @@ function steerTowardGoal(z, sw, goalX, goalZ, soloCarrier = null) {
   return { x: dx, z: dz, ptx, ptz };
 }
 
-function updateSwarms(dt) {
-  for (const sw of swarms) {
-    let alive = false;
-    for (const z of sw.zombies) { if (!z.dead) { alive = true; break; } }
-    if (!alive) continue;
-    sw.stateT += dt;
-    sw.alertT = Math.max(0, sw.alertT - dt);
-    if (sw.mergeGrace > 0) sw.mergeGrace = Math.max(0, sw.mergeGrace - dt);
-    if (sw.state === 'idle') {
-      sw.roamT -= dt;
-      if (sw.roamTarget && (sw.roamTarget.dead || sw.roamTarget.swarm)) {
-        sw.roamTarget = null; sw.roamT = 0;
-      }
-      if (sw.roamT <= 0 || sw.roamKind === 'point' && !Number.isFinite(sw.roamGoalX)) {
-        chooseHordeRoamGoal(sw);
-      }
-      if (sw.roamTarget && !sw.roamTarget.dead) {
-        sw.roamGoalX = sw.roamTarget.x;
-        sw.roamGoalZ = sw.roamTarget.z;
-        sw.roamGoalY = sw.roamTarget.y || 0;
-      }
-    }
-    sw.senseTimer -= dt;
-    if (sw.senseTimer <= 0) {
-      sw.senseTimer = 0.16;
-      let nearest = Infinity, nearestZ = null;
-      for (const z of sw.zombies) {
+function sensePack(pk, visIdle = 15, visAlert = 24) {
+  let nearest = Infinity, nearestZ = null;
+  for (const z of pk.zombies) {
+    if (z.dead) continue;
+    const d = Math.hypot(player.pos.x - z.x, player.pos.z - z.z);
+    if (d < nearest) { nearest = d; nearestZ = z; }
+  }
+  let canSee = false;
+  if (nearestZ) {
+    const dy = player.pos.y - nearestZ.y;
+    const pUnder = player.pos.y < -0.9, zUnder = (nearestZ.y || 0) < -0.9;
+    const vertical = dy < 7.5 && dy > -4 && pUnder === zUnder;
+    const visRange = pk.state === 'idle' ? visIdle : visAlert;
+    if (vertical && nearest < visRange && hasLOS(nearestZ.x, nearestZ.z, player.pos.x, player.pos.z)) canSee = true;
+    if (!canSee && vertical && nearest < visRange + 6) {
+      const stride = Math.max(1, Math.floor(pk.zombies.length / 6));
+      let checked = 0;
+      for (let i = 0; i < pk.zombies.length && checked < 6; i += stride) {
+        const z = pk.zombies[i];
         if (z.dead) continue;
+        checked++;
+        const zy = z.y || 0;
+        if ((player.pos.y < -0.9) !== (zy < -0.9)) continue;
         const d = Math.hypot(player.pos.x - z.x, player.pos.z - z.z);
-        if (d < nearest) { nearest = d; nearestZ = z; }
+        if (d < visRange && hasLOS(z.x, z.z, player.pos.x, player.pos.z)) { canSee = true; nearest = Math.min(nearest, d); break; }
       }
-      let canSee = false;
-      if (nearestZ) {
-        const dy = player.pos.y - nearestZ.y;
-        const pUnder = player.pos.y < -0.9, zUnder = (nearestZ.y || 0) < -0.9;
-        const vertical = dy < 7.5 && dy > -4 && pUnder === zUnder;
-        const visRange = sw.state === 'idle' ? 15 : 24;
-        if (vertical && nearest < visRange && hasLOS(nearestZ.x, nearestZ.z, player.pos.x, player.pos.z)) canSee = true;
-        if (!canSee && vertical && nearest < visRange + 6) {
-          const stride = Math.max(1, Math.floor(sw.zombies.length / 12));
-          let checked = 0;
-          for (let i = 0; i < sw.zombies.length && checked < 12; i += stride) {
-            const z = sw.zombies[i];
-            if (z.dead) continue;
-            checked++;
-            const zy = z.y || 0;
-            if ((player.pos.y < -0.9) !== (zy < -0.9)) continue;
-            const d = Math.hypot(player.pos.x - z.x, player.pos.z - z.z);
-            if (d < visRange && hasLOS(z.x, z.z, player.pos.x, player.pos.z)) { canSee = true; nearest = Math.min(nearest, d); break; }
-          }
-        }
-        const pSpeed = Math.hypot(player.vel.x, player.vel.z);
-        if (vertical && Math.abs(dy) < 2.8) {
-          if ((pSpeed > 4.3 && nearest < 10.5) || (pSpeed > 0.8 && nearest < 6.2)) canSee = true;
-        }
-      }
-      if (TEST_MODE && testBaitActive) {
-        // In the observation scene the invisible-camera bait deliberately
-        // holds the whole horde's attention, even through buildings.
-        canSee = true;
-        sw.lastSeenX = player.pos.x; sw.lastSeenY = player.pos.y; sw.lastSeenZ = player.pos.z;
-      } else if (TEST_MODE && !testBaitActive) {
-        canSee = false;
-      }
-      sw.sawPlayer = canSee;
-      sw.nearestDist = nearest;
-      sw.nearestY = nearestZ ? (nearestZ.y || 0) : 0;
     }
+    const pSpeed = Math.hypot(player.vel.x, player.vel.z);
+    if (vertical && Math.abs(dy) < 2.8) {
+      if ((pSpeed > 4.3 && nearest < 10.5) || (pSpeed > 0.8 && nearest < 6.2)) canSee = true;
+    }
+  }
+  if (TEST_MODE && testBaitActive) {
+    canSee = true;
+  } else if (TEST_MODE && !testBaitActive) {
+    canSee = false;
+  }
+  pk.sawPlayer = canSee;
+  pk.nearestDist = nearest;
+  pk.nearestY = nearestZ ? (nearestZ.y || 0) : 0;
+  return canSee;
+}
 
-    if (sw.state === 'idle') {
-      if (sw.alertT > 0 || sw.sawPlayer) {
-        sw.lastSeenX = player.pos.x; sw.lastSeenY = player.pos.y; sw.lastSeenZ = player.pos.z;
-        setSwarmState(sw, 'intrigued');
-      }
-    } else if (sw.state === 'intrigued') {
-      if (sw.sawPlayer) {
-        sw.interest += dt * 0.55;
-        sw.lastSeenX = player.pos.x; sw.lastSeenY = player.pos.y; sw.lastSeenZ = player.pos.z;
-      } else if (sw.alertT > 0) sw.interest += dt * 0.15;
-      else sw.interest = Math.max(0, sw.interest - dt * 0.22);
-      if (sw.stateT > 0.65 && sw.sawPlayer && (sw.nearestDist < 7 || sw.interest >= 0.65)) {
-        setSwarmState(sw, 'aggressive');
-        sw.searchT = 0;
-        if (sw.nearestDist < 26) playZombieGroan(Math.max(4, sw.nearestDist * 0.4), 0.35);
-      } else if (!sw.sawPlayer && sw.alertT <= 0 && sw.stateT > 5.5) {
-        setSwarmState(sw, 'idle');
-      }
-    } else if (sw.state === 'aggressive') {
-      if (sw.sawPlayer) {
-        sw.loseT = 0; sw.interest = 1; sw.searchT = 0;
-        sw.lastSeenX = player.pos.x; sw.lastSeenY = player.pos.y; sw.lastSeenZ = player.pos.z;
-      } else {
-        sw.loseT += dt;
-        const gone = sw.nearestDist > ZOMBIE_GIVEUP_DIST
-          || (player.pos.y - sw.nearestY) > ZOMBIE_GIVEUP_HEIGHT;
-        const limit = gone ? ZOMBIE_GIVEUP_TIME : ZOMBIE_SEARCH_TIME;
-        if (sw.loseT > limit) {
-          sw.alertT = 0;
-          setSwarmState(sw, 'idle');
-        } else {
-          // No omniscience: search around the last seen/heard location.
-          sw.searchT -= dt;
-          if (sw.searchT <= 0) {
-            sw.searchT = ZOMBIE_SEARCH_RETARGET * (0.7 + rand() * 0.6);
-            const a = rand() * Math.PI * 2;
-            const r = Math.sqrt(rand()) * ZOMBIE_SEARCH_RADIUS;
-            sw.searchGoalX = THREE.MathUtils.clamp(sw.lastSeenX + Math.cos(a) * r, bounds.minX + 0.5, bounds.maxX - 0.5);
-            sw.searchGoalZ = THREE.MathUtils.clamp(sw.lastSeenZ + Math.sin(a) * r, bounds.minZ + 0.5, bounds.maxZ - 0.5);
-            sw.searchGoalY = sw.lastSeenY;
-          }
-        }
-      }
-    }
-    if (sw.state === 'idle') {
-      if (!sw.debug) sw.quietT += dt;
-    } else {
-      sw.quietT = 0;
-    }
-    // Shared goal per state: last known/search point, heard point, or roam goal.
-    let tx, tz, targetY;
-    if (sw.state === 'aggressive') {
-      if (sw.sawPlayer) { tx = sw.lastSeenX; tz = sw.lastSeenZ; targetY = sw.lastSeenY; }
-      else { tx = sw.searchGoalX; tz = sw.searchGoalZ; targetY = sw.searchGoalY ?? sw.lastSeenY; }
-    } else if (sw.state === 'intrigued') {
-      tx = sw.lastSeenX; tz = sw.lastSeenZ; targetY = sw.lastSeenY;
-    } else {
-      tx = sw.roamGoalX; tz = sw.roamGoalZ; targetY = sw.roamGoalY ?? 0;
-    }
-    if (Number.isFinite(tx) && Number.isFinite(tz)) {
-      // Smooth the directing node so it glides instead of jumping grid cells.
-      if (!Number.isFinite(sw.aimX)) {
-        sw.aimX = tx; sw.aimZ = tz;
-      } else {
-        const ak = 1 - Math.exp(-4.2 * dt);
-        sw.aimX += (tx - sw.aimX) * ak;
-        sw.aimZ += (tz - sw.aimZ) * ak;
-      }
-      sw.flowTimer -= dt;
-      const moved = !sw.flowReady || Math.hypot(sw.aimX - sw.flowTargetX, sw.aimZ - sw.flowTargetZ) > 0.7;
-      if (!sw.flowReady || (sw.flowTimer <= 0 && moved)) {
-        if (computeFlowField(sw, sw.aimX, sw.aimZ, targetY)) {
-          sw.flowTargetX = sw.aimX; sw.flowTargetZ = sw.aimZ;
-          sw.flowTimer = 0.35; sw.flowReady = true;
-        }
-      }
-    } else {
-      sw.flowReady = false;
+function updateFlowCarrier(carrier, tx, tz, targetY, dt) {
+  if (!Number.isFinite(tx) || !Number.isFinite(tz)) {
+    carrier.flowReady = false;
+    return;
+  }
+  if (!Number.isFinite(carrier.aimX)) {
+    carrier.aimX = tx; carrier.aimZ = tz;
+  } else {
+    const ak = 1 - Math.exp(-4.2 * dt);
+    carrier.aimX += (tx - carrier.aimX) * ak;
+    carrier.aimZ += (tz - carrier.aimZ) * ak;
+  }
+  carrier.flowTimer -= dt;
+  const moved = !carrier.flowReady || Math.hypot(carrier.aimX - carrier.flowTargetX, carrier.aimZ - carrier.flowTargetZ) > 0.8;
+  if (!carrier.flowReady || (carrier.flowTimer <= 0 && moved)) {
+    if (computeFlowField(carrier, carrier.aimX, carrier.aimZ, targetY)) {
+      carrier.flowTargetX = carrier.aimX; carrier.flowTargetZ = carrier.aimZ;
+      carrier.flowTimer = 0.38; carrier.flowReady = true;
     }
   }
 }
 
-// ---------------------------------------------------------------- natural hordes
-// Lone zombies are independent. When enough of them naturally bunch together
-// (12+ linked within HORDE_FORM_LINK), they form a horde sharing one goal
-// (player / last noise / roam point or lone-zombie object) and flow field.
-// Members still steer independently with personal slots/weave/response rates.
-// Hordes absorb nearby loners (recruit) and merge when two hordes meet.
-function swarmAliveCount(sw) {
-  let n = 0;
-  for (const z of sw.zombies) if (!z.dead) n++;
-  return n;
+function updatePacksAndHordes(dt) {
+  // 1) Update Hordes first (multi-pack virus swells)
+  for (const h of hordes) {
+    if (!updateHordeCentroid(h)) continue;
+    h.stateT += dt;
+    h.alertT = Math.max(0, h.alertT - dt);
+
+    // Aggregate senses across member packs (throttled per pack).
+    let anySaw = false, nearest = Infinity, nearestY = 0;
+    for (const pk of h.packs) {
+      if (packAliveCount(pk) === 0) continue;
+      pk.stateT += dt;
+      pk.alertT = Math.max(0, pk.alertT - dt);
+      pk.quietT = 0; pk.shedT = 0;
+      if (pk.state !== 'aggressive') setPackState(pk, 'aggressive');
+      pk.senseTimer -= dt;
+      if (pk.senseTimer <= 0) {
+        pk.senseTimer = 0.18 + rand() * 0.06;
+        sensePack(pk, 22, 26);
+      }
+      if (pk.sawPlayer) anySaw = true;
+      if (pk.nearestDist < nearest) { nearest = pk.nearestDist; nearestY = pk.nearestY; }
+    }
+    h.sawPlayer = anySaw;
+    h.nearestDist = nearest;
+    h.nearestY = nearestY;
+
+    if (anySaw) {
+      // Prey active & spotted! Virus swell locks onto the hunt and does NOT wind down.
+      h.mode = 'hunting';
+      h.loseT = 0;
+      h.lastSeenX = player.pos.x; h.lastSeenY = player.pos.y; h.lastSeenZ = player.pos.z;
+      h.swellT = Math.max(0, h.swellT - dt * 0.6);
+      for (const g of h.laneSearchGoals) g.t = 0;
+      const dx = h.lastSeenX - h.cx, dz = h.lastSeenZ - h.cz;
+      const dl = Math.hypot(dx, dz);
+      if (dl > 0.5) { h.sweepDirX = dx / dl; h.sweepDirZ = dz / dl; }
+    } else if (h.mode === 'hunting' || h.mode === 'searching') {
+      // Prey out of sight — search around last-known position (packs fan out per lane).
+      h.mode = 'searching';
+      h.loseT += dt;
+      const gone = h.nearestDist > ZOMBIE_GIVEUP_DIST
+        || (player.pos.y - h.nearestY) > ZOMBIE_GIVEUP_HEIGHT;
+      const limit = gone ? ZOMBIE_GIVEUP_TIME : ZOMBIE_SEARCH_TIME;
+      if (h.loseT > limit) {
+        // Prey snuck away and confused the horde! Resume sweeping so normal
+        // virus swell deactivation can occur over time.
+        h.mode = 'sweeping';
+        h.alertT = 0;
+        h.loseT = 0;
+        pickHordeSweepRoute(h, false);
+      } else {
+        for (let li = 0; li < 3; li++) {
+          const g = h.laneSearchGoals[li];
+          g.t -= dt;
+          if (g.t <= 0) {
+            g.t = ZOMBIE_SEARCH_RETARGET * (0.75 + rand() * 0.55);
+            const a = rand() * Math.PI * 2;
+            const r = Math.sqrt(rand()) * (ZOMBIE_SEARCH_RADIUS + 2.0);
+            const pt = clampToMap(h.lastSeenX + Math.cos(a) * r, h.lastSeenZ + Math.sin(a) * r, 1.0);
+            g.x = pt.x; g.z = pt.z; g.y = h.lastSeenY;
+          }
+        }
+      }
+    } else {
+      // Sweeping mode: move relentlessly through map waypoints while the virus swell ticks down.
+      if (!h.debug) h.swellT += dt;
+      if (!h.waypoints.length) pickHordeSweepRoute(h, false);
+      const wp = h.waypoints[h.wpIdx];
+      if (wp) {
+        const dx = wp.x - h.cx, dz = wp.z - h.cz;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 0.5) { h.sweepDirX = dx / dist; h.sweepDirZ = dz / dist; }
+        h.wpStuckT += dt;
+        if (dist < 10.5 || h.wpStuckT > 18.0) {
+          h.wpIdx = (h.wpIdx + 1) % h.waypoints.length;
+          h.wpStuckT = 0;
+          if (h.wpIdx === 0) pickHordeSweepRoute(h, false);
+          else assignHordeLanes(h);
+        }
+      }
+    }
+
+    // Update at most 3 shared flow-field lanes for the whole horde.
+    for (let li = 0; li < 3; li++) {
+      const g = getHordeLaneGoal(h, li);
+      updateFlowCarrier(h.lanes[li], g.x, g.z, g.y, dt);
+    }
+    for (const pk of h.packs) {
+      pk.lastSeenX = h.lastSeenX; pk.lastSeenY = h.lastSeenY; pk.lastSeenZ = h.lastSeenZ;
+    }
+  }
+
+  // 2) Update Independent Packs (not part of a horde)
+  for (const pk of packs) {
+    if (pk.horde) continue;
+    const alive = updatePackCentroid(pk);
+    if (!alive) continue;
+    pk.stateT += dt;
+    pk.alertT = Math.max(0, pk.alertT - dt);
+    if (pk.hordeCooldown > 0) pk.hordeCooldown = Math.max(0, pk.hordeCooldown - dt);
+
+    if (pk.state === 'idle') {
+      pk.roamT -= dt;
+      if (pk.roamKind === 'zombie' && pk.roamTarget && (pk.roamTarget.dead || pk.roamTarget.pack)) {
+        pk.roamTarget = null; pk.roamT = 0;
+      } else if (pk.roamKind === 'pack' && pk.roamTarget && (pk.roamTarget.horde || packAliveCount(pk.roamTarget) < PACK_MIN)) {
+        pk.roamTarget = null; pk.roamT = 0;
+      }
+      if (pk.roamT <= 0 || (pk.roamKind === 'point' && !Number.isFinite(pk.roamGoalX))) {
+        choosePackRoamGoal(pk);
+      }
+      if (pk.roamKind === 'zombie' && pk.roamTarget && !pk.roamTarget.dead) {
+        pk.roamGoalX = pk.roamTarget.x; pk.roamGoalZ = pk.roamTarget.z; pk.roamGoalY = pk.roamTarget.y || 0;
+      } else if (pk.roamKind === 'pack' && pk.roamTarget) {
+        pk.roamGoalX = pk.roamTarget.cx; pk.roamGoalZ = pk.roamTarget.cz; pk.roamGoalY = pk.roamTarget.cy < -0.9 ? pk.roamTarget.cy : 0;
+      }
+    }
+
+    pk.senseTimer -= dt;
+    if (pk.senseTimer <= 0) {
+      pk.senseTimer = 0.16 + rand() * 0.05;
+      sensePack(pk, 15, 24);
+    }
+
+    if (pk.state === 'idle') {
+      if (pk.alertT > 0 || pk.sawPlayer) {
+        pk.lastSeenX = player.pos.x; pk.lastSeenY = player.pos.y; pk.lastSeenZ = player.pos.z;
+        setPackState(pk, 'intrigued');
+      }
+    } else if (pk.state === 'intrigued') {
+      if (pk.sawPlayer) {
+        pk.interest += dt * 0.55;
+        pk.lastSeenX = player.pos.x; pk.lastSeenY = player.pos.y; pk.lastSeenZ = player.pos.z;
+      } else if (pk.alertT > 0) pk.interest += dt * 0.15;
+      else pk.interest = Math.max(0, pk.interest - dt * 0.22);
+      if (pk.stateT > 0.65 && pk.sawPlayer && (pk.nearestDist < 7.5 || pk.interest >= 0.65)) {
+        setPackState(pk, 'aggressive');
+        pk.searchT = 0;
+        if (pk.nearestDist < 26) playZombieGroan(Math.max(4, pk.nearestDist * 0.4), 0.35);
+      } else if (!pk.sawPlayer && pk.alertT <= 0 && pk.stateT > 5.5) {
+        setPackState(pk, 'idle');
+      }
+    } else if (pk.state === 'aggressive') {
+      if (pk.sawPlayer) {
+        pk.loseT = 0; pk.interest = 1; pk.searchT = 0;
+        pk.lastSeenX = player.pos.x; pk.lastSeenY = player.pos.y; pk.lastSeenZ = player.pos.z;
+      } else {
+        pk.loseT += dt;
+        const gone = pk.nearestDist > ZOMBIE_GIVEUP_DIST
+          || (player.pos.y - pk.nearestY) > ZOMBIE_GIVEUP_HEIGHT;
+        const limit = gone ? ZOMBIE_GIVEUP_TIME : ZOMBIE_SEARCH_TIME;
+        if (pk.loseT > limit) {
+          pk.alertT = 0;
+          setPackState(pk, 'idle');
+        } else {
+          pk.searchT -= dt;
+          if (pk.searchT <= 0) {
+            pk.searchT = ZOMBIE_SEARCH_RETARGET * (0.7 + rand() * 0.6);
+            const a = rand() * Math.PI * 2;
+            const r = Math.sqrt(rand()) * ZOMBIE_SEARCH_RADIUS;
+            const pt = clampToMap(pk.lastSeenX + Math.cos(a) * r, pk.lastSeenZ + Math.sin(a) * r, 0.8);
+            pk.searchGoalX = pt.x; pk.searchGoalZ = pt.z; pk.searchGoalY = pk.lastSeenY;
+          }
+        }
+      }
+    }
+
+    // Inactivity edge-shedding: idle packs slowly lose their outermost / trailing
+    // members one by one ("like sheep caught in the middle moving without thought").
+    if (pk.state === 'idle' && !pk.debug && pk.natural) {
+      pk.quietT += dt;
+      if (pk.quietT >= PACK_SHED_START) {
+        pk.shedT += dt;
+        if (pk.shedT >= PACK_SHED_INTERVAL) {
+          pk.shedT = 0;
+          shedOneFromPack(pk);
+        }
+      }
+    } else {
+      pk.quietT = 0;
+      pk.shedT = 0;
+    }
+
+    let tx, tz, targetY;
+    if (pk.state === 'aggressive') {
+      if (pk.sawPlayer) { tx = pk.lastSeenX; tz = pk.lastSeenZ; targetY = pk.lastSeenY; }
+      else { tx = pk.searchGoalX; tz = pk.searchGoalZ; targetY = pk.searchGoalY ?? pk.lastSeenY; }
+    } else if (pk.state === 'intrigued') {
+      tx = pk.lastSeenX; tz = pk.lastSeenZ; targetY = pk.lastSeenY;
+    } else {
+      tx = pk.roamGoalX; tz = pk.roamGoalZ; targetY = pk.roamGoalY ?? 0;
+    }
+    updateFlowCarrier(pk, tx, tz, targetY, dt);
+  }
 }
 
+// ---------------------------------------------------------------- spatial pack & horde organization
 function rebuildHordeGrid() {
   const cell = HORDE_GRID_CELL;
   const b = bounds;
@@ -2816,6 +3174,7 @@ function rebuildHordeGrid() {
     hordeHead[ci] = i;
   }
 }
+
 function forHordeNeighbors(i, radius, cb) {
   const z = zombies[i];
   if (!z) return;
@@ -2843,132 +3202,199 @@ function forHordeNeighbors(i, radius, cb) {
   }
 }
 
-function assignHordeSlots(sw) {
-  let i = 0;
-  for (const z of sw.zombies) {
+// Shed the single outermost / trailing living member from an idle pack.
+// It cannot immediately rejoin this same pack, but another pack can adopt it right away.
+function shedOneFromPack(pk) {
+  let farZ = null, farD2 = -1, aliveN = 0;
+  for (const z of pk.zombies) {
     if (z.dead) continue;
-    z.slotA = i * 2.39996323; // golden-angle distribution around the shared goal
-    z.slotR = 0.55 + ((i * 0.61803398875) % 1) * 1.15;
-    i++;
+    aliveN++;
+    const dx = z.x - pk.cx, dz = z.z - pk.cz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 > farD2) { farD2 = d2; farZ = z; }
   }
+  if (!farZ) return null;
+  const idx = pk.zombies.indexOf(farZ);
+  if (idx >= 0) pk.zombies.splice(idx, 1);
+  farZ.pack = null;
+  farZ.shedPackId = pk.id;
+  farZ.shedCooldown = PACK_REJOIN_COOLDOWN;
+  farZ.formCooldown = 0; // free to be adopted or cluster with other loners
+  farZ.senseTimer = 0;
+  farZ.sawPlayer = false;
+  farZ.state = 'idle';
+  farZ.stateT = 0;
+  // Bias its wander gently outward away from the pack it just peeled off from.
+  const dx = farZ.x - pk.cx, dz = farZ.z - pk.cz;
+  const a = (dx * dx + dz * dz > 0.1) ? Math.atan2(dz, dx) + (rand() - 0.5) * 1.1 : rand() * Math.PI * 2;
+  farZ.wanderX = Math.cos(a); farZ.wanderZ = Math.sin(a);
+  farZ.wanderT = 2.0 + rand() * 3.0;
+  if (aliveN - 1 >= PACK_MIN) assignPackSlots(pk);
+  return farZ;
 }
 
-function dissolveSwarm(sw) {
-  for (const z of sw.zombies) {
-    if (z.swarm === sw) z.swarm = null;
+function dissolvePack(pk) {
+  if (pk.horde) {
+    const h = pk.horde;
+    const idx = h.packs.indexOf(pk);
+    if (idx >= 0) h.packs.splice(idx, 1);
+    pk.horde = null;
+  }
+  for (const z of pk.zombies) {
+    if (z.pack === pk) z.pack = null;
     if (!z.dead) {
       z.senseTimer = 0;
       z.sawPlayer = false;
       z.stateT = 0;
-      z.hordeCooldown = HORDE_REFORM_COOLDOWN;
+      z.shedPackId = pk.id;
+      z.shedCooldown = PACK_REJOIN_COOLDOWN;
+      z.formCooldown = PACK_DISSOLVE_FORM_CD;
       if (z.state === 'idle') scatterZombieIdle(z);
     }
   }
-  sw.zombies.length = 0;
+  pk.zombies.length = 0;
 }
 
-function setHordePointGoal(sw, cx, cz, angle, dist, y) {
-  sw.roamTarget = null; sw.roamKind = 'point';
-  sw.roamGoalX = THREE.MathUtils.clamp(cx + Math.cos(angle) * dist, bounds.minX + 0.8, bounds.maxX - 0.8);
-  sw.roamGoalZ = THREE.MathUtils.clamp(cz + Math.sin(angle) * dist, bounds.minZ + 0.8, bounds.maxZ - 0.8);
-  sw.roamGoalY = y;
-  sw.roamT = 5.5 + rand() * 3.0;
-  sw.flowReady = false; sw.flowTimer = 0;
+function setPackPointGoal(pk, cx, cz, angle, dist, y) {
+  pk.roamTarget = null; pk.roamKind = 'point';
+  const pt = clampToMap(cx + Math.cos(angle) * dist, cz + Math.sin(angle) * dist, 1.2);
+  pk.roamGoalX = pt.x; pk.roamGoalZ = pt.z; pk.roamGoalY = y;
+  pk.roamT = 6.5 + rand() * 3.5;
+  pk.flowReady = false; pk.flowTimer = 0;
 }
 
-// An idle natural horde breaks into two smaller hordes that roam apart in
-// opposite directions (with a merge grace period so they don't instantly rejoin).
-function splitHorde(sw) {
-  const alive = [], dead = [];
-  for (const z of sw.zombies) (z.dead ? dead : alive).push(z);
-  if (alive.length < HORDE_MIN * 2) return null;
-  const cut = Math.floor(alive.length / 2);
-  const grpA = alive.slice(0, cut), grpB = alive.slice(cut);
-  sw.zombies = dead.concat(grpA);
-  const sw2 = createSwarm({ natural: true, debug: false });
-  sw2.zombies = grpB;
-  let cx = 0, cz = 0, cy = 0;
-  for (const z of alive) { cx += z.x; cz += z.z; cy += z.y || 0; }
-  cx /= alive.length; cz /= alive.length; cy /= alive.length;
-  for (const g of [sw, sw2]) {
-    g.state = 'idle'; g.stateT = 0; g.alertT = 0; g.interest = 0; g.loseT = 0;
-    g.sawPlayer = false; g.senseTimer = 0; g.quietT = 0;
-    g.flowReady = false; g.flowTimer = 0; g.aimX = NaN; g.aimZ = NaN;
-    g.mergeGrace = HORDE_SPLIT_MERGE_GRACE;
-    for (const z of g.zombies) {
-      if (z.dead) continue;
-      z.swarm = g; z.state = 'idle'; z.stateT = 0; z.alertT = 0;
-      z.interest = 0; z.loseT = 0; z.senseTimer = 0;
-    }
-    assignHordeSlots(g);
+function dissolveHorde(h) {
+  updateHordeCentroid(h);
+  const baseA = rand() * Math.PI * 2;
+  const count = Math.max(1, h.packs.length);
+  for (let i = 0; i < h.packs.length; i++) {
+    const pk = h.packs[i];
+    pk.horde = null;
+    pk.lane = 0;
+    pk.hordeCooldown = HORDE_REFORM_COOLDOWN;
+    pk.quietT = 0; pk.shedT = 0;
+    pk.aimX = NaN; pk.aimZ = NaN;
+    pk.flowReady = false; pk.flowTimer = 0;
+    setPackState(pk, 'idle');
+    // Send dispersing packs outward in different directions so the dying swell spreads out.
+    const a = baseA + (i / count) * Math.PI * 2 + (rand() - 0.5) * 0.5;
+    setPackPointGoal(pk, pk.cx, pk.cz, a, 16 + rand() * 14, pk.cy < -0.9 ? pk.cy : 0);
   }
-  const a = rand() * Math.PI * 2;
-  const y = cy < -0.9 ? cy : 0;
-  setHordePointGoal(sw, cx, cz, a, 17 + rand() * 8, y);
-  setHordePointGoal(sw2, cx, cz, a + Math.PI + (rand() - 0.5) * 0.8, 17 + rand() * 8, y);
-  return sw2;
+  h.packs.length = 0;
 }
 
-function combineSwarmInto(base, other) {
+function addPackToHorde(h, pk) {
+  if (!h || !pk || pk.horde === h) return;
+  if (pk.horde) {
+    const old = pk.horde;
+    const idx = old.packs.indexOf(pk);
+    if (idx >= 0) old.packs.splice(idx, 1);
+  }
+  pk.horde = h;
+  pk.hordeCooldown = 0;
+  pk.quietT = 0; pk.shedT = 0;
+  h.packs.push(pk);
+  const pkHot = pk.state === 'aggressive' || pk.alertT > 0;
+  setPackState(pk, 'aggressive');
+  if (pkHot && h.mode === 'sweeping' && pk.sawPlayer) {
+    alertHorde(h, pk.lastSeenX, pk.lastSeenZ, { y: pk.lastSeenY, aggressive: true });
+  }
+  assignHordeLanes(h);
+}
+
+function mergeHordes(base, other) {
   if (!base || !other || base === other) return;
-  const best = stateRank(other.state) > stateRank(base.state) ? other.state : base.state;
-  if (stateRank(other.state) > stateRank(base.state)) {
-    base.lastSeenX = other.lastSeenX; base.lastSeenY = other.lastSeenY; base.lastSeenZ = other.lastSeenZ;
-    base.searchGoalX = other.searchGoalX; base.searchGoalZ = other.searchGoalZ;
-  }
   base.debug = base.debug || other.debug;
   base.natural = base.natural && other.natural;
   base.alertT = Math.max(base.alertT, other.alertT);
-  base.interest = Math.max(base.interest || 0, other.interest || 0);
-  base.quietT = 0; base.mergeGrace = 0;
-  for (const z of other.zombies) {
-    z.swarm = base;
-    base.zombies.push(z);
+  base.swellT = Math.min(base.swellT, other.swellT);
+  base.swellDuration = Math.max(base.swellDuration, other.swellDuration);
+  if (other.mode === 'hunting' && base.mode !== 'hunting') {
+    base.mode = 'hunting';
+    base.lastSeenX = other.lastSeenX; base.lastSeenY = other.lastSeenY; base.lastSeenZ = other.lastSeenZ;
+    base.loseT = 0;
+  } else if (other.mode === 'searching' && base.mode === 'sweeping') {
+    base.mode = 'searching';
+    base.lastSeenX = other.lastSeenX; base.lastSeenY = other.lastSeenY; base.lastSeenZ = other.lastSeenZ;
+    base.loseT = other.loseT;
   }
-  other.zombies.length = 0;
-  assignHordeSlots(base);
-  base.state = best; base.stateT = 0;
-  base.flowReady = false; base.flowTimer = 0; base.senseTimer = 0; base.sawPlayer = false;
-  if (best === 'aggressive') { base.interest = 1; base.loseT = 0; }
-  else if (best === 'intrigued') { base.interest = Math.min(0.8, Math.max(0.15, base.interest || 0)); base.loseT = 0; }
-  else { base.interest = 0; base.alertT = 0; base.loseT = 0; base.roamT = 0; }
-  for (const z of base.zombies) {
-    if (z.dead) continue;
-    z.state = best; z.stateT = 0; z.senseTimer = 0;
-    if (best === 'aggressive') { z.interest = 1; z.loseT = 0; }
+  for (const pk of other.packs) {
+    pk.horde = base;
+    base.packs.push(pk);
   }
+  other.packs.length = 0;
+  updateHordeCentroid(base);
+  assignHordeLanes(base);
 }
 
-function joinHorde(sw, z) {
-  if (!sw || !z || z.swarm === sw) return;
-  const zr = stateRank(z.state), sr = stateRank(sw.state);
-  z.swarm = sw;
-  const slotIdx = sw.zombies.length;
+function formHordeFromPacks(packList, opts = {}) {
+  if (packList.length < HORDE_MIN_PACKS && !opts.debug) return null;
+  const h = createHorde(opts);
+  let sawAny = false, hotPack = null;
+  for (const pk of packList) {
+    pk.horde = h;
+    pk.hordeCooldown = 0;
+    pk.quietT = 0; pk.shedT = 0;
+    h.packs.push(pk);
+    if (pk.sawPlayer || pk.state === 'aggressive') {
+      if (pk.sawPlayer) sawAny = true;
+      if (!hotPack || pk.sawPlayer) hotPack = pk;
+    }
+    setPackState(pk, 'aggressive');
+  }
+  updateHordeCentroid(h);
+  pickHordeSweepRoute(h, !!opts.biasPlayer);
+  if (sawAny && hotPack) {
+    h.mode = 'hunting';
+    h.lastSeenX = hotPack.lastSeenX; h.lastSeenY = hotPack.lastSeenY; h.lastSeenZ = hotPack.lastSeenZ;
+    h.loseT = 0;
+  }
+  if (!opts.silent && !DEMO && !TEST_MODE) {
+    const d = Math.hypot(player.pos.x - h.cx, player.pos.z - h.cz);
+    if (d < 85) sfx.hordeSwell();
+  }
+  return h;
+}
+
+function joinPack(pk, z) {
+  if (!pk || !z || z.pack === pk) return false;
+  if (packAliveCount(pk) >= PACK_CAP) return false;
+  if (z.shedCooldown > 0 && z.shedPackId === pk.id) return false;
+  const zr = stateRank(z.state), pr = stateRank(pk.state);
+  z.pack = pk;
+  const slotIdx = pk.zombies.length;
   z.slotA = slotIdx * 2.39996323;
-  z.slotR = 0.55 + ((slotIdx * 0.61803398875) % 1) * 1.15;
-  sw.zombies.push(z);
-  z.senseTimer = 0; z.hordeCooldown = 0;
-  sw.quietT = 0;
-  if (zr > sr) {
-    sw.state = z.state; sw.stateT = 0;
-    sw.flowReady = false; sw.flowTimer = 0; sw.senseTimer = 0;
-    sw.lastSeenX = z.lastSeenX; sw.lastSeenY = z.lastSeenY; sw.lastSeenZ = z.lastSeenZ;
-    sw.alertT = Math.max(sw.alertT, z.alertT);
-    sw.interest = sw.state === 'aggressive' ? 1 : Math.max(0.15, z.interest || 0);
-    if (sw.state === 'aggressive') sw.loseT = 0;
-    for (const m of sw.zombies) {
+  z.slotR = 0.55 + ((slotIdx * 0.61803398875) % 1) * 1.25;
+  pk.zombies.push(z);
+  z.senseTimer = 0;
+  z.shedCooldown = 0; z.shedPackId = 0; z.formCooldown = 0;
+  pk.quietT = 0; pk.shedT = 0;
+  if (pk.horde) {
+    z.state = 'aggressive'; z.stateT = 0; z.interest = 1; z.loseT = 0;
+    if (z.sawPlayer || z.state === 'aggressive') {
+      alertHorde(pk.horde, z.lastSeenX, z.lastSeenZ, { y: z.lastSeenY, aggressive: true });
+    }
+  } else if (zr > pr) {
+    pk.state = z.state; pk.stateT = 0;
+    pk.flowReady = false; pk.flowTimer = 0; pk.senseTimer = 0;
+    pk.lastSeenX = z.lastSeenX; pk.lastSeenY = z.lastSeenY; pk.lastSeenZ = z.lastSeenZ;
+    pk.alertT = Math.max(pk.alertT, z.alertT);
+    pk.interest = pk.state === 'aggressive' ? 1 : Math.max(0.15, z.interest || 0);
+    if (pk.state === 'aggressive') pk.loseT = 0;
+    for (const m of pk.zombies) {
       if (m.dead) continue;
-      m.state = sw.state; m.stateT = 0;
+      m.state = pk.state; m.stateT = 0;
     }
   } else {
-    z.state = sw.state; z.stateT = 0;
-    if (sw.state === 'aggressive') { z.interest = 1; z.loseT = 0; z.alertT = Math.max(z.alertT, sw.alertT); }
-    else if (sw.state === 'intrigued') { z.loseT = 0; z.alertT = Math.max(z.alertT, sw.alertT); }
+    z.state = pk.state; z.stateT = 0;
+    if (pk.state === 'aggressive') { z.interest = 1; z.loseT = 0; z.alertT = Math.max(z.alertT, pk.alertT); }
+    else if (pk.state === 'intrigued') { z.loseT = 0; z.alertT = Math.max(z.alertT, pk.alertT); }
   }
+  return true;
 }
 
-function formHordeFrom(indices) {
-  if (indices.length < HORDE_MIN) return null;
+function formSinglePackFrom(indices, opts = {}) {
+  if (indices.length < PACK_MIN && !opts.allowSmall) return null;
   let bestRank = -1, bestState = 'idle', leader = null, bestAlert = 0, bestInterest = 0;
   for (const i of indices) {
     const z = zombies[i];
@@ -2980,126 +3406,223 @@ function formHordeFrom(indices) {
     if (z.alertT > bestAlert) bestAlert = z.alertT;
     if ((z.interest || 0) > bestInterest) bestInterest = z.interest || 0;
   }
-  const sw = createSwarm({ natural: true, debug: false });
-  sw.state = bestState; sw.stateT = 0; sw.alertT = bestAlert;
-  sw.interest = bestState === 'aggressive' ? 1 : (bestState === 'intrigued' ? Math.max(0.15, Math.min(0.8, bestInterest)) : 0);
-  sw.loseT = 0; sw.roamT = 0; sw.flowReady = false; sw.flowTimer = 0; sw.senseTimer = 0;
-  if (leader) { sw.lastSeenX = leader.lastSeenX; sw.lastSeenY = leader.lastSeenY; sw.lastSeenZ = leader.lastSeenZ; sw.searchGoalX = leader.searchGoalX; sw.searchGoalZ = leader.searchGoalZ; }
+  const pk = createPack({ natural: opts.natural !== false, debug: !!opts.debug });
+  pk.state = bestState; pk.stateT = 0; pk.alertT = bestAlert;
+  pk.interest = bestState === 'aggressive' ? 1 : (bestState === 'intrigued' ? Math.max(0.15, Math.min(0.8, bestInterest)) : 0);
+  pk.loseT = 0; pk.roamT = 0; pk.flowReady = false; pk.flowTimer = 0; pk.senseTimer = 0;
+  if (leader) {
+    pk.lastSeenX = leader.lastSeenX; pk.lastSeenY = leader.lastSeenY; pk.lastSeenZ = leader.lastSeenZ;
+    pk.searchGoalX = leader.searchGoalX; pk.searchGoalZ = leader.searchGoalZ;
+  }
   for (const i of indices) {
     const z = zombies[i];
     if (!z || z.dead) continue;
-    z.swarm = sw; sw.zombies.push(z);
+    z.pack = pk; pk.zombies.push(z);
     z.state = bestState; z.stateT = 0; z.senseTimer = 0;
+    z.shedCooldown = 0; z.shedPackId = 0; z.formCooldown = 0;
     if (bestState === 'aggressive') { z.interest = 1; z.loseT = 0; }
   }
-  assignHordeSlots(sw);
-  return sw;
+  assignPackSlots(pk);
+  updatePackCentroid(pk);
+  return pk;
+}
+
+// Split a large spatial cluster of loners into clean packs respecting PACK_MIN..PACK_CAP (6..12).
+function formPacksFromCluster(indices) {
+  if (indices.length < PACK_MIN) return [];
+  if (indices.length <= PACK_CAP) {
+    const pk = formSinglePackFrom(indices);
+    return pk ? [pk] : [];
+  }
+  // Sort spatially around cluster centroid so each slice is a compact spatial group.
+  let cx = 0, cz = 0;
+  for (const i of indices) { cx += zombies[i].x; cz += zombies[i].z; }
+  cx /= indices.length; cz /= indices.length;
+  const sorted = [...indices].sort((a, b) =>
+    Math.atan2(zombies[a].z - cz, zombies[a].x - cx) - Math.atan2(zombies[b].z - cz, zombies[b].x - cx));
+  const numPacks = Math.floor(sorted.length / PACK_MIN);
+  const targetPacks = Math.max(1, Math.min(numPacks, Math.ceil(sorted.length / PACK_CAP)));
+  const created = [];
+  let cursor = 0;
+  for (let p = 0; p < targetPacks; p++) {
+    const remaining = sorted.length - cursor;
+    const packsLeft = targetPacks - p;
+    const size = Math.min(PACK_CAP, Math.ceil(remaining / packsLeft));
+    if (size < PACK_MIN) break;
+    const pk = formSinglePackFrom(sorted.slice(cursor, cursor + size));
+    if (pk) created.push(pk);
+    cursor += size;
+  }
+  return created;
 }
 
 function organizeHordes() {
-  // Inactivity: split big idle hordes into smaller roaming hordes, then let
-  // idle hordes dissolve back into independent loners.
-  const quietSplit = [], quietDissolve = [];
-  for (const sw of swarms) {
-    if (sw.debug || !sw.natural || sw.state !== 'idle') continue;
-    const n = swarmAliveCount(sw);
-    if (!n) continue;
-    if (sw.quietT >= HORDE_DISSOLVE_QUIET) quietDissolve.push(sw);
-    else if (sw.quietT >= HORDE_SPLIT_QUIET && n >= HORDE_MIN * 2) quietSplit.push(sw);
+  // 0) Clean up dead zombie references inside packs, dissolve packs below PACK_MIN (6).
+  const deadPacks = [];
+  for (const pk of packs) {
+    const n = packAliveCount(pk);
+    if (!n) {
+      if (pk.horde) {
+        const idx = pk.horde.packs.indexOf(pk);
+        if (idx >= 0) pk.horde.packs.splice(idx, 1);
+        pk.horde = null;
+      }
+      deadPacks.push(pk);
+    } else if (!pk.debug && pk.natural && n < PACK_MIN) {
+      deadPacks.push(pk);
+    }
   }
-  for (const sw of quietSplit) splitHorde(sw);
-  if (quietDissolve.length) {
-    for (const sw of quietDissolve) dissolveSwarm(sw);
-    swarms = swarms.filter((sw) => !quietDissolve.includes(sw));
+  if (deadPacks.length) {
+    for (const pk of deadPacks) dissolvePack(pk);
+    packs = packs.filter((pk) => !deadPacks.includes(pk));
   }
-  // Dissolve natural hordes that have fallen below the dozen minimum.
-  const active = [];
-  const toDissolve = [];
-  for (const sw of swarms) {
-    const n = swarmAliveCount(sw);
-    if (!n) continue;
-    if (!sw.debug && sw.natural && n < HORDE_MIN) toDissolve.push(sw);
-    else active.push(sw);
+
+  // 1) Horde lifecycle: wind down natural virus swells once swellDuration expires
+  //    (only while sweeping — never while hunting/searching active prey) OR when
+  //    attrition drops a horde below HORDE_MIN_PACKS (3).
+  const endingHordes = [];
+  for (const h of hordes) {
+    h.packs = h.packs.filter((pk) => packAliveCount(pk) > 0);
+    const livingP = h.packs.length;
+    if (livingP === 0) {
+      endingHordes.push(h);
+    } else if (!h.debug && livingP < HORDE_MIN_PACKS) {
+      endingHordes.push(h);
+    } else if (!h.debug && h.natural && h.mode === 'sweeping' && h.swellT >= h.swellDuration) {
+      endingHordes.push(h);
+    }
   }
-  if (toDissolve.length) {
-    for (const sw of toDissolve) dissolveSwarm(sw);
-    swarms = swarms.filter((sw) => !toDissolve.includes(sw));
+  if (endingHordes.length) {
+    for (const h of endingHordes) dissolveHorde(h);
+    hordes = hordes.filter((h) => !endingHordes.includes(h));
   }
-  swarms = swarms.filter((sw) => swarmAliveCount(sw) > 0);
+
+  for (const pk of packs) updatePackCentroid(pk);
+  for (const h of hordes) updateHordeCentroid(h);
   rebuildHordeGrid();
 
-  // 1) Combine hordes whose members touch within HORDE_MERGE_DIST.
-  const n = active.length;
-  if (n > 1) {
-    const parent = new Int32Array(n);
-    for (let i = 0; i < n; i++) parent[i] = i;
-    const find = (x) => {
-      while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; }
-      return x;
-    };
-    const union = (a, b) => {
-      a = find(a); b = find(b);
-      if (a !== b) parent[b] = a;
-    };
-    const swIdx = new Map();
-    active.forEach((sw, i) => swIdx.set(sw, i));
-    for (let i = 0; i < zombies.length; i++) {
-      const z = zombies[i];
-      if (!z || z.dead || !z.swarm) continue;
-      const ai = swIdx.get(z.swarm);
-      if (ai === undefined) continue;
-      forHordeNeighbors(i, HORDE_MERGE_DIST, (j, o) => {
-        if (!o.swarm) return;
-        const bi = swIdx.get(o.swarm);
-        if (bi === undefined || bi === ai) return;
-        if (active[ai].mergeGrace > 0 || active[bi].mergeGrace > 0) return;
-        union(ai, bi);
-      });
-    }
-    const groups = new Map();
-    for (let i = 0; i < n; i++) {
-      const r = find(i);
-      let arr = groups.get(r);
-      if (!arr) { arr = []; groups.set(r, arr); }
-      arr.push(active[i]);
-    }
-    const mergedAway = new Set();
-    for (const arr of groups.values()) {
-      if (arr.length < 2) continue;
-      arr.sort((a, b) => swarmAliveCount(b) - swarmAliveCount(a));
-      const base = arr[0];
-      for (let k = 1; k < arr.length; k++) {
-        combineSwarmInto(base, arr[k]);
-        mergedAway.add(arr[k]);
-      }
-    }
-    if (mergedAway.size) swarms = swarms.filter((sw) => !mergedAway.has(sw));
-  }
-
-  // 2) Snowball: any horde member close to a lone zombie recruits it.
+  // 2) Pack adoption: packs below PACK_CAP (12) absorb nearby loners.
+  //    A zombie shed from pack P cannot rejoin P during its cooldown,
+  //    but ANY other pack with room can adopt it immediately!
   for (let i = 0; i < zombies.length; i++) {
     const z = zombies[i];
-    if (!z || z.dead || z.swarm || z.hordeCooldown > 0) continue;
-    let best = null, bestD = HORDE_RECRUIT_DIST;
-    forHordeNeighbors(i, HORDE_RECRUIT_DIST, (j, o, d) => {
-      if (o.swarm && d < bestD) { bestD = d; best = o.swarm; }
+    if (!z || z.dead || z.pack) continue;
+    let bestPk = null, bestD = PACK_RECRUIT_DIST;
+    forHordeNeighbors(i, PACK_RECRUIT_DIST, (j, o, d) => {
+      const pk = o.pack;
+      if (!pk || d >= bestD) return;
+      if (z.shedCooldown > 0 && z.shedPackId === pk.id) return;
+      if (packAliveCount(pk) >= PACK_CAP) return;
+      bestD = d; bestPk = pk;
     });
-    if (best) joinHorde(best, z);
+    if (bestPk) joinPack(bestPk, z);
   }
 
-  // 3) Spontaneous formation: connected clusters of 12+ lone zombies.
+  // 3) Spontaneous Pack formation: connected clusters of PACK_MIN (6+) loners
+  //    form spatially coherent Packs (capped at PACK_CAP = 12 each).
   const visited = new Uint8Array(zombies.length);
   for (let i = 0; i < zombies.length; i++) {
     const z = zombies[i];
-    if (!z || z.dead || z.swarm || z.hordeCooldown > 0 || visited[i]) continue;
+    if (!z || z.dead || z.pack || z.formCooldown > 0 || visited[i]) continue;
     visited[i] = 1;
     const comp = [i];
     for (let qi = 0; qi < comp.length; qi++) {
-      forHordeNeighbors(comp[qi], HORDE_FORM_LINK, (j, o) => {
-        if (!visited[j] && !o.dead && !o.swarm && o.hordeCooldown <= 0) { visited[j] = 1; comp.push(j); }
+      forHordeNeighbors(comp[qi], PACK_FORM_LINK, (j, o) => {
+        if (!visited[j] && !o.dead && !o.pack && o.formCooldown <= 0) {
+          visited[j] = 1; comp.push(j);
+        }
       });
     }
-    if (comp.length >= HORDE_MIN) formHordeFrom(comp);
+    if (comp.length >= PACK_MIN) formPacksFromCluster(comp);
+  }
+
+  // 4) Horde merging: two active hordes whose packs come within HORDE_MERGE_DIST combine.
+  if (hordes.length > 1) {
+    const mergedAway = new Set();
+    for (let a = 0; a < hordes.length; a++) {
+      const ha = hordes[a];
+      if (mergedAway.has(ha)) continue;
+      for (let b = a + 1; b < hordes.length; b++) {
+        const hb = hordes[b];
+        if (mergedAway.has(hb)) continue;
+        let close = false;
+        for (const pa of ha.packs) {
+          for (const pb of hb.packs) {
+            const d = Math.hypot(pa.cx - pb.cx, pa.cz - pb.cz);
+            if (d <= HORDE_MERGE_DIST) { close = true; break; }
+          }
+          if (close) break;
+        }
+        if (close) {
+          if (hordeAliveCount(ha) >= hordeAliveCount(hb)) {
+            mergeHordes(ha, hb); mergedAway.add(hb);
+          } else {
+            mergeHordes(hb, ha); mergedAway.add(ha); break;
+          }
+        }
+      }
+    }
+    if (mergedAway.size) hordes = hordes.filter((h) => !mergedAway.has(h));
+  }
+
+  // 5) Horde pack-absorption: an active sweeping/hunting horde absorbs any
+  //    nearby independent pack (respecting hordeCooldown).
+  if (hordes.length) {
+    for (const pk of packs) {
+      if (pk.horde || pk.hordeCooldown > 0 || packAliveCount(pk) < PACK_MIN) continue;
+      let bestH = null, bestD = HORDE_LINK_DIST;
+      for (const h of hordes) {
+        for (const hp of h.packs) {
+          const d = Math.hypot(pk.cx - hp.cx, pk.cz - hp.cz);
+          if (d < bestD) { bestD = d; bestH = h; }
+        }
+      }
+      if (bestH) addPackToHorde(bestH, pk);
+    }
+  }
+
+  // 6) Spontaneous Horde formation: 3+ independent packs within proximity
+  //    lock together into an aggressive sweeping Horde!
+  const freePacks = packs.filter((pk) => !pk.horde && pk.hordeCooldown <= 0 && packAliveCount(pk) >= PACK_MIN);
+  const fn = freePacks.length;
+  if (fn >= HORDE_MIN_PACKS) {
+    const parent = new Int32Array(fn);
+    for (let i = 0; i < fn; i++) parent[i] = i;
+    const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+    const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[b] = a; };
+    const pkIdx = new Map();
+    freePacks.forEach((pk, i) => pkIdx.set(pk, i));
+    // Link by centroid proximity
+    for (let a = 0; a < fn; a++) {
+      for (let b = a + 1; b < fn; b++) {
+        const d = Math.hypot(freePacks[a].cx - freePacks[b].cx, freePacks[a].cz - freePacks[b].cz);
+        if (d <= HORDE_LINK_DIST) union(a, b);
+      }
+    }
+    // Also link by member-to-member contact within HORDE_TOUCH_DIST
+    for (let i = 0; i < zombies.length; i++) {
+      const z = zombies[i];
+      if (!z || z.dead || !z.pack) continue;
+      const ai = pkIdx.get(z.pack);
+      if (ai === undefined) continue;
+      forHordeNeighbors(i, HORDE_TOUCH_DIST, (j, o) => {
+        if (!o.pack) return;
+        const bi = pkIdx.get(o.pack);
+        if (bi !== undefined && bi !== ai) union(ai, bi);
+      });
+    }
+    const groups = new Map();
+    for (let i = 0; i < fn; i++) {
+      const r = find(i);
+      let arr = groups.get(r);
+      if (!arr) { arr = []; groups.set(r, arr); }
+      arr.push(freePacks[i]);
+    }
+    for (const arr of groups.values()) {
+      if (arr.length >= HORDE_MIN_PACKS) {
+        formHordeFromPacks(arr, { natural: true, debug: false });
+      }
+    }
   }
 }
 
@@ -3125,16 +3648,15 @@ function triggerSwarmDebugUI() {
 }
 
 function triggerDebugSwarm(count = 100, opts = {}) {
-  // Additive stress-test swarm: each call adds `count` more zombies to the
-  // existing horde (nothing cleared/set) so the button can be pressed
-  // repeatedly to keep piling on pressure.
+  // Spawns `count` zombies partitioned into spatial Packs (<= PACK_CAP = 12)
+  // and united into a multi-pack sweeping/hunting Horde.
   const debug = opts.debug !== false;
   const natural = opts.natural ?? !debug;
-  const swarm = createSwarm({ debug, natural });
   const spots = (world.zombieSpawns && world.zombieSpawns.length) ? world.zombieSpawns : [{ x: player.pos.x, z: player.pos.z }];
   const hpVal = 100;
   const spotCount = Math.max(1, spots.length);
   const span = Math.max(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ);
+  const spawned = [];
   let created = 0, attempts = 0;
   const maxAttempts = count * 140 + 600;
   while (created < count && attempts < maxAttempts) {
@@ -3154,24 +3676,52 @@ function triggerDebugSwarm(count = 100, opts = {}) {
     x = Math.max(bounds.minX + 0.8, Math.min(bounds.maxX - 0.8, x));
     z = Math.max(bounds.minZ + 0.8, Math.min(bounds.maxZ - 0.8, z));
     if (!pointFree(x, z, ZOMBIE_COLLIDE_R + 0.04)) continue;
-    // Don't spawn a new wave on top of existing bodies; fan it out instead.
     if (!zombieSpotFree(x, z, ZOMBIE_SEP_DIST * 0.84)) continue;
-    const zb = createZombie(x, z, hpVal, swarm);
+    const zb = createZombie(x, z, hpVal, null);
     zb.debug = debug;
+    spawned.push(zb);
     created++;
   }
-  assignHordeSlots(swarm);
-  swarm.lastSeenX = player.pos.x; swarm.lastSeenY = player.pos.y; swarm.lastSeenZ = player.pos.z;
-  swarm.alertT = 12;
-  setSwarmState(swarm, 'aggressive');
-  if (computeFlowField(swarm, player.pos.x, player.pos.z, player.pos.y)) {
-    swarm.flowTargetX = player.pos.x; swarm.flowTargetZ = player.pos.z;
-    swarm.flowReady = true; swarm.flowTimer = 0.35;
+  // Group spawned zombies into balanced spatial packs (each within PACK_MIN..PACK_CAP = 6..12).
+  spawned.sort((a, b) =>
+    Math.atan2(a.z - player.pos.z, a.x - player.pos.x) - Math.atan2(b.z - player.pos.z, b.x - player.pos.x));
+  const createdPacks = [];
+  const numPacks = Math.max(1, Math.ceil(spawned.length / PACK_CAP));
+  let cursor = 0;
+  for (let p = 0; p < numPacks && cursor < spawned.length; p++) {
+    const remaining = spawned.length - cursor;
+    const packsLeft = numPacks - p;
+    const size = Math.min(PACK_CAP, Math.ceil(remaining / packsLeft));
+    const slice = spawned.slice(cursor, cursor + size);
+    cursor += size;
+    const pk = createPack({ debug, natural });
+    for (const zb of slice) {
+      zb.pack = pk;
+      pk.zombies.push(zb);
+    }
+    assignPackSlots(pk);
+    updatePackCentroid(pk);
+    createdPacks.push(pk);
+  }
+  const swellDuration = opts.swellDuration ?? (TEST_MODE ? 18.0 : HORDE_SWELL_MIN + rand() * (HORDE_SWELL_MAX - HORDE_SWELL_MIN));
+  const horde = formHordeFromPacks(createdPacks, {
+    debug, natural, silent: !!opts.silent, biasPlayer: true, swellDuration,
+  });
+  if (horde) {
+    alertHorde(horde, player.pos.x, player.pos.z, { aggressive: true, duration: 12, y: player.pos.y });
+    for (let li = 0; li < 3; li++) {
+      const g = getHordeLaneGoal(horde, li);
+      flowComputesLeft = Math.max(flowComputesLeft, 3);
+      if (computeFlowField(horde.lanes[li], g.x, g.z, g.y)) {
+        horde.lanes[li].flowTargetX = g.x; horde.lanes[li].flowTargetZ = g.z;
+        horde.lanes[li].flowReady = true; horde.lanes[li].flowTimer = 0.35;
+      }
+    }
   }
   updateHUD(true);
   let total = 0;
   for (const z of zombies) if (!z.dead) total++;
-  return { created, swarm, total };
+  return { created, horde, swarm: horde, packs: createdPacks.length, total };
 }
 
 // Player noise events feed both the HUD sound gauge and zombie alerting.
@@ -3203,23 +3753,32 @@ function updateStealthHUD() {
   if (sTxt !== lastSoundTxt) { soundState.textContent = sTxt; lastSoundTxt = sTxt; }
 
   let maxInterest = 0, aggro = 0, curious = 0, stirring = 0;
-  for (const sw of swarms) {
-    let alive = false;
-    for (const z of sw.zombies) if (!z.dead) { alive = true; break; }
-    if (!alive) continue;
-    if (sw.state === 'aggressive') { aggro++; maxInterest = 1; }
-    else if (sw.state === 'intrigued') {
+  for (const h of hordes) {
+    if (hordeAliveCount(h) === 0) continue;
+    if (h.mode === 'hunting' || h.mode === 'searching') { aggro++; maxInterest = 1; }
+    else {
+      // Sweeping horde not yet aware of the player — show simmering tension.
+      if (h.nearestDist < 36) {
+        curious++;
+        if (maxInterest < 0.55) maxInterest = 0.55;
+      }
+    }
+  }
+  for (const pk of packs) {
+    if (pk.horde || packAliveCount(pk) === 0) continue;
+    if (pk.state === 'aggressive') { aggro++; maxInterest = 1; }
+    else if (pk.state === 'intrigued') {
       curious++;
-      const v = Math.min(0.8, 0.3 + Math.min(1, sw.interest || 0) * 0.5);
+      const v = Math.min(0.8, 0.3 + Math.min(1, pk.interest || 0) * 0.5);
       if (v > maxInterest) maxInterest = v;
-    } else if (sw.alertT > 0) {
+    } else if (pk.alertT > 0) {
       stirring++;
       if (maxInterest < 0.2) maxInterest = 0.2;
     }
   }
   // Lone zombies have individual interest/state too.
   for (const z of zombies) {
-    if (z.dead || z.swarm) continue;
+    if (z.dead || z.pack) continue;
     if (z.state === 'aggressive') { aggro++; maxInterest = 1; }
     else if (z.state === 'intrigued') {
       curious++;
@@ -3324,33 +3883,44 @@ function updateSoloMind(z, dt) {
   }
 }
 
-// Noise/intrigue propagation: nearby idle zombies become intrigued; aggressive
-// alerts (attacks/hits) send them straight to the aggressive state.
+// Noise/intrigue propagation: nearby idle zombies/packs become intrigued;
+// aggressive alerts (attacks/hits) send them straight to aggressive.
+// If any member of a pack/horde hears a noise, its whole pack (or horde) reacts.
 function alertZombies(x, z, radius, opts = {}) {
-  const seen = new Set();
+  const seenPacks = new Set();
+  const seenHordes = new Set();
   let any = false;
   const noiseY = Number.isFinite(opts.y) ? opts.y : player.pos.y;
   // Vertical falloff: tunnel vs surface sound is muted unless it is a loud event.
   const hearV = Math.max(2.2, radius * 0.8);
   for (const zb of zombies) {
-    if (zb.dead || seen.has(zb.swarm)) continue;
-    // Group entity: if any member is in the alert radius, its whole swarm reacts.
-    const members = zb.swarm ? zb.swarm.zombies : [zb];
-    let inRange = false;
-    for (const m of members) {
-      if (m.dead) continue;
-      if (Math.abs((m.y || 0) - noiseY) > hearV) continue;
-      if (Math.hypot(m.x - x, m.z - z) <= radius) { inRange = true; break; }
+    if (zb.dead) continue;
+    const pk = zb.pack;
+    if (pk) {
+      if (pk.horde && seenHordes.has(pk.horde)) continue;
+      if (!pk.horde && seenPacks.has(pk)) continue;
     }
-    if (!inRange) continue;
+    if (Math.abs((zb.y || 0) - noiseY) > hearV) continue;
+    if (Math.hypot(zb.x - x, zb.z - z) > radius) continue;
     any = true;
-    if (zb.swarm) {
-      seen.add(zb.swarm);
-      for (const m of members) if (!m.dead) {
-        m.lastSeenX = x; m.lastSeenZ = z; m.lastSeenY = noiseY;
-        m.alertT = Math.max(m.alertT, opts.duration ?? 5.5);
+    if (pk) {
+      if (pk.horde) {
+        seenHordes.add(pk.horde);
+        for (const hp of pk.horde.packs) {
+          for (const m of hp.zombies) if (!m.dead) {
+            m.lastSeenX = x; m.lastSeenZ = z; m.lastSeenY = noiseY;
+            m.alertT = Math.max(m.alertT, opts.duration ?? 6.5);
+          }
+        }
+        alertHorde(pk.horde, x, z, { ...opts, y: noiseY });
+      } else {
+        seenPacks.add(pk);
+        for (const m of pk.zombies) if (!m.dead) {
+          m.lastSeenX = x; m.lastSeenZ = z; m.lastSeenY = noiseY;
+          m.alertT = Math.max(m.alertT, opts.duration ?? 5.5);
+        }
+        alertPack(pk, x, z, { ...opts, y: noiseY });
       }
-      alertSwarm(zb.swarm, x, z, { ...opts, y: noiseY });
     } else {
       zb.lastSeenX = x; zb.lastSeenZ = z; zb.lastSeenY = noiseY;
       zb.alertT = Math.max(zb.alertT, opts.duration ?? 5.5);
@@ -3365,7 +3935,8 @@ function alertZombies(x, z, radius, opts = {}) {
 function removeZombieSprites() {
   for (const z of zombies) if (z.sprite) scene.remove(z.sprite);
   zombies = [];
-  swarms = [];
+  packs = [];
+  hordes = [];
   hordeTickT = 0;
   soloFlow.flowReady = false; soloFlow.flowTimer = 0;
   soloFlow.flowGoalLayer = -1; soloFlow.flowGoalIx = -1; soloFlow.flowGoalIz = -1;
@@ -3373,47 +3944,277 @@ function removeZombieSprites() {
   soloFlow.aimX = NaN; soloFlow.aimZ = NaN;
 }
 
-function spawnWave(n, announce = true) {
-  // clear old corpses from the previous wave
-  zombies = zombies.filter(z => {
-    if (z.dead) { if (z.sprite) scene.remove(z.sprite); return false; }
+// ---------------------------------------------------------------- AI Director (Left 4 Dead style)
+// Replaces static waves with dynamic intensity-driven pacing:
+//   build   -> top up ambient packs & loners out of sight; loud noise hastens swells
+//   sustain -> let a spawned sweeping Horde play out without piling on extras
+//   relax   -> breather period after peak pressure; refreshes roof herbs
+const director = {
+  phase: 'build',
+  phaseT: 0,
+  relaxDur: 22,
+  intensity: 0,
+  swellCooldown: 30,
+  ambientT: 0,
+  herbRespawnT: 55,
+  hordesTriggered: 0,
+  lastHordeAt: -99,
+};
+
+function getDirectorConfig() {
+  const bw = Math.max(10, bounds.maxX - bounds.minX);
+  const bd = Math.max(10, bounds.maxZ - bounds.minZ);
+  const area = bw * bd;
+  const scale = THREE.MathUtils.clamp((area - 3200) / 22000, 0, 1);
+  return {
+    scale,
+    ambientTarget: Math.round(18 + scale * 38),
+    maxAlive: Math.round(64 + scale * 96),
+    initialPacks: Math.round(2 + scale * 2),
+    initialLoners: Math.round(6 + scale * 12),
+    hordePacksMin: HORDE_MIN_PACKS,
+    hordePacksMax: scale > 0.45 ? 5 : 4,
+    minSpawnDist: Math.min(24, Math.max(14, Math.min(bw, bd) * 0.24)),
+    maxSpawnDist: Math.min(78, Math.max(30, Math.max(bw, bd) * 0.55)),
+  };
+}
+
+function pruneOldCorpses() {
+  let deadCount = 0;
+  for (const z of zombies) if (z.dead) deadCount++;
+  if (deadCount <= MAX_CORPSES) return;
+  let toDrop = deadCount - MAX_CORPSES;
+  zombies = zombies.filter((z) => {
+    if (z.dead && toDrop > 0) {
+      toDrop--;
+      if (z.sprite) scene.remove(z.sprite);
+      return false;
+    }
     return true;
   });
-  swarms = swarms.filter(sw => sw.zombies.some(z => !z.dead && zombies.includes(z)));
-  const count = 4 + n * 2;
-  const spots = [...world.zombieSpawns]
-    .map(s => ({ ...s, d: Math.hypot(s.x - player.pos.x, s.z - player.pos.z) + rand() * 4 }))
-    .sort((a, b) => b.d - a.d);
-  const hpVal = 100 + (n - 1) * 20;
-  let created = 0, attempts = 0;
-  while (created < count && attempts < count * 4 + spots.length) {
-    const s = spots[attempts % spots.length];
+}
+
+function findHiddenSpawnAnchor(minDist = 20, maxDist = 72) {
+  const f = fwdVec(player.yaw);
+  const candidates = [];
+  if (world.zombieSpawns && world.zombieSpawns.length) {
+    for (const s of world.zombieSpawns) candidates.push({ x: s.x, z: s.z });
+  }
+  // Supplement with perimeter ring samples so even sparse maps have hidden flanks.
+  for (let k = 0; k < 12; k++) {
+    const a = rand() * Math.PI * 2;
+    const r = minDist + rand() * Math.max(6, maxDist - minDist);
+    const pt = clampToMap(player.pos.x + Math.cos(a) * r, player.pos.z + Math.sin(a) * r, 3.0);
+    if (pointFree(pt.x, pt.z, ZOMBIE_COLLIDE_R + 0.2)) candidates.push(pt);
+  }
+  let best = null, bestScore = -Infinity;
+  for (const c of candidates) {
+    const dx = c.x - player.pos.x, dz = c.z - player.pos.z;
+    const d = Math.hypot(dx, dz);
+    if (d < minDist * 0.72) continue;
+    const dot = (dx * f.x + dz * f.z) / (d || 1);
+    const occluded = !hasLOS(c.x, c.z, player.pos.x, player.pos.z);
+    let score = rand() * 8;
+    if (occluded) score += 26;
+    if (dot < 0.25) score += 16; // behind or to the flank of player view
+    if (d >= minDist && d <= maxDist) score += 18;
+    else if (d > maxDist) score -= (d - maxDist) * 0.35;
+    else score -= (minDist - d) * 1.4;
+    if (score > bestScore) { bestScore = score; best = c; }
+  }
+  return best || clampToMap(player.pos.x - f.x * minDist, player.pos.z - f.z * minDist, 3.0);
+}
+
+function spawnPackAt(cx, cz, desiredCount, opts = {}) {
+  const count = THREE.MathUtils.clamp(Math.round(desiredCount), PACK_MIN, PACK_CAP);
+  const spawned = [];
+  const hpVal = opts.hp ?? 100;
+  let attempts = 0;
+  while (spawned.length < count && attempts < count * 28 + 40) {
     attempts++;
-    const jx = (rand() - 0.5) * 1.6, jz = (rand() - 0.5) * 1.6;
-    let x = s.x + jx, z = s.z + jz;
-    if (!pointFree(x, z, ZOMBIE_COLLIDE_R + 0.04)) { x = s.x; z = s.z; }
-    if (!pointFree(x, z, ZOMBIE_COLLIDE_R)) continue; // blocked spot — fall through to the next one
-    // Wave zombies spawn as independent individuals — they only form a horde
-    // naturally once a dozen of them end up clustered together.
-    createZombie(x, z, hpVal);
-    created++;
+    const a = rand() * Math.PI * 2;
+    const r = 0.6 + Math.sqrt(rand()) * (2.6 + attempts * 0.04);
+    const pt = clampToMap(cx + Math.cos(a) * r, cz + Math.sin(a) * r, 1.0);
+    if (!pointFree(pt.x, pt.z, ZOMBIE_COLLIDE_R + 0.05)) continue;
+    if (!zombieSpotFree(pt.x, pt.z, ZOMBIE_SEP_DIST * 0.85)) continue;
+    spawned.push(createZombie(pt.x, pt.z, hpVal, null));
   }
-  // one zombie always comes for you right away — action first, questions later
-  if (zombies.length) {
-    const first = zombies[0];
-    first.x = first.homeX = 2.3; first.z = first.homeZ = 5.0;
-    const gy = groundHeightAt(first.x, first.z, 1000);
-    first.y = Number.isFinite(gy) ? gy : 0;
-    if (first.sprite) first.sprite.position.set(first.x, first.y, first.z);
+  if (spawned.length < PACK_MIN) return null;
+  const pk = createPack({ natural: true, debug: false });
+  for (const zb of spawned) {
+    zb.pack = pk;
+    pk.zombies.push(zb);
+  }
+  assignPackSlots(pk);
+  updatePackCentroid(pk);
+  choosePackRoamGoal(pk);
+  return pk;
+}
+
+function spawnLonersAt(cx, cz, count) {
+  let made = 0, attempts = 0;
+  while (made < count && attempts < count * 22 + 20) {
+    attempts++;
+    const a = rand() * Math.PI * 2;
+    const r = 1.5 + rand() * 8.5;
+    const pt = clampToMap(cx + Math.cos(a) * r, cz + Math.sin(a) * r, 1.0);
+    if (!pointFree(pt.x, pt.z, ZOMBIE_COLLIDE_R + 0.05)) continue;
+    if (!zombieSpotFree(pt.x, pt.z, ZOMBIE_SEP_DIST * 0.9)) continue;
+    createZombie(pt.x, pt.z, 100, null);
+    made++;
+  }
+  return made;
+}
+
+function spawnDirectorHorde(opts = {}) {
+  const cfg = getDirectorConfig();
+  const anchor = findHiddenSpawnAnchor(cfg.minSpawnDist, cfg.maxSpawnDist);
+  const packTarget = opts.packs ?? (cfg.hordePacksMin + Math.floor(rand() * (cfg.hordePacksMax - cfg.hordePacksMin + 1)));
+  // Compute lateral axis perpendicular to anchor -> player so packs spawn abreast.
+  const dx = player.pos.x - anchor.x, dz = player.pos.z - anchor.z;
+  const dl = Math.hypot(dx, dz) || 1;
+  const lx = -dz / dl, lz = dx / dl;
+  const createdPacks = [];
+  for (let p = 0; p < packTarget; p++) {
+    const spread = (p - (packTarget - 1) * 0.5) * 6.5;
+    const pt = clampToMap(anchor.x + lx * spread + (rand() - 0.5) * 3, anchor.z + lz * spread + (rand() - 0.5) * 3, 2.5);
+    const size = 7 + Math.floor(rand() * 4); // 7..10 zombies per pack (within 6..12)
+    const pk = spawnPackAt(pt.x, pt.z, size);
+    if (pk) createdPacks.push(pk);
+  }
+  if (createdPacks.length < HORDE_MIN_PACKS) return null;
+  const h = formHordeFromPacks(createdPacks, {
+    natural: true, debug: false, directorSpawned: true,
+    biasPlayer: true, silent: true,
+    swellDuration: HORDE_SWELL_MIN + rand() * (HORDE_SWELL_MAX - HORDE_SWELL_MIN),
+  });
+  if (h) {
+    director.hordesTriggered++;
+    director.lastHordeAt = elapsed;
+    if (!opts.silent && !DEMO && !TEST_MODE) sfx.hordeSwell();
+    updateHUD(true);
+  }
+  return h;
+}
+
+function initDirectorPopulation() {
+  const cfg = getDirectorConfig();
+  director.phase = 'build';
+  director.phaseT = 0;
+  director.relaxDur = 22;
+  director.intensity = 0;
+  director.swellCooldown = 26 + rand() * 14;
+  director.ambientT = 3.0;
+  director.herbRespawnT = 55;
+  director.hordesTriggered = 0;
+  director.lastHordeAt = -99;
+
+  // Seed roaming packs around the town at spawn points away from player.
+  const spots = (world.zombieSpawns && world.zombieSpawns.length)
+    ? [...world.zombieSpawns].sort((a, b) =>
+        Math.hypot(b.x - player.pos.x, b.z - player.pos.z) - Math.hypot(a.x - player.pos.x, a.z - player.pos.z))
+    : [];
+  for (let i = 0; i < cfg.initialPacks; i++) {
+    const anchor = spots.length
+      ? spots[(i * Math.max(1, Math.floor(spots.length / (cfg.initialPacks + 1))) + Math.floor(rand() * 3)) % spots.length]
+      : findHiddenSpawnAnchor(cfg.minSpawnDist, cfg.maxSpawnDist);
+    spawnPackAt(anchor.x, anchor.z, 6 + Math.floor(rand() * 4));
+  }
+  // Scatter independent loners across the map for packs to adopt & snowball.
+  let lonersLeft = cfg.initialLoners;
+  let tries = 0;
+  while (lonersLeft > 0 && tries < 40) {
+    tries++;
+    const s = spots.length ? spots[(rand() * spots.length) | 0] : findHiddenSpawnAnchor(14, cfg.maxSpawnDist);
+    if (Math.hypot(s.x - player.pos.x, s.z - player.pos.z) < 12) continue;
+    lonersLeft -= spawnLonersAt(s.x, s.z, Math.min(2, lonersLeft));
+  }
+  // Place one intrigued/approaching lone zombie within sight down the lane for immediate action.
+  const f = fwdVec(player.yaw);
+  const nearPt = clampToMap(player.pos.x + f.x * 11, player.pos.z + f.z * 11, 1.2);
+  if (pointFree(nearPt.x, nearPt.z, ZOMBIE_COLLIDE_R + 0.05)) {
+    const first = createZombie(nearPt.x, nearPt.z, 100, null);
     first.face = Math.atan2(player.pos.x - first.x, player.pos.z - first.z);
-    first.state = 'aggressive'; first.stateT = 0; first.interest = 1;
-    first.loseT = 0; first.alertT = 8; first.senseTimer = 0;
     first.lastSeenX = player.pos.x; first.lastSeenY = player.pos.y; first.lastSeenZ = player.pos.z;
+    setZombieState(first, 'intrigued');
   }
-  if (announce && !DEMO) sfx.waveHorn();
-  waveAnnounced = announce;
   respawnPickups();
   updateHUD(true);
+}
+
+function updateDirector(dt) {
+  if (TEST_MODE) return;
+  const cfg = getDirectorConfig();
+  director.phaseT += dt;
+  director.ambientT -= dt;
+  director.herbRespawnT -= dt;
+
+  // Measure live combat pressure & decay intensity when safe/quiet.
+  let alive = 0, closeAggro = 0, huntingHordes = 0;
+  for (const z of zombies) {
+    if (z.dead) continue;
+    alive++;
+    if (z.state === 'aggressive' && Math.hypot(z.x - player.pos.x, z.z - player.pos.z) < 18) closeAggro++;
+  }
+  for (const h of hordes) {
+    if (h.mode === 'hunting' || h.mode === 'searching') huntingHordes++;
+  }
+  const pressure = Math.min(1, closeAggro * 0.045 + huntingHordes * 0.35 + soundLevel * 0.12);
+  if (pressure > director.intensity) {
+    director.intensity = Math.min(1, director.intensity + (pressure - director.intensity) * Math.min(1, dt * 0.45));
+  } else {
+    director.intensity = Math.max(0, director.intensity - dt * 0.045);
+  }
+
+  if (director.ambientT <= 0) {
+    director.ambientT = 3.5;
+    pruneOldCorpses();
+  }
+
+  if (director.phase === 'build') {
+    // Noise pulls the next horde swell sooner; quiet stealth buys extra time.
+    const tempo = 1.0 + soundLevel * 0.8 + (director.intensity < 0.15 ? 0.2 : 0);
+    director.swellCooldown -= dt * tempo;
+    // Maintain ambient roaming packs & loners out of sight.
+    if (director.ambientT > 3.4 && alive < cfg.ambientTarget) {
+      const anchor = findHiddenSpawnAnchor(cfg.minSpawnDist, cfg.maxSpawnDist);
+      if (alive + PACK_MIN <= cfg.ambientTarget && rand() < 0.62) {
+        spawnPackAt(anchor.x, anchor.z, 6 + Math.floor(rand() * 3));
+      } else {
+        spawnLonersAt(anchor.x, anchor.z, 3);
+      }
+      updateHUD(true);
+    }
+    if (director.swellCooldown <= 0 && alive < cfg.maxAlive && hordes.length < 2) {
+      const h = spawnDirectorHorde();
+      if (h) {
+        director.phase = 'sustain';
+        director.phaseT = 0;
+      } else {
+        director.swellCooldown = 12;
+      }
+    }
+  } else if (director.phase === 'sustain') {
+    // Let the active horde swell sweep or hunt; move to breather once pressure peaks & eases.
+    const hordeDone = hordes.length === 0;
+    const quietLongEnough = huntingHordes === 0 && director.phaseT > 26;
+    const peakHit = director.intensity >= 0.82 && director.phaseT > 18;
+    if (hordeDone || quietLongEnough || peakHit) {
+      director.phase = 'relax';
+      director.phaseT = 0;
+      director.relaxDur = 18 + rand() * 12;
+    }
+  } else if (director.phase === 'relax') {
+    if (director.herbRespawnT <= 0) {
+      respawnPickups();
+      director.herbRespawnT = 55;
+    }
+    if (director.phaseT >= director.relaxDur && director.intensity < 0.45) {
+      director.phase = 'build';
+      director.phaseT = 0;
+      director.swellCooldown = 24 + rand() * 20;
+    }
+  }
 }
 
 function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
@@ -3427,7 +4228,7 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
     z.alertT = 8;
     z.lastSeenX = player.pos.x; z.lastSeenY = player.pos.y; z.lastSeenZ = player.pos.z;
     z.loseT = 0; z.searchT = 0;
-    if (z.swarm) alertSwarm(z.swarm, player.pos.x, player.pos.z, { aggressive: true, duration: 8, y: player.pos.y });
+    if (z.pack) alertPack(z.pack, player.pos.x, player.pos.z, { aggressive: true, duration: 8, y: player.pos.y });
     else setZombieState(z, 'aggressive');
   }
   const bloodCols = [0x8f1d12, 0xa82514, 0x6e130c, 0xbf3520];
@@ -3440,6 +4241,7 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
     z.dead = true;
     z.deathT = 0;
     kills++;
+    director.intensity = Math.min(1, director.intensity + 0.05);
     hp = Math.min(100, hp + 4); // adrenaline: every kill feeds the fantasy
     sfx.zombieDie();
     burst(z.x, 1.0, z.z, 22, bloodCols, 3.2, 0.9, 7.5, 2.2);
@@ -3449,7 +4251,9 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
 }
 
 function damagePlayer(amount, fromX, fromZ) {
-  if (DEMO || mode !== 'playing' || PLAYER_INVINCIBLE) return;
+  if (DEMO || mode !== 'playing') return;
+  director.intensity = Math.min(1, director.intensity + 0.22);
+  if (PLAYER_INVINCIBLE) return;
   hp -= amount;
   lastHurtT = 0;
   damageFlashAmt = 0.85;
@@ -3570,22 +4374,27 @@ function updateZombie(z, dt, idx = -1) {
     return;
   }
 
-  const sw = z.swarm;
+  const pk = z.pack;
+  const h = pk ? pk.horde : null;
   z.flashT = Math.max(0, z.flashT - dt);
   z.painT = Math.max(0, z.painT - dt);
   z.attackCd = Math.max(0, z.attackCd - dt);
   z.alertT = Math.max(0, z.alertT - dt);
-  if (z.hordeCooldown > 0) z.hordeCooldown = Math.max(0, z.hordeCooldown - dt);
+  if (z.shedCooldown > 0) {
+    z.shedCooldown = Math.max(0, z.shedCooldown - dt);
+    if (z.shedCooldown === 0) z.shedPackId = 0;
+  }
+  if (z.formCooldown > 0) z.formCooldown = Math.max(0, z.formCooldown - dt);
   z.stateT += dt;
-  if (!sw) updateSoloMind(z, dt);
-  const state = sw ? sw.state : z.state;
+  if (!pk) updateSoloMind(z, dt);
+  const state = h ? 'aggressive' : (pk ? pk.state : z.state);
   if (z.state !== state) z.state = state;
 
   const dxP = player.pos.x - z.x, dzP = player.pos.z - z.z;
   const distP = Math.hypot(dxP, dzP);
   const dyP = player.pos.y - z.y;
 
-  // --- attack timing (local hit check per member; swarm state drives intent) ---
+  // --- attack timing (local hit check per member; pack/horde state drives intent) ---
   if (z.attackTimer > 0) {
     z.attackTimer = Math.max(0, z.attackTimer - dt);
     if (!z.attackHitDone && z.attackTimer <= 0.24) {
@@ -3612,9 +4421,9 @@ function updateZombie(z, dt, idx = -1) {
       z.lookT = 1.8 + rand() * 3.8;
       z.lookTarget = z.face + (rand() - 0.5) * 2.8;
     }
-    // Lone idle zombies meander individually. Horde members instead share the
-    // swarm's roam vector so the whole pack shambles together as one entity.
-    if (!sw) {
+    // Lone idle zombies meander individually. Pack members share the pack's
+    // roam goal so the pack moves as one individual with many parts.
+    if (!pk) {
       z.wanderT -= dt;
       if (z.wanderT <= 0) {
         z.wanderT = 1.8 + rand() * 3.0;
@@ -3624,51 +4433,60 @@ function updateZombie(z, dt, idx = -1) {
     }
   }
 
-  // --- desired movement: horde members share a goal, but steer as individuals ---
+  // --- desired movement: pack/horde members share a goal, but steer as individuals ---
   let desX = 0, desZ = 0, speed = 0;
   let flowTargetX = player.pos.x, flowTargetZ = player.pos.z;
   if (z.painT > 0 || z.attackTimer > 0) {
     speed = 0;
   } else if (state === 'intrigued' || state === 'aggressive') {
     let tx, tz, carrier = null;
-    if (state === 'aggressive') {
-      if (sw) {
-        if (sw.sawPlayer) { tx = sw.lastSeenX; tz = sw.lastSeenZ; }
-        else { tx = sw.searchGoalX; tz = sw.searchGoalZ; }
+    if (h) {
+      const li = laneIndexForPack(pk);
+      const g = getHordeLaneGoal(h, li);
+      tx = g.x; tz = g.z;
+      carrier = h.lanes[li];
+    } else if (state === 'aggressive') {
+      if (pk) {
+        carrier = pk;
+        if (pk.sawPlayer) { tx = pk.lastSeenX; tz = pk.lastSeenZ; }
+        else { tx = pk.searchGoalX; tz = pk.searchGoalZ; }
       } else if (z.sawPlayer) {
         tx = z.lastSeenX; tz = z.lastSeenZ; carrier = soloFlow;
       } else {
         tx = z.searchGoalX; tz = z.searchGoalZ;
         carrier = getSoloTargetFlow(z, tx, tz, z.searchGoalY);
       }
-    } else if (sw) {
-      tx = sw.lastSeenX; tz = sw.lastSeenZ;
+    } else if (pk) {
+      tx = pk.lastSeenX; tz = pk.lastSeenZ; carrier = pk;
     } else {
       tx = z.lastSeenX; tz = z.lastSeenZ;
       carrier = getSoloTargetFlow(z, tx, tz, z.lastSeenY);
     }
     flowTargetX = tx; flowTargetZ = tz;
-    const steer = steerTowardGoal(z, sw, tx, tz, carrier);
+    const steer = steerTowardGoal(z, carrier, tx, tz, !!pk);
     const targetDist = Math.hypot(tx - z.x, tz - z.z);
     if (state === 'intrigued') {
       if (targetDist > 0.85) {
         desX = steer.x; desZ = steer.z; speed = z.intriguedSpeed;
       }
     } else {
-      const canReach = Math.abs(dyP) < 1.65 || !(sw ? sw.sawPlayer : z.sawPlayer);
+      const huntingNow = h ? (h.mode === 'hunting' && h.sawPlayer) : (pk ? pk.sawPlayer : z.sawPlayer);
+      const canReach = Math.abs(dyP) < 1.65 || !huntingNow;
       if (targetDist > 1.05) {
         desX = steer.x; desZ = steer.z;
-        speed = canReach ? z.aggressiveSpeed : z.aggressiveSpeed * 0.55;
+        // Sweeping hordes surge forward aggressively; hunting/searching push full speed.
+        const hordeBoost = h && h.mode === 'sweeping' ? 0.92 : 1.0;
+        speed = (canReach ? z.aggressiveSpeed : z.aggressiveSpeed * 0.55) * hordeBoost;
       }
     }
   } else if (state === 'idle') {
-    if (sw) {
-      const tx = sw.roamGoalX, tz = sw.roamGoalZ;
+    if (pk) {
+      const tx = pk.roamGoalX, tz = pk.roamGoalZ;
       flowTargetX = tx; flowTargetZ = tz;
-      const steer = steerTowardGoal(z, sw, tx, tz, false);
+      const steer = steerTowardGoal(z, pk, tx, tz, true);
       const pd = Math.hypot(steer.ptx - z.x, steer.ptz - z.z);
       if (pd > 0.7) {
-        desX = steer.x; desZ = steer.z; speed = z.intriguedSpeed * 0.42;
+        desX = steer.x; desZ = steer.z; speed = z.intriguedSpeed * 0.48;
       }
     } else {
       desX = z.wanderX; desZ = z.wanderZ;
@@ -3683,7 +4501,7 @@ function updateZombie(z, dt, idx = -1) {
     if (prevLen < 0.05) {
       z.steerX = desX; z.steerZ = desZ;
     } else {
-      const sk = 1 - Math.exp(-(sw ? (z.steerRate || 6) * 0.7 : (z.steerRate || 6)) * dt);
+      const sk = 1 - Math.exp(-(pk ? (z.steerRate || 6) * 0.7 : (z.steerRate || 6)) * dt);
       z.steerX += (desX - z.steerX) * sk;
       z.steerZ += (desZ - z.steerZ) * sk;
       const sl = Math.hypot(z.steerX, z.steerZ);
@@ -3745,7 +4563,7 @@ function updateZombie(z, dt, idx = -1) {
   collideMove(holder, ZOMBIE_COLLIDE_R, (z.vx + z.kvx) * dt, 0, z.y || 0);
   collideMove(holder, ZOMBIE_COLLIDE_R, 0, (z.vz + z.kvz) * dt, z.y || 0);
   z.x = holder.x; z.z = holder.z;
-  if (state === 'idle' && speed > 0.05 && !sw) {
+  if (state === 'idle' && speed > 0.05 && !pk) {
     const moved = Math.hypot(z.x - preX, z.z - preZ);
     if (moved < speed * dt * 0.35) z.wanderT = 0; // lone wall/bounds: turn next frame
   }
@@ -3789,11 +4607,11 @@ function updateZombie(z, dt, idx = -1) {
   }
   updateZombieSprite(z, anim, frame, dt, realSpeed);
 
-  // groans drifting out of the fog (less frequent in big swarms)
+  // groans drifting out of the fog (less frequent in big hordes/packs)
   z.groanT -= dt;
   if (z.groanT <= 0) {
     z.groanT = state === 'aggressive' ? (2.8 + rand() * 5) : (4.5 + rand() * 7);
-    if (distP < 12 && (sw ? sw.zombies.length < 20 || rand() < 0.35 : true)) playZombieGroan(distP, 0.30);
+    if (distP < 12 && (h ? rand() < 0.25 : pk ? rand() < 0.55 : true)) playZombieGroan(distP, 0.30);
   }
 }
 
@@ -4205,7 +5023,7 @@ function updateTorches(dt) {
 }
 
 // ---------------------------------------------------------------- HUD / minimap
-let lastHudHp = -1, lastHudWave = -1, lastHudKills = -1;
+let lastHudHp = -1, lastHudStatus = '', lastHudKills = -1, hudPollT = 0;
 function updateHUD(force = false) {
   const hpInt = Math.ceil(hp);
   if (force || hpInt !== lastHudHp) {
@@ -4214,10 +5032,26 @@ function updateHUD(force = false) {
     healthFill.style.background = hp > 55 ? 'linear-gradient(180deg,#b8543c,#8f2f20)' : hp > 28 ? 'linear-gradient(180deg,#d98a3c,#b35c1e)' : 'linear-gradient(180deg,#e0483a,#a81f14)';
     healthText.textContent = `${hpInt}`;
   }
-  if (force || wave !== lastHudWave) {
-    lastHudWave = wave;
-    const alive = zombies.filter(z => !z.dead).length;
-    waveText.textContent = `Wave ${wave} · ${alive} left`;
+  if (force || hudPollT <= 0) {
+    hudPollT = 0.25;
+    let alive = 0, activePacks = 0, activeHordes = 0, huntingHordes = 0;
+    for (const z of zombies) if (!z.dead) alive++;
+    for (const pk of packs) if (packAliveCount(pk) > 0) activePacks++;
+    for (const h of hordes) {
+      if (hordeAliveCount(h) === 0) continue;
+      activeHordes++;
+      if (h.mode === 'hunting' || h.mode === 'searching') huntingHordes++;
+    }
+    let statusTxt;
+    if (huntingHordes > 0) statusTxt = `HORDE HUNTING · ${alive}`;
+    else if (activeHordes > 0) statusTxt = `HORDE SWEEP · ${alive}`;
+    else if (activePacks > 0) statusTxt = `${activePacks} ${activePacks === 1 ? 'Pack' : 'Packs'} · ${alive}`;
+    else statusTxt = `${alive} Roaming`;
+    if (statusTxt !== lastHudStatus) {
+      lastHudStatus = statusTxt;
+      waveText.textContent = statusTxt;
+      waveText.style.color = huntingHordes > 0 ? '#ff6454' : activeHordes > 0 ? '#f0a24a' : '';
+    }
   }
   if (force || kills !== lastHudKills) {
     lastHudKills = kills;
@@ -4246,15 +5080,31 @@ function drawMinimap() {
   }
   mctx.fillStyle = '#ffb054';
   for (const t of world.torches) { mctx.beginPath(); mctx.arc(mx(t.x), mz(t.z), 1.4, 0, 7); mctx.fill(); }
-  // Batch minimap markers into two fills so stacked stress-test swarms don't
-  // pay for hundreds of individual arc/fill calls every frame.
+  // Faint horde rings so sweeping/hunting virus swells read clearly on the minimap.
+  for (const hr of hordes) {
+    if (hordeAliveCount(hr) === 0) continue;
+    mctx.strokeStyle = hr.mode === 'hunting' ? 'rgba(255,48,48,0.55)' : 'rgba(255,150,48,0.45)';
+    mctx.lineWidth = 1.4;
+    mctx.beginPath();
+    mctx.arc(mx(hr.cx), mz(hr.cz), Math.max(6, 10 * s), 0, Math.PI * 2);
+    mctx.stroke();
+  }
+  // Batch minimap markers by tier: corpses (gray), loners (amber), packs (orange-red), hordes (bright crimson).
   mctx.fillStyle = '#6a6a6a';
   mctx.beginPath();
   for (const z of zombies) if (z.dead) mctx.rect(mx(z.x) - 1.5, mz(z.z) - 1.5, 3, 3);
   mctx.fill();
-  mctx.fillStyle = '#d8382a';
+  mctx.fillStyle = '#c88238';
   mctx.beginPath();
-  for (const z of zombies) if (!z.dead) mctx.rect(mx(z.x) - 2, mz(z.z) - 2, 4, 4);
+  for (const z of zombies) if (!z.dead && !z.pack) mctx.rect(mx(z.x) - 1.8, mz(z.z) - 1.8, 3.6, 3.6);
+  mctx.fill();
+  mctx.fillStyle = '#e04c30';
+  mctx.beginPath();
+  for (const z of zombies) if (!z.dead && z.pack && !z.pack.horde) mctx.rect(mx(z.x) - 2, mz(z.z) - 2, 4, 4);
+  mctx.fill();
+  mctx.fillStyle = '#ff2030';
+  mctx.beginPath();
+  for (const z of zombies) if (!z.dead && z.pack && z.pack.horde) mctx.rect(mx(z.x) - 2.2, mz(z.z) - 2.2, 4.4, 4.4);
   mctx.fill();
   // player arrow
   const f = fwdVec(player.yaw);
@@ -4272,17 +5122,21 @@ const fmtStatInt = (n) => Math.round(n).toLocaleString('en-US');
 function renderDebugInfo() {
   if (!debugInfoOn || !debugText) return;
   const info = renderer.info;
-  let alive = 0;
-  for (const z of zombies) if (!z.dead) alive++;
-  let activeSwarms = 0, aggressiveSwarms = 0, flowReadySwarms = 0, soloAlive = 0;
-  for (const z of zombies) if (!z.dead && !z.swarm) soloAlive++;
-  for (const sw of swarms) {
-    let hasAlive = false;
-    for (const z of sw.zombies) if (!z.dead) { hasAlive = true; break; }
-    if (!hasAlive) continue;
-    activeSwarms++;
-    if (sw.state === 'aggressive') aggressiveSwarms++;
-    if (sw.flowReady) flowReadySwarms++;
+  let alive = 0, soloAlive = 0;
+  for (const z of zombies) if (!z.dead) { alive++; if (!z.pack) soloAlive++; }
+  let activePacks = 0, freePacks = 0, huntingPacks = 0;
+  for (const pk of packs) {
+    if (packAliveCount(pk) === 0) continue;
+    activePacks++;
+    if (!pk.horde) freePacks++;
+    if (pk.state === 'aggressive') huntingPacks++;
+  }
+  let activeHordes = 0, sweepingHordes = 0, huntingHordes = 0;
+  for (const h of hordes) {
+    if (hordeAliveCount(h) === 0) continue;
+    activeHordes++;
+    if (h.mode === 'sweeping') sweepingHordes++;
+    else huntingHordes++;
   }
   let motion = onGround ? 'grounded' : 'airborne';
   if (hang) motion = 'hanging';
@@ -4302,12 +5156,14 @@ function renderDebugInfo() {
     row('Render', `${info.render.calls} calls · ${fmtStatInt(info.render.triangles)} tris`),
     row('Memory', `${fmtStatInt(info.memory.geometries)} geo · ${info.memory.textures} tex · ${renderer.getPixelRatio().toFixed(2)}x`),
     row('Batch', `${batchInfo.batches} chunks · ${fmtStatInt(batchInfo.sourceMeshes)} src meshes`),
-    row('Zombies', `${alive} alive / ${zombies.length} total`),
-    row('Hordes', `${activeSwarms} active · ${aggressiveSwarms} hunting · ${flowReadySwarms} flow · ${soloAlive} loners`),
+    row('Zombies', `${alive} alive / ${zombies.length} total · ${soloAlive} loners`),
+    row('Packs', `${activePacks} total · ${freePacks} free · ${huntingPacks} aggro (6–12 cap)`),
+    row('Hordes', `${activeHordes} active · ${sweepingHordes} sweeping · ${huntingHordes} hunting`),
+    row('Director', `${director.phase} · int ${Math.round(director.intensity * 100)}% · next ${Math.max(0, director.swellCooldown).toFixed(0)}s · swells ${director.hordesTriggered}`),
     row('Player', `${player.pos.x.toFixed(1)}, ${player.pos.y.toFixed(2)}, ${player.pos.z.toFixed(1)} · ${spd.toFixed(2)} m/s`),
     row('Motion', `${motion} · vy ${player.vel.y.toFixed(2)} · yaw ${yawDeg.toFixed(0)}° · pitch ${pitchDeg.toFixed(0)}°`),
     row('Stealth', `${moveSneak ? 'sneaking' : 'normal'} · noise ${Math.round(soundLevel * 100)}% · crouch ${(crouchBlend * 100).toFixed(0)}%`),
-    row('Status', `${mode}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · wave ${wave} · HP ${Math.ceil(hp)} · kills ${kills}`),
+    row('Status', `${mode}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · HP ${Math.ceil(hp)} · kills ${kills}`),
     row('Map', `${world.mapName || world.mapId || 'unknown'} · ${innerWidth}×${innerHeight}`),
   ].join('\n');
 }
@@ -4333,10 +5189,10 @@ function updateDebugInfo(rawDt) {
   renderDebugInfo();
 }
 
-// ---------------------------------------------------------------- reset / waves
+// ---------------------------------------------------------------- reset
 function resetGame() {
   removeZombieSprites();
-  hp = 100; lastHurtT = 99; kills = 0; wave = 1;
+  hp = 100; lastHurtT = 99; kills = 0;
   const spawnY = groundHeightAt(world.playerSpawn.x, world.playerSpawn.z, 1000);
   player.pos.set(world.playerSpawn.x, Number.isFinite(spawnY) ? spawnY : 0, world.playerSpawn.z);
   player.vel.set(0, 0, 0);
@@ -4351,26 +5207,12 @@ function resetGame() {
   player.yaw = world.playerSpawn.yaw;
   player.pitch = -0.02;
   punchT = 0; punchCooldown = 0; punchKick = false; shakeAmt = 0; damageFlashAmt = 0; landDip = 0;
-  waveClearT = 0; lastZombieGroanAt = -99;
+  lastZombieGroanAt = -99;
   soundPulse = 0; soundLevel = 0; crouchBlend = 0; moveSneak = false; moveSprint = false;
   for (let i = 0; i < PMAX; i++) { particles[i].life = 0; pPos[i * 3 + 1] = -999; }
-  spawnWave(1, false);
+  initDirectorPopulation();
   updateHUD(true);
   updateStealthHUD();
-}
-
-function checkWaveClear(dt) {
-  const alive = zombies.some(z => !z.dead);
-  if (!alive && zombies.length) {
-    waveClearT += dt;
-    if (waveClearT > 1.8) {
-      waveClearT = 0;
-      wave++;
-      spawnWave(wave, !DEMO);
-    }
-  } else {
-    waveClearT = 0;
-  }
 }
 
 // ---------------------------------------------------------------- input
@@ -4596,10 +5438,13 @@ function animate() {
   const dt = Math.min(0.05, rawDt);
   elapsed += dt;
 
+  flowComputesLeft = FLOW_COMPUTE_BUDGET_PER_FRAME;
+  hudPollT = Math.max(0, hudPollT - dt);
+
   if (TEST_MODE) {
     // Observation scene: camera is detached overhead; bait moves on its own.
     updateTestMode(dt);
-    updateSwarms(dt);
+    updatePacksAndHordes(dt);
     updateSoloFlow(dt);
     rebuildSepGrid();
     for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
@@ -4609,12 +5454,12 @@ function animate() {
   } else if (mode === 'playing') {
     updatePlayer(dt);
     updatePunch(dt);
-    updateSwarms(dt);
+    updatePacksAndHordes(dt);
     updateSoloFlow(dt);
     rebuildSepGrid();
     for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
     updateHordeOrganization(dt);
-    checkWaveClear(dt);
+    updateDirector(dt);
     updateHUD();
     updateStealthHUD();
   } else if (mode === 'dead') {
@@ -4683,27 +5528,54 @@ window.__zpf = {
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, surfaceSoftnessAt, tryFireGrapple, releaseGrapple,
   invincible: () => PLAYER_INVINCIBLE,
   testInfo: () => {
-    let alive = 0, hordes = 0, loners = 0;
-    for (const z of zombies) if (!z.dead) { alive++; if (!z.swarm) loners++; }
-    for (const sw of swarms) if (swarmAliveCount(sw) > 0) hordes++;
+    let alive = 0, activeHordes = 0, activePacks = 0, loners = 0;
+    for (const z of zombies) if (!z.dead) { alive++; if (!z.pack) loners++; }
+    for (const pk of packs) if (packAliveCount(pk) > 0) activePacks++;
+    for (const h of hordes) if (hordeAliveCount(h) > 0) activeHordes++;
     return {
       testMode: TEST_MODE, time: +testTime.toFixed(1), baitActive: testBaitActive,
       bait: player.pos.toArray().map((v) => +v.toFixed(2)),
       camera: camera.position.toArray().map((v) => +v.toFixed(2)),
-      alive, hordes, loners,
+      alive, hordes: activeHordes, packs: activePacks, loners,
     };
   },
   setTestTime: (t) => { testTime = Math.max(0, Number(t) || 0); },
-  triggerSwarm: (n = 100) => { const r = triggerDebugSwarm(n); return { created: r.created, swarmId: r.swarm.id, total: r.total }; },
-  swarmInfo: () => swarms.map(sw => ({
-    id: sw.id, debug: sw.debug, natural: sw.natural, state: sw.state, stateT: +sw.stateT.toFixed(2),
-    alive: sw.zombies.filter(z => !z.dead).length,
-    flowReady: sw.flowReady, flowTarget: [sw.flowTargetX, sw.flowTargetZ].map((v) => Number.isFinite(v) ? +v.toFixed(2) : null),
-    flowGoal: sw.flowGoalIx >= 0 ? [sw.flowGoalLayer, sw.flowGoalIx, sw.flowGoalIz] : null,
-    aim: Number.isFinite(sw.aimX) ? [+sw.aimX.toFixed(2), +sw.aimZ.toFixed(2)] : null,
-    quietT: +sw.quietT.toFixed(1),
+  triggerSwarm: (n = 100) => { const r = triggerDebugSwarm(n); return { created: r.created, hordeId: r.horde ? r.horde.id : null, packs: r.packs, total: r.total }; },
+  triggerDirectorHorde: (opts = {}) => {
+    const h = spawnDirectorHorde(opts);
+    return h ? { hordeId: h.id, packs: h.packs.length, alive: hordeAliveCount(h), mode: h.mode } : null;
+  },
+  packInfo: () => packs.map(pk => ({
+    id: pk.id, hordeId: pk.horde ? pk.horde.id : null, lane: pk.lane,
+    debug: pk.debug, natural: pk.natural, state: pk.state, stateT: +pk.stateT.toFixed(2),
+    alive: packAliveCount(pk),
+    centroid: [+pk.cx.toFixed(1), +pk.cz.toFixed(1)],
+    quietT: +pk.quietT.toFixed(1), shedT: +pk.shedT.toFixed(1),
+    hordeCooldown: +pk.hordeCooldown.toFixed(1),
+    flowReady: pk.flowReady,
   })),
-  hordeCheck: () => { organizeHordes(); return swarms.length; },
+  hordeInfo: () => hordes.map(h => ({
+    id: h.id, debug: h.debug, natural: h.natural, directorSpawned: h.directorSpawned,
+    mode: h.mode, packs: h.packs.length, alive: hordeAliveCount(h),
+    centroid: [+h.cx.toFixed(1), +h.cz.toFixed(1)],
+    swellT: +h.swellT.toFixed(1), swellDuration: +h.swellDuration.toFixed(1),
+    sawPlayer: h.sawPlayer, loseT: +h.loseT.toFixed(1),
+    waypoint: h.waypoints[h.wpIdx] ? [+h.waypoints[h.wpIdx].x.toFixed(1), +h.waypoints[h.wpIdx].z.toFixed(1)] : null,
+  })),
+  directorInfo: () => ({
+    phase: director.phase, phaseT: +director.phaseT.toFixed(1),
+    intensity: +director.intensity.toFixed(2),
+    swellCooldown: +director.swellCooldown.toFixed(1),
+    hordesTriggered: director.hordesTriggered,
+  }),
+  swarmInfo: () => packs.map(pk => ({
+    id: pk.id, hordeId: pk.horde ? pk.horde.id : null, debug: pk.debug, natural: pk.natural,
+    state: pk.state, stateT: +pk.stateT.toFixed(2),
+    alive: packAliveCount(pk),
+    flowReady: pk.horde ? pk.horde.lanes[laneIndexForPack(pk)].flowReady : pk.flowReady,
+    quietT: +pk.quietT.toFixed(1),
+  })),
+  hordeCheck: () => { organizeHordes(); return { packs: packs.length, hordes: hordes.length }; },
   flowGridInfo: () => {
     const g = buildFlowGrid();
     let surfaceOpen = 0, underOpen = 0, ramps = 0;
