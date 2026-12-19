@@ -72,11 +72,17 @@ larger footprints; the village keeps its original hard-coded ground.
 Open `http://localhost:8317/?test=1` (it **always forces the built-in
 market-town map**, ignoring `?map=` and saved drafts):
 
-- Fixed **top-down camera 32 m above the map centre**, looking down
-  (FOV 78) with the normal HUD hidden; a small top-left test status panel shows
+- **Top-down camera 32 m above the map centre** (FOV 78), starting straight
+  down with the normal HUD hidden; a small top-left test status panel shows
   the bait countdown, zombie/horde/pack/loner counts, the current phase and
   live roof-climb stats (`on roof`, stacked ladder zombies, active climbers).
   Press `F1` for the normal debug stats overlay.
+- The camera **turns with the normal look controls**: click the canvas to
+  capture the mouse and move it like normal FPS look (yaw spins the overhead
+  view, pitch tilts from straight down up toward the horizon so you can look
+  across the map), or click-drag without capturing; on touch, drag the right
+  side. `Esc` releases the mouse without pausing, and clicking recaptures it.
+  The camera stays anchored at its observation height above the centre.
 - Spawns a **1,000-zombie natural horde** (not a debug horde) around the map; it
   converges on the centre.
 - A visible **bait avatar** (the normal player body rig, with **no camera
@@ -93,11 +99,13 @@ market-town map**, ignoring `?map=` and saved drafts):
   senses/attacks). Hordes then search the last bait spot, lose interest after
   the search timeout, and go through the normal idle split/dissolve lifecycle
   until they are independent loners again.
-- Console helpers: `__zpf.testInfo()` (includes phase/roof/ladder counts),
-  `__zpf.ladderInfo()` (active ladder anchors, stack/climber counts and totals)
-  and `__zpf.setTestTime(seconds)` for scripting/skipping time in tests.
-- Top-down camera is independent of the bait and stays fixed; the sun/shadow
-  frustum also stays centred on the map.
+- Console helpers: `__zpf.testInfo()` (includes phase/roof/ladder counts and
+  camera look yaw/pitch), `__zpf.ladderInfo()` (active ladder anchors,
+  stack/climber counts and totals) and `__zpf.setTestTime(seconds)` for
+  scripting/skipping time in tests.
+- Camera position is independent of the bait and stays anchored at the map
+  centre while its look direction follows the test player's look input; the
+  sun/shadow frustum also stays centred on the map.
 - The test camera renders zombies with the baked **top-down overhead sprite
   band** (all 8 yaw views) aligned to screen axes. Top-down billboards are
   lifted ~0.14 units above the ground to prevent z-fighting with the ground

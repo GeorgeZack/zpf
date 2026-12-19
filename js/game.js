@@ -493,6 +493,8 @@ const testHud = $('testHud');
 const TEST_CENTER = { x: (world.bounds.minX + world.bounds.maxX) / 2, z: (world.bounds.minZ + world.bounds.maxZ) / 2 };
 const TEST_CAM_HEIGHT = 32;      // 32 m above the map centre (~105 ft)
 const TEST_CAM_FOV = 78;
+const TEST_CAM_PITCH_MIN = -Math.PI / 2; // straight down
+const TEST_CAM_PITCH_MAX = 0.35;         // tilt up toward the horizon to look across the map
 const TEST_BAIT_LIFETIME = 90;   // bait disappears after 90 s
 const TEST_HOLD = 8;             // linger at the map centre before circling
 const TEST_CIRCLE_RADIUS = 12;
@@ -505,6 +507,12 @@ let testTime = 0;
 let testHudTimer = 0;
 let testRoof = null;             // { x, z, y, wallH, profile } selected near the circler
 let testJumpStart = null;
+// Detached observation camera look angles (normal FPS yaw/pitch controls).
+// Starts looking straight down at the map centre; mouse/touch look turns it.
+let testCamYaw = 0;
+let testCamPitch = TEST_CAM_PITCH_MIN;
+let testLookDragging = false;
+let testLookLastX = 0, testLookLastY = 0;
 function testCirclePoint(t) {
   const ang = t * (Math.PI * 2 / TEST_CIRCLE_PERIOD);
   const ramp = Math.min(1, t / 10);
@@ -533,13 +541,31 @@ function findTestRoofTarget() {
   const y = groundHeightAt(-28, 15, 1000);
   return { x: -28, z: 15, y: Number.isFinite(y) ? y : 5.0, wallH: 3.5, profile: null };
 }
-function applyTestCamera() {
-  camera.up.set(0, 0, -1);
+function updateTestCameraLook() {
   camera.position.set(TEST_CENTER.x, TEST_CAM_HEIGHT, TEST_CENTER.z);
-  camera.lookAt(TEST_CENTER.x, 0, TEST_CENTER.z);
+  camera.up.set(0, 1, 0);
+  camera.rotation.order = 'YXZ';
+  camera.rotation.set(testCamPitch, testCamYaw, 0);
+  camera.updateMatrixWorld();
+}
+function applyTestCamera() {
   camera.fov = TEST_CAM_FOV;
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
+  updateTestCameraLook();
+}
+function applyTestLook(dx, dy, sens = 0.0021) {
+  if (!TEST_MODE || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
+  testCamYaw -= dx * sens;
+  // Keep the angle bounded without snapping while spinning around.
+  if (testCamYaw > Math.PI) testCamYaw -= Math.PI * 2;
+  else if (testCamYaw < -Math.PI) testCamYaw += Math.PI * 2;
+  testCamPitch = THREE.MathUtils.clamp(
+    testCamPitch - dy * sens,
+    TEST_CAM_PITCH_MIN,
+    TEST_CAM_PITCH_MAX,
+  );
+  updateTestCameraLook();
 }
 function testPhase() {
   if (!TEST_MODE) return 'normal';
@@ -584,7 +610,8 @@ function updateTestHud() {
   const ladderTxt = st.base || st.climbers
     ? `ladder ${st.base} stacked · ${st.climbers} climbing`
     : (st.ladderHordes ? 'ladder forming' : 'no ladder');
-  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${activeHordes} horde(s) · ${activePacks} pack(s) · ${loners} loner(s)\n${testPhase().toUpperCase()} · ${st.roofZ} on roof · ${ladderTxt}\nTop-down camera · F1 stats`;
+  const camHint = touchUI ? 'drag right side to turn' : (locked ? 'mouse look active' : 'click/drag to turn camera');
+  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${activeHordes} horde(s) · ${activePacks} pack(s) · ${loners} loner(s)\n${testPhase().toUpperCase()} · ${st.roofZ} on roof · ${ladderTxt}\nTop-down camera · ${camHint} · F1 stats`;
 }
 function setupTestMode() {
   document.body.classList.add('test-mode');
@@ -593,6 +620,8 @@ function setupTestMode() {
   minimapOn = false;
   testBaitActive = true; testTime = 0; testHudTimer = 0;
   testJumpStart = null;
+  testCamYaw = 0; testCamPitch = TEST_CAM_PITCH_MIN;
+  testLookDragging = false;
   player.pos.set(TEST_CENTER.x, 0, TEST_CENTER.z);
   player.vel.set(0, 0, 0); player.yaw = 0; player.pitch = 0;
   fistL.group.visible = false; fistR.group.visible = false; footGroup.visible = false;
@@ -5695,6 +5724,14 @@ overlay.addEventListener('click', startFromOverlay);
 
 document.addEventListener('pointerlockchange', () => {
   locked = document.pointerLockElement === canvas;
+  if (TEST_MODE) {
+    // Test mode never pauses or shows the menu on pointer-lock exit; the
+    // observation camera simply stops capturing the mouse (click again to lock).
+    overlay.style.display = 'none';
+    if (mode !== 'dead') mode = 'playing';
+    if (locked) testLookDragging = false;
+    return;
+  }
   if (DEMO) { overlay.style.display = 'none'; if (mode !== 'dead') mode = 'playing'; return; }
   if (locked) {
     overlay.style.display = 'none';
@@ -5709,6 +5746,19 @@ document.addEventListener('pointerlockchange', () => {
 });
 
 document.addEventListener('mousemove', (e) => {
+  if (TEST_MODE) {
+    // Normal look controls for the detached test camera: pointer-lock mouse
+    // look when captured, or click-drag fallback when pointer lock is absent.
+    if (locked) {
+      applyTestLook(e.movementX, e.movementY);
+    } else if (testLookDragging) {
+      const dx = e.clientX - testLookLastX;
+      const dy = e.clientY - testLookLastY;
+      testLookLastX = e.clientX; testLookLastY = e.clientY;
+      applyTestLook(dx, dy);
+    }
+    return;
+  }
   if (!locked) return;
   player.yaw -= e.movementX * 0.0021;
   player.pitch -= e.movementY * 0.0021;
@@ -5718,11 +5768,22 @@ document.addEventListener('mousemove', (e) => {
 });
 
 canvas.addEventListener('mousedown', (e) => {
+  if (TEST_MODE) {
+    if (e.button === 0) {
+      testLookDragging = true;
+      testLookLastX = e.clientX; testLookLastY = e.clientY;
+      if (!locked && !touchUI) {
+        try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch { /* drag fallback */ }
+      }
+    }
+    return;
+  }
   if (!locked) return;
   if (e.button === 0) { mouse.down = true; tryPunch(); }
   if (e.button === 2) { mouse.right = true; tryFireGrapple(); }
 });
 addEventListener('mouseup', (e) => {
+  if (TEST_MODE && e.button === 0) testLookDragging = false;
   if (e.button === 0) mouse.down = false;
   if (e.button === 2) { mouse.right = false; releaseGrapple(); }
 });
@@ -5764,7 +5825,7 @@ addEventListener('keyup', (e) => {
   keys.delete(e.code);
   if (e.code === 'KeyG') { grappleKey = false; releaseGrapple(); }
 });
-addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; touchSneak = false; releaseGrapple(false); });
+addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; touchSneak = false; testLookDragging = false; releaseGrapple(false); });
 addEventListener('wheel', (e) => {
   if (!thirdPerson) return;
   thirdPersonDist = THREE.MathUtils.clamp(thirdPersonDist + Math.sign(e.deltaY) * 0.5, 2.2, 9);
@@ -5825,8 +5886,12 @@ canvas.addEventListener('touchmove', (e) => {
     const dx = t.clientX - touch.lx, dy = t.clientY - touch.ly;
     touch.lx = t.clientX; touch.ly = t.clientY;
     if (mode === 'playing') {
-      player.yaw -= dx * 0.0042;
-      player.pitch = THREE.MathUtils.clamp(player.pitch - dy * 0.0042, -1.35, 1.35);
+      if (TEST_MODE) {
+        applyTestLook(dx, dy, 0.0042);
+      } else {
+        player.yaw -= dx * 0.0042;
+        player.pitch = THREE.MathUtils.clamp(player.pitch - dy * 0.0042, -1.35, 1.35);
+      }
       sway.vx = THREE.MathUtils.clamp(sway.vx + dx * 0.05, -3.2, 3.2);
       sway.vy = THREE.MathUtils.clamp(sway.vy + dy * 0.04, -2.6, 2.6);
     }
@@ -5895,6 +5960,7 @@ function animate() {
 
   if (TEST_MODE) {
     // Observation scene: camera is detached overhead; bait moves on its own.
+    updateTestCameraLook();
     updateTestMode(dt);
     updatePacksAndHordes(dt);
     updateHordeLadders(dt);
@@ -5992,6 +6058,7 @@ window.__zpf = {
       phase: testPhase(),
       bait: player.pos.toArray().map((v) => +v.toFixed(2)),
       camera: camera.position.toArray().map((v) => +v.toFixed(2)),
+      cameraLook: { yaw: +testCamYaw.toFixed(3), pitch: +testCamPitch.toFixed(3), locked },
       roof: testRoof ? [+testRoof.x.toFixed(1), +testRoof.y.toFixed(2), +testRoof.z.toFixed(1)] : null,
       roofZombies: st.roofZ, ladderHordes: st.ladderHordes,
       stacked: st.base, climbing: st.climbers, totalClimbs: st.totalClimbs,
