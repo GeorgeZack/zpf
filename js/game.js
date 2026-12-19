@@ -497,9 +497,42 @@ const TEST_BAIT_LIFETIME = 90;   // bait disappears after 90 s
 const TEST_HOLD = 8;             // linger at the map centre before circling
 const TEST_CIRCLE_RADIUS = 12;
 const TEST_CIRCLE_PERIOD = 72;   // seconds per wide circle
+const TEST_CIRCLE_SECONDS = 30;  // after 30 s of circling the bait leaps onto a roof
+const TEST_ROOF_AFTER = TEST_HOLD + TEST_CIRCLE_SECONDS;
+const TEST_ROOF_JUMP_DUR = 1.15; // leap arc from the circle onto the roof
 let testBaitActive = false;
 let testTime = 0;
 let testHudTimer = 0;
+let testRoof = null;             // { x, z, y, wallH, profile } selected near the circler
+let testJumpStart = null;
+function testCirclePoint(t) {
+  const ang = t * (Math.PI * 2 / TEST_CIRCLE_PERIOD);
+  const ramp = Math.min(1, t / 10);
+  const r = TEST_CIRCLE_RADIUS * (ramp * ramp * (3 - 2 * ramp));
+  return { x: TEST_CENTER.x + Math.cos(ang) * r, z: TEST_CENTER.z + Math.sin(ang) * r, ang };
+}
+function findTestRoofTarget() {
+  // Pick a low solid house near the point where the 30 s circle ends, so the
+  // bait's leap to the roof is short and the horde can quickly test climbing.
+  const end = testCirclePoint(TEST_CIRCLE_SECONDS);
+  let best = null, bestScore = Infinity;
+  for (const pr of world.buildingProfiles) {
+    if (pr.hollow) continue;
+    if (pr.wallH < 2.4 || pr.wallH > 4.3) continue;
+    if (pr.w < 6 || pr.d < 4.5) continue;
+    const d = Math.hypot(pr.x - end.x, pr.z - end.z);
+    const score = d + pr.wallH * 1.5;
+    if (score < bestScore) {
+      bestScore = score;
+      const g = groundHeightAt(pr.x, pr.z, 1000);
+      const roofY = Number.isFinite(g) ? Math.max(g, pr.wallH + pr.roofH * 0.8) : pr.wallH + pr.roofH;
+      best = { x: pr.x, z: pr.z, y: roofY, wallH: pr.wallH, profile: pr };
+    }
+  }
+  if (best) return best;
+  const y = groundHeightAt(-28, 15, 1000);
+  return { x: -28, z: 15, y: Number.isFinite(y) ? y : 5.0, wallH: 3.5, profile: null };
+}
 function applyTestCamera() {
   camera.up.set(0, 0, -1);
   camera.position.set(TEST_CENTER.x, TEST_CAM_HEIGHT, TEST_CENTER.z);
@@ -507,6 +540,36 @@ function applyTestCamera() {
   camera.fov = TEST_CAM_FOV;
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
+}
+function testPhase() {
+  if (!TEST_MODE) return 'normal';
+  if (testTime >= TEST_BAIT_LIFETIME) return 'observe';
+  if (testTime >= TEST_ROOF_AFTER + TEST_ROOF_JUMP_DUR) return 'roof';
+  if (testTime >= TEST_ROOF_AFTER) return 'jump';
+  if (testTime >= TEST_HOLD) return 'circle';
+  return 'hold';
+}
+function testRoofStats() {
+  let roofZ = 0, base = 0, climbers = 0, ladderHordes = 0, totalClimbs = 0, roofCap = 0;
+  const wallH = testRoof ? testRoof.wallH : 0;
+  for (const z of zombies) {
+    if (z.dead || z.ladderRole === 'base' || z.ladderRole === 'climb') continue;
+    if (testRoof && z.y > wallH - 0.55) roofZ++;
+  }
+  for (const h of hordes) {
+    const ly = h.ladder;
+    if (!ly) continue;
+    ladderHordes++;
+    totalClimbs += ly.totalClimbs || 0;
+    roofCap += ly.roofCap || 0;
+    for (const slot of ly.baseSlots) if (slot) base++;
+    for (const pk of h.packs) {
+      for (const z of pk.zombies) {
+        if (z && !z.dead && z.ladderRole === 'climb' && z.ladderH === ly) climbers++;
+      }
+    }
+  }
+  return { roofZ, base, climbers, ladderHordes, totalClimbs, roofCap };
 }
 function updateTestHud() {
   if (!testHud || !TEST_MODE) return;
@@ -517,7 +580,11 @@ function updateTestHud() {
   const left = Math.max(0, TEST_BAIT_LIFETIME - testTime);
   const mm = Math.floor(left / 60), ss = String(Math.floor(left % 60)).padStart(2, '0');
   const status = testBaitActive ? `BAIT ACTIVE · disappears in ${mm}:${ss}` : 'BAIT GONE · observing dispersal';
-  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${activeHordes} horde(s) · ${activePacks} pack(s) · ${loners} loner(s)\nTop-down camera · F1 stats`;
+  const st = testRoofStats();
+  const ladderTxt = st.base || st.climbers
+    ? `ladder ${st.base} stacked · ${st.climbers} climbing`
+    : (st.ladderHordes ? 'ladder forming' : 'no ladder');
+  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${activeHordes} horde(s) · ${activePacks} pack(s) · ${loners} loner(s)\n${testPhase().toUpperCase()} · ${st.roofZ} on roof · ${ladderTxt}\nTop-down camera · F1 stats`;
 }
 function setupTestMode() {
   document.body.classList.add('test-mode');
@@ -525,10 +592,12 @@ function setupTestMode() {
   mode = 'playing';
   minimapOn = false;
   testBaitActive = true; testTime = 0; testHudTimer = 0;
+  testJumpStart = null;
   player.pos.set(TEST_CENTER.x, 0, TEST_CENTER.z);
   player.vel.set(0, 0, 0); player.yaw = 0; player.pitch = 0;
   fistL.group.visible = false; fistR.group.visible = false; footGroup.visible = false;
   removeZombieSprites();
+  testRoof = findTestRoofTarget();
   // A pre-formed natural horde (not a debug horde) so it naturally splits and
   // dissolves after the bait vanishes.
   triggerDebugSwarm(1000, { debug: false, natural: true });
@@ -548,15 +617,30 @@ function updateTestMode(dt) {
       for (const h of hordes) { h.sawPlayer = false; }
     } else {
       const t = Math.max(0, testTime - TEST_HOLD);
-      const ang = t * (Math.PI * 2 / TEST_CIRCLE_PERIOD);
-      const ramp = Math.min(1, t / 10);
-      const r = TEST_CIRCLE_RADIUS * (ramp * ramp * (3 - 2 * ramp));
-      player.pos.set(
-        TEST_CENTER.x + Math.cos(ang) * r,
-        0,
-        TEST_CENTER.z + Math.sin(ang) * r,
-      );
-      player.yaw = Math.PI - ang;
+      if (t < TEST_CIRCLE_SECONDS) {
+        const cp = testCirclePoint(t);
+        player.pos.set(cp.x, 0, cp.z);
+        player.yaw = Math.PI - cp.ang;
+      } else {
+        // After 30 s of circling, leap from the circle up onto a nearby roof.
+        const target = testRoof;
+        const end = testCirclePoint(TEST_CIRCLE_SECONDS);
+        const jt = t - TEST_CIRCLE_SECONDS;
+        const p = Math.min(1, jt / TEST_ROOF_JUMP_DUR);
+        const sm = p * p * (3 - 2 * p);
+        if (p < 1) {
+          player.pos.set(
+            end.x + (target.x - end.x) * sm,
+            target.y * sm + Math.sin(Math.PI * p) * 3.2,
+            end.z + (target.z - end.z) * sm,
+          );
+          player.yaw = Math.atan2(-(target.x - end.x), -(target.z - end.z));
+        } else {
+          player.pos.set(target.x, target.y, target.z);
+          const yawToCenter = Math.atan2(-(TEST_CENTER.x - target.x), -(TEST_CENTER.z - target.z));
+          player.yaw = yawToCenter;
+        }
+      }
     }
   }
   testHudTimer -= dt;
@@ -696,7 +780,7 @@ function navCellIndex(g, x, z) {
   return iz * g.cols + ix;
 }
 
-function collideMove(pos, radius, dx, dz, feetY = null) {
+function collideMove(pos, radius, dx, dz, feetY = null, stepUp = 0.55) {
   if (dx === 0 && dz === 0) return;
   pos.x += dx; pos.z += dz;
   const g = ensureNavGrid();
@@ -707,12 +791,12 @@ function collideMove(pos, radius, dx, dz, feetY = null) {
       for (const c of rects) {
         if (feetY !== null) {
           // Vertical-aware zombie collision: can climb shallow steps/floors,
-          // passes under overhead ceilings/lintels, and ignores geometry
-          // entirely below or above its current level.
+          // vault low props (stepUp), passes under overhead ceilings/lintels,
+          // and ignores geometry entirely below or above its current level.
           const cmin = c.minY ?? 0;
           const ctop = Number.isFinite(c.topY) ? c.topY : Infinity;
           if (feetY + 1.62 <= cmin + 0.02) continue;
-          if (feetY + 0.55 >= ctop) continue;
+          if (feetY + stepUp >= ctop) continue;
         } else if ((c.minY || 0) > 1.5) continue;
         if (pos.x < c.minX - radius || pos.x > c.maxX + radius || pos.z < c.minZ - radius || pos.z > c.maxZ + radius) continue;
         const push = colliderCirclePush(c, pos.x, pos.z, radius);
@@ -724,7 +808,7 @@ function collideMove(pos, radius, dx, dz, feetY = null) {
   const circs = ci2 >= 0 ? g.circleCells[ci2] : circles;
   if (circs) {
     for (const c of circs) {
-      if (feetY !== null && Number.isFinite(c.topY) && c.topY <= feetY + 0.55) continue;
+      if (feetY !== null && Number.isFinite(c.topY) && c.topY <= feetY + stepUp) continue;
       const ddx = pos.x - c.x, ddz = pos.z - c.z;
       const rr = radius + c.r;
       const d2 = ddx * ddx + ddz * ddz;
@@ -1727,6 +1811,18 @@ const ZOMBIE_SEP_DIST = 1.60;   // preferred center-to-center spacing (wide bodi
 const ZOMBIE_SEP_CELL = 2.0;    // spatial-hash cell for O(N) separation queries
 const ZOMBIE_SEP_MAX = 1.8;     // clamp summed separation displacement
 const ZOMBIE_SEP_FORCE = 1.9;
+const ZOMBIE_CLIMB_STEP = 1.15; // max prop height a zombie can climb/vault over
+// Horde ant-ladder: enough packs stack on each other against a roof edge so
+// the rest can crawl over them onto the roof.
+const HORDE_LADDER_MIN_ALIVE = 18; // at least 3 full packs' worth of zombies
+const LADDER_STACK_STEP = 0.95;    // vertical body spacing of the stack
+const LADDER_BASE_MIN = 2;
+const LADDER_BASE_MAX = 4;
+const LADDER_MAX_CLIMBERS = 2;     // concurrent climbers crawling over the stack
+const LADDER_LAUNCH_DIST = 2.8;    // climber must be this close to the ladder foot
+const LADDER_ROOF_CAP_MIN = 8;
+const LADDER_ROOF_CAP_MAX = 24;
+const LADDER_CLIMB_DUR = 1.35;
 // Aggro lock: once a swarm has engaged, it only gives up when the player has
 // genuinely escaped (far away or high out of vertical reach) for a sustained
 // period — never just because a stationary player is briefly out of sight.
@@ -1985,7 +2081,7 @@ function rebuildSepGrid() {
   }
   for (let i = 0; i < zombies.length; i++) {
     const z = zombies[i];
-    if (z.dead) continue;
+    if (z.dead || z.ladderRole) continue; // ladder stack/climbers are scripted
     let cx = Math.floor((z.x - b.minX) / ZOMBIE_SEP_CELL);
     let cz = Math.floor((z.z - b.minZ) / ZOMBIE_SEP_CELL);
     if (cx < 0) cx = 0; else if (cx >= cols) cx = cols - 1;
@@ -2056,6 +2152,10 @@ function createZombie(x, z, hpVal = 100, pack = null) {
     attackTimer: 0, attackCd: 0.7 + rand() * 1.0, attackHitDone: true,
     painT: 0, flashT: 0, groanT: 2 + rand() * 6,
     dead: false, deathT: 0, matKey: '',
+    // Ant-ladder roles: 'base' (stacked against the wall) or 'climb' (crawling
+    // over the stack onto the roof).
+    ladderRole: null, ladderSlot: -1, ladderH: null, ladderT: 0, ladderDur: 1.2,
+    ladderSX: 0, ladderSY: 0, ladderSZ: 0, climbCd: 0,
     pack,
   };
   const wa = rand() * Math.PI * 2;
@@ -2136,9 +2236,252 @@ function createHorde(opts = {}) {
       { x: player.pos.x, y: 0, z: player.pos.z, t: 0 },
       { x: player.pos.x, y: 0, z: player.pos.z, t: 0 },
     ],
+    ladder: null,
+    ladderCheckT: 0,
   };
   hordes.push(h);
   return h;
+}
+
+// Roof surface height for a building profile at world (x,z), or -Infinity
+// outside its roof footprint (including the eave overhang).
+function roofSurfaceYAt(pr, x, z) {
+  const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
+  const { lx, lz } = roofLocalPoint(pr, x, z);
+  if (Math.abs(lx) > hw + 1e-4 || Math.abs(lz) > hd + 1e-4) return -Infinity;
+  return pr.wallH + pr.roofH * Math.max(0, 1 - Math.abs(lz) / hd);
+}
+
+function findRoofProfileAt(x, z, y) {
+  const nav = ensureNavGrid();
+  const ci = navCellIndex(nav, x, z);
+  const list = ci >= 0 ? nav.profileCells[ci] : world.buildingProfiles;
+  if (!list) return null;
+  let best = null, bestD = Infinity;
+  for (const pr of list) {
+    const ry = roofSurfaceYAt(pr, x, z);
+    if (!Number.isFinite(ry)) continue;
+    // The target must be on (or just above) this roof, not standing on the
+    // ground beside the wall.
+    if (y < pr.wallH - 0.55 || y > ry + 2.4) continue;
+    const d = Math.abs(y - ry);
+    if (d < bestD) { bestD = d; best = pr; }
+  }
+  return best;
+}
+
+// Choose the most convenient wall side for an ant-ladder stack: close to the
+// horde, with an unobstructed ladder foot and a landing spot just inside the
+// eave. Eave sides (+/- local Z) are preferred because their roof is lower.
+function pickLadderSpot(pr, hx, hz) {
+  const hw = pr.w / 2, hd = pr.d / 2;
+  const off = ZOMBIE_COLLIDE_R + 0.12; // ladder foot clear of the wall face
+  const inset = 0.95;                  // roof landing spot inside the wall
+  const loc = roofLocalPoint(pr, hx, hz);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const alongZ = clamp(loc.lz, -hd + 1.0, hd - 1.0);
+  const alongX = clamp(loc.lx, -hw + 1.0, hw - 1.0);
+  const zSamples = [alongZ, 0, clamp(-hd * 0.45, -hd + 1, hd - 1), clamp(hd * 0.45, -hd + 1, hd - 1)];
+  const xSamples = [alongX, 0, clamp(-hw * 0.45, -hw + 1, hw - 1), clamp(hw * 0.45, -hw + 1, hw - 1)];
+  const defs = [];
+  for (const s of [1, -1]) for (const ax of zSamples) defs.push({ sideZ: true, sign: s, lx: ax, lz: s * (hd + off) });
+  for (const s of [1, -1]) for (const az of xSamples) defs.push({ sideZ: false, sign: s, lx: s * (hw + off), lz: az });
+  let best = null, bestScore = Infinity;
+  for (const d of defs) {
+    const a = roofWorldPoint(pr, d.lx, d.lz);
+    if (!pointFree(a.x, a.z, ZOMBIE_COLLIDE_R * 0.85)) continue; // blocked by another prop/building
+    const dx = pr.x - a.x, dz = pr.z - a.z;
+    const dl = Math.hypot(dx, dz) || 1;
+    const inwardX = dx / dl, inwardZ = dz / dl;
+    let landLx = d.lx, landLz = d.lz;
+    if (d.sideZ) {
+      landLx = clamp(d.lx, -hw + 0.7, hw - 0.7);
+      landLz = d.lz - d.sign * (off + inset);
+    } else {
+      landLx = d.lx - d.sign * (off + inset);
+      landLz = clamp(d.lz, -hd + 0.7, hd - 0.7);
+    }
+    const land = roofWorldPoint(pr, landLx, landLz);
+    const landY = roofSurfaceYAt(pr, land.x, land.z);
+    if (!Number.isFinite(landY)) continue;
+    const g = groundHeightAt(a.x, a.z, 1.1);
+    const baseY = Number.isFinite(g) ? g : 0;
+    const dist = Math.hypot(a.x - hx, a.z - hz);
+    const score = dist + (d.sideZ ? 0 : 2.25) + Math.max(0, landY - baseY - pr.wallH) * 0.4;
+    if (score < bestScore) {
+      bestScore = score;
+      best = {
+        anchorX: a.x, anchorZ: a.z, baseY,
+        landX: land.x, landZ: land.z, landY,
+        inwardX, inwardZ, eaveSide: d.sideZ,
+      };
+    }
+  }
+  if (best) {
+    // The climbing column hugs the wall face after approaching the stack foot.
+    best.climbX = best.anchorX + best.inwardX * 0.42;
+    best.climbZ = best.anchorZ + best.inwardZ * 0.42;
+  }
+  return best;
+}
+
+function releaseLadderRole(z, dropToGround = false) {
+  const wasBase = z.ladderRole === 'base';
+  const ly = z.ladderH;
+  z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
+  z.climbCd = Math.max(z.climbCd || 0, 0.8);
+  if (dropToGround && wasBase && !z.dead && ly) {
+    const g = groundHeightAt(z.x, z.z, ly.baseY + 0.55);
+    if (Number.isFinite(g)) z.y = g;
+  }
+}
+
+function clearHordeLadder(h) {
+  const ly = h && h.ladder;
+  if (!ly) return;
+  for (const z of zombies) {
+    if (!z || z.ladderH !== ly) continue;
+    releaseLadderRole(z, true);
+  }
+  h.ladder = null;
+  h.ladderCheckT = 0.35;
+}
+
+function updateHordeLadders(dt) {
+  for (const h of hordes) {
+    let ly = h.ladder;
+    if (ly) {
+      const alive = hordeAliveCount(h);
+      const tx = h.sawPlayer ? player.pos.x : h.lastSeenX;
+      const tz = h.sawPlayer ? player.pos.z : h.lastSeenZ;
+      const ty = h.sawPlayer ? player.pos.y : h.lastSeenY;
+      const pr = ly.profile;
+      const roofY = roofSurfaceYAt(pr, tx, tz);
+      const targetValid = alive > 0 && h.packs.length > 0
+        && (h.mode === 'hunting' || h.mode === 'searching')
+        && Number.isFinite(roofY)
+        && ty > ly.baseY + pr.wallH - 0.85
+        && ty <= Math.max(roofY, pr.wallH) + 2.5;
+      if (!targetValid) {
+        clearHordeLadder(h);
+        ly = null;
+      } else {
+        updateFlowCarrier(ly.flow, ly.anchorX, ly.anchorZ, ly.baseY, dt);
+        ly.launchT = Math.max(0, (ly.launchT || 0) - dt);
+        ly.tickT = (ly.tickT || 0) - dt;
+        if (ly.tickT <= 0) {
+          ly.tickT = 0.2;
+          // Drop dead/detached base zombies out of the stack.
+          for (let i = 0; i < ly.baseSlots.length; i++) {
+            const slot = ly.baseSlots[i];
+            if (!slot) continue;
+            const bz = slot.zombie;
+            if (!bz || bz.dead || !bz.pack || bz.pack.horde !== h
+              || bz.ladderRole !== 'base' || bz.ladderSlot !== i || bz.ladderH !== ly) {
+              if (bz && bz.ladderH === ly) releaseLadderRole(bz, true);
+              ly.baseSlots[i] = null;
+            }
+          }
+          let activeClimbers = 0, onRoofCount = 0;
+          for (const pk of h.packs) {
+            for (const z of pk.zombies) {
+              if (!z || z.dead) continue;
+              if (z.ladderRole === 'climb') {
+                if (z.ladderH !== ly) releaseLadderRole(z, false);
+                else activeClimbers++;
+                continue;
+              }
+              if (z.ladderRole === 'base') {
+                if (z.ladderH !== ly) releaseLadderRole(z, false);
+                continue;
+              }
+              if (z.y > ly.baseY + pr.wallH - 0.62) onRoofCount++;
+            }
+          }
+          ly.activeClimbers = activeClimbers;
+          ly.onRoofCount = onRoofCount;
+          // Fill any missing base stack positions with the closest ground members.
+          for (let si = 0; si < ly.baseSlots.length; si++) {
+            if (ly.baseSlots[si]) continue;
+            let bestZ = null, bestD2 = Infinity;
+            for (const pk of h.packs) {
+              for (const z of pk.zombies) {
+                if (!z || z.dead || z.ladderRole) continue;
+                if (z.y > ly.baseY + 1.35) continue;
+                const dx = z.x - ly.anchorX, dz = z.z - ly.anchorZ;
+                const d2 = dx * dx + dz * dz;
+                if (d2 < bestD2) { bestD2 = d2; bestZ = z; }
+              }
+            }
+            if (!bestZ) break;
+            const lean = 0.16 * si;
+            const sx = ly.anchorX + ly.inwardX * lean;
+            const sz = ly.anchorZ + ly.inwardZ * lean;
+            const sy = ly.baseY + si * LADDER_STACK_STEP;
+            const face = Math.atan2(ly.inwardX, ly.inwardZ);
+            bestZ.ladderRole = 'base'; bestZ.ladderSlot = si; bestZ.ladderH = ly;
+            bestZ.vx = 0; bestZ.vz = 0; bestZ.kvx = 0; bestZ.kvz = 0;
+            bestZ.steerX = 0; bestZ.steerZ = 0;
+            bestZ.attackTimer = 0; bestZ.attackHitDone = true; bestZ.painT = 0;
+            ly.baseSlots[si] = { zombie: bestZ, x: sx, y: sy, z: sz, face };
+          }
+          // Launch the next climber at the foot of the stack, up to a roof cap.
+          const baseFilled = ly.baseSlots.reduce((n, s) => n + (s ? 1 : 0), 0);
+          if (baseFilled >= LADDER_BASE_MIN
+            && activeClimbers < LADDER_MAX_CLIMBERS
+            && onRoofCount < ly.roofCap
+            && ly.launchT <= 0) {
+            let cand = null, bestD2 = LADDER_LAUNCH_DIST * LADDER_LAUNCH_DIST;
+            for (const pk of h.packs) {
+              for (const z of pk.zombies) {
+                if (!z || z.dead || z.ladderRole || (z.climbCd || 0) > 0) continue;
+                if (z.y > ly.baseY + 1.35) continue;
+                const dx = z.x - ly.anchorX, dz = z.z - ly.anchorZ;
+                const d2 = dx * dx + dz * dz;
+                if (d2 < bestD2) { bestD2 = d2; cand = z; }
+              }
+            }
+            if (cand) {
+              cand.ladderRole = 'climb'; cand.ladderSlot = -1; cand.ladderH = ly;
+              cand.ladderT = 0; cand.ladderDur = LADDER_CLIMB_DUR * (0.86 + rand() * 0.28);
+              cand.ladderSX = cand.x; cand.ladderSY = cand.y; cand.ladderSZ = cand.z;
+              cand.vx = 0; cand.vz = 0; cand.kvx = 0; cand.kvz = 0;
+              cand.steerX = 0; cand.steerZ = 0;
+              cand.attackTimer = 0; cand.attackHitDone = true; cand.painT = 0;
+              ly.launchT = 0.46 + rand() * 0.24;
+              ly.totalClimbs = (ly.totalClimbs || 0) + 1;
+            }
+          }
+        }
+      }
+    }
+    if (!h.ladder) {
+      h.ladderCheckT = Math.max(0, (h.ladderCheckT || 0) - dt);
+      if (h.ladderCheckT > 0) continue;
+      h.ladderCheckT = 0.25;
+      const alive = hordeAliveCount(h);
+      if ((h.mode !== 'hunting' && h.mode !== 'searching')
+        || h.packs.length < HORDE_MIN_PACKS || alive < HORDE_LADDER_MIN_ALIVE) continue;
+      const txT = h.sawPlayer ? player.pos.x : h.lastSeenX;
+      const tzT = h.sawPlayer ? player.pos.z : h.lastSeenZ;
+      const ty = h.sawPlayer ? player.pos.y : h.lastSeenY;
+      if (!(ty > 1.8)) continue;
+      const pr = findRoofProfileAt(txT, tzT, ty);
+      if (!pr) continue;
+      const spot = pickLadderSpot(pr, h.cx, h.cz);
+      if (!spot) continue;
+      const span = Math.max(2.0, spot.landY - spot.baseY);
+      const baseCount = Math.max(LADDER_BASE_MIN, Math.min(LADDER_BASE_MAX, Math.ceil(span / LADDER_STACK_STEP) - 1));
+      const roofArea = Math.max(1, pr.w * pr.d);
+      const roofCap = Math.max(LADDER_ROOF_CAP_MIN, Math.min(LADDER_ROOF_CAP_MAX, Math.floor(roofArea / 3)));
+      h.ladder = {
+        profile: pr, ...spot, baseCount, baseSlots: new Array(baseCount).fill(null),
+        flow: createFlowCarrier(), launchT: 0, tickT: 0, totalClimbs: 0, roofCap,
+        activeClimbers: 0, onRoofCount: 0,
+      };
+      updateFlowCarrier(h.ladder.flow, h.ladder.anchorX, h.ladder.anchorZ, h.ladder.baseY, 0);
+    }
+  }
 }
 
 function scatterZombieIdle(z) {
@@ -2296,10 +2639,15 @@ function buildFlowGrid() {
     if (c.navFloor || c.navCeil) continue;
     if (Number.isFinite(c.topY) && c.topY < -0.35) continue; // underground-only geometry
     if ((c.minY ?? 0) > 1.7) continue; // overhead lintels/beams above head height
+    // Low props (barrels, crates, carts, fences, tables...) are vaulted by
+    // zombies instead of being treated as impassable walls in the flow grid.
+    const cmin = c.minY ?? 0;
+    if (Number.isFinite(c.topY) && cmin >= -0.35 && c.topY - Math.max(0, cmin) <= ZOMBIE_CLIMB_STEP + 0.04) continue;
     markCollider(c, 0);
   }
   for (const c of circles) {
     if (Number.isFinite(c.topY) && c.topY < -0.35) continue;
+    if (Number.isFinite(c.topY) && c.topY <= ZOMBIE_CLIMB_STEP + 0.04) continue; // low vaultable prop
     markCircle(c, 0);
   }
   // ---- underground layer: only inside tunnel terrain openings
@@ -2316,10 +2664,12 @@ function buildFlowGrid() {
     const thick = Number.isFinite(c.topY) ? c.topY - (c.minY || 0) : Infinity;
     if (thick < 0.7 || ((c.minY || 0) > 0.8 && thick < 1.4)) continue;
     if ((c.minY ?? 0) >= -0.5) continue; // surface building/prop above tunnel
+    if (Number.isFinite(c.topY) && c.topY <= -2.15) continue; // low tunnel-interior prop
     markCollider(c, 1);
   }
   for (const c of circles) {
     if (!(Number.isFinite(c.topY) && c.topY < -0.5)) continue;
+    if (c.topY <= -2.15) continue; // low tunnel-interior prop
     markCircle(c, 1);
   }
   // Vertical layer transitions on tunnel slope ramps (both layers open).
@@ -3216,6 +3566,7 @@ function shedOneFromPack(pk) {
   if (!farZ) return null;
   const idx = pk.zombies.indexOf(farZ);
   if (idx >= 0) pk.zombies.splice(idx, 1);
+  if (farZ.ladderRole) releaseLadderRole(farZ, true);
   farZ.pack = null;
   farZ.shedPackId = pk.id;
   farZ.shedCooldown = PACK_REJOIN_COOLDOWN;
@@ -3236,10 +3587,12 @@ function shedOneFromPack(pk) {
 function dissolvePack(pk) {
   if (pk.horde) {
     const h = pk.horde;
+    clearHordeLadder(h);
     const idx = h.packs.indexOf(pk);
     if (idx >= 0) h.packs.splice(idx, 1);
     pk.horde = null;
   }
+  for (const z of pk.zombies) if (z.ladderRole) releaseLadderRole(z, true);
   for (const z of pk.zombies) {
     if (z.pack === pk) z.pack = null;
     if (!z.dead) {
@@ -3264,6 +3617,7 @@ function setPackPointGoal(pk, cx, cz, angle, dist, y) {
 }
 
 function dissolveHorde(h) {
+  clearHordeLadder(h);
   updateHordeCentroid(h);
   const baseA = rand() * Math.PI * 2;
   const count = Math.max(1, h.packs.length);
@@ -3304,6 +3658,8 @@ function addPackToHorde(h, pk) {
 
 function mergeHordes(base, other) {
   if (!base || !other || base === other) return;
+  clearHordeLadder(base);
+  clearHordeLadder(other);
   base.debug = base.debug || other.debug;
   base.natural = base.natural && other.natural;
   base.alertT = Math.max(base.alertT, other.alertT);
@@ -4340,12 +4696,17 @@ function updateZombieSprite(z, anim, frame, dt, realSpeed) {
 
 function updateZombie(z, dt, idx = -1) {
   if (z.dead) {
+    if (z.ladderRole) {
+      const g = groundHeightAt(z.x, z.z, (z.y || 0) + 0.95);
+      if (Number.isFinite(g) && g < z.y) z.y = g;
+      z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
+    }
     z.deathT += dt;
     const p = Math.min(1, z.deathT / 0.5);
     const slide = Math.exp(-4 * dt);
     z.kvx *= slide; z.kvz *= slide;
     const holder = { x: z.x, z: z.z };
-    collideMove(holder, ZOMBIE_CORPSE_R, z.kvx * dt, z.kvz * dt, z.y || 0);
+    collideMove(holder, ZOMBIE_CORPSE_R, z.kvx * dt, z.kvz * dt, z.y || 0, 0.35);
     z.x = holder.x; z.z = holder.z;
     z.renderFlash = false;
     if (z.deathT < 0.5) {
@@ -4376,10 +4737,79 @@ function updateZombie(z, dt, idx = -1) {
 
   const pk = z.pack;
   const h = pk ? pk.horde : null;
+  const ly = h && z.ladderH && h.ladder === z.ladderH ? h.ladder : null;
+  if (z.ladderRole && !ly) {
+    z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
+  }
+
+  // --- ant-ladder base stack: climb on each other against the wall ---
+  if (z.ladderRole === 'base' && ly) {
+    const slot = ly.baseSlots[z.ladderSlot];
+    if (slot && slot.zombie === z) {
+      z.flashT = Math.max(0, z.flashT - dt);
+      z.painT = 0;
+      const k = 1 - Math.exp(-12 * dt);
+      z.x += (slot.x - z.x) * k;
+      z.z += (slot.z - z.z) * k;
+      z.y += (slot.y - z.y) * k;
+      z.vx = 0; z.vz = 0; z.kvx = 0; z.kvz = 0; z.steerX = 0; z.steerZ = 0;
+      z.attackTimer = 0; z.attackHitDone = true;
+      z.face += angleDiff(slot.face, z.face) * Math.min(1, dt * 8);
+      z.animT += dt * 3.6;
+      updateZombieSprite(z, 'walk', Math.floor(z.animT) % 6, dt, 1.2);
+      return;
+    }
+    releaseLadderRole(z, false);
+  }
+
+  // --- ant-ladder climber: crawl up the stack and over the roof edge ---
+  if (z.ladderRole === 'climb' && ly) {
+    z.flashT = Math.max(0, z.flashT - dt);
+    z.painT = 0;
+    z.ladderT += dt;
+    const dur = Math.max(0.4, z.ladderDur || 1.2);
+    const p = Math.min(1, z.ladderT / dur);
+    const sm = (u) => u * u * (3 - 2 * u);
+    let px, py, pz;
+    if (p < 0.2) {
+      const q = sm(p / 0.2);
+      px = z.ladderSX + (ly.anchorX - z.ladderSX) * q;
+      py = z.ladderSY + (ly.baseY - z.ladderSY) * q;
+      pz = z.ladderSZ + (ly.anchorZ - z.ladderSZ) * q;
+    } else if (p < 0.74) {
+      const q = sm((p - 0.2) / 0.54);
+      const qa = Math.min(1, q * 2);
+      px = ly.anchorX + (ly.climbX - ly.anchorX) * qa;
+      pz = ly.anchorZ + (ly.climbZ - ly.anchorZ) * qa;
+      const topY = ly.landY + 0.28;
+      py = ly.baseY + (topY - ly.baseY) * q;
+    } else {
+      const q = sm((p - 0.74) / 0.26);
+      px = ly.climbX + (ly.landX - ly.climbX) * q;
+      pz = ly.climbZ + (ly.landZ - ly.climbZ) * q;
+      py = (ly.landY + 0.28) - 0.28 * q;
+    }
+    z.x = px; z.y = py; z.z = pz;
+    z.vx = 0; z.vz = 0; z.kvx = 0; z.kvz = 0; z.steerX = 0; z.steerZ = 0;
+    z.attackTimer = 0; z.attackHitDone = true;
+    const faceTarget = Math.atan2(ly.inwardX, ly.inwardZ);
+    z.face += angleDiff(faceTarget, z.face) * Math.min(1, dt * 10);
+    if (p < 1) {
+      z.state = 'aggressive';
+      z.animT += dt * 6.5;
+      updateZombieSprite(z, 'walk', Math.floor(z.animT) % 6, dt, 2.2);
+      return;
+    }
+    z.x = ly.landX; z.y = ly.landY; z.z = ly.landZ;
+    z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
+    z.climbCd = 1.2;
+  }
+
   z.flashT = Math.max(0, z.flashT - dt);
   z.painT = Math.max(0, z.painT - dt);
   z.attackCd = Math.max(0, z.attackCd - dt);
   z.alertT = Math.max(0, z.alertT - dt);
+  if (z.climbCd > 0) z.climbCd = Math.max(0, z.climbCd - dt);
   if (z.shedCooldown > 0) {
     z.shedCooldown = Math.max(0, z.shedCooldown - dt);
     if (z.shedCooldown === 0) z.shedPackId = 0;
@@ -4441,10 +4871,24 @@ function updateZombie(z, dt, idx = -1) {
   } else if (state === 'intrigued' || state === 'aggressive') {
     let tx, tz, carrier = null;
     if (h) {
-      const li = laneIndexForPack(pk);
-      const g = getHordeLaneGoal(h, li);
-      tx = g.x; tz = g.z;
-      carrier = h.lanes[li];
+      const ladder = h.ladder;
+      if (ladder) {
+        if (z.y > ladder.baseY + ladder.profile.wallH - 0.62) {
+          // Already on the roof: ignore the ground flow field and go straight
+          // for the prey (or its last seen spot on the roof).
+          tx = h.sawPlayer ? player.pos.x : h.lastSeenX;
+          tz = h.sawPlayer ? player.pos.z : h.lastSeenZ;
+          carrier = null;
+        } else {
+          // Ground members converge on the ant-ladder foot.
+          tx = ladder.anchorX; tz = ladder.anchorZ; carrier = ladder.flow;
+        }
+      } else {
+        const li = laneIndexForPack(pk);
+        const g = getHordeLaneGoal(h, li);
+        tx = g.x; tz = g.z;
+        carrier = h.lanes[li];
+      }
     } else if (state === 'aggressive') {
       if (pk) {
         carrier = pk;
@@ -4530,7 +4974,8 @@ function updateZombie(z, dt, idx = -1) {
         for (let j = sepHead[iz * sepCols + ix]; j !== -1; j = sepNext[j]) {
           if (j === idx) continue;
           const o = zombies[j];
-          if (!o || o.dead) continue;
+          if (!o || o.dead || o.ladderRole) continue;
+          if (Math.abs((o.y || 0) - (z.y || 0)) > 1.7) continue; // roof vs ground / stacked levels
           const ox = z.x - o.x, oz = z.z - o.z;
           const od2 = ox * ox + oz * oz;
           if (od2 > 0.0001 && od2 < sepR2) {
@@ -4560,19 +5005,26 @@ function updateZombie(z, dt, idx = -1) {
   z.kvx *= kk; z.kvz *= kk;
   const preX = z.x, preZ = z.z;
   const holder = { x: z.x, z: z.z };
-  collideMove(holder, ZOMBIE_COLLIDE_R, (z.vx + z.kvx) * dt, 0, z.y || 0);
-  collideMove(holder, ZOMBIE_COLLIDE_R, 0, (z.vz + z.kvz) * dt, z.y || 0);
+  collideMove(holder, ZOMBIE_COLLIDE_R, (z.vx + z.kvx) * dt, 0, z.y || 0, ZOMBIE_CLIMB_STEP);
+  collideMove(holder, ZOMBIE_COLLIDE_R, 0, (z.vz + z.kvz) * dt, z.y || 0, ZOMBIE_CLIMB_STEP);
   z.x = holder.x; z.z = holder.z;
   if (state === 'idle' && speed > 0.05 && !pk) {
     const moved = Math.hypot(z.x - preX, z.z - preZ);
     if (moved < speed * dt * 0.35) z.wanderT = 0; // lone wall/bounds: turn next frame
   }
 
-  // follow terrain / floor height (works on sculpted heightfields)
+  // follow terrain / floor height (works on sculpted heightfields). Rising
+  // onto a low prop is smoothed into a short climb/vault rather than a snap.
   const gy = groundHeightAt(z.x, z.z, (z.y ?? 0) + 0.95);
   if (Number.isFinite(gy)) {
-    if (Math.abs(gy - z.y) < 1.3) z.y = gy;
-    else if (gy < z.y) z.y += (gy - z.y) * Math.min(1, dt * 5);
+    const dy = gy - z.y;
+    if (dy > 0.04 && dy <= ZOMBIE_CLIMB_STEP + 0.4) {
+      z.y += Math.min(dy, 2.8 * dt);
+    } else if (Math.abs(dy) < 1.3) {
+      z.y = gy;
+    } else if (dy < 0) {
+      z.y += dy * Math.min(1, dt * 5);
+    }
   }
 
   // --- facing ---
@@ -5445,6 +5897,7 @@ function animate() {
     // Observation scene: camera is detached overhead; bait moves on its own.
     updateTestMode(dt);
     updatePacksAndHordes(dt);
+    updateHordeLadders(dt);
     updateSoloFlow(dt);
     rebuildSepGrid();
     for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
@@ -5455,6 +5908,7 @@ function animate() {
     updatePlayer(dt);
     updatePunch(dt);
     updatePacksAndHordes(dt);
+    updateHordeLadders(dt);
     updateSoloFlow(dt);
     rebuildSepGrid();
     for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
@@ -5532,10 +5986,15 @@ window.__zpf = {
     for (const z of zombies) if (!z.dead) { alive++; if (!z.pack) loners++; }
     for (const pk of packs) if (packAliveCount(pk) > 0) activePacks++;
     for (const h of hordes) if (hordeAliveCount(h) > 0) activeHordes++;
+    const st = testRoofStats();
     return {
       testMode: TEST_MODE, time: +testTime.toFixed(1), baitActive: testBaitActive,
+      phase: testPhase(),
       bait: player.pos.toArray().map((v) => +v.toFixed(2)),
       camera: camera.position.toArray().map((v) => +v.toFixed(2)),
+      roof: testRoof ? [+testRoof.x.toFixed(1), +testRoof.y.toFixed(2), +testRoof.z.toFixed(1)] : null,
+      roofZombies: st.roofZ, ladderHordes: st.ladderHordes,
+      stacked: st.base, climbing: st.climbers, totalClimbs: st.totalClimbs,
       alive, hordes: activeHordes, packs: activePacks, loners,
     };
   },
@@ -5561,7 +6020,34 @@ window.__zpf = {
     swellT: +h.swellT.toFixed(1), swellDuration: +h.swellDuration.toFixed(1),
     sawPlayer: h.sawPlayer, loseT: +h.loseT.toFixed(1),
     waypoint: h.waypoints[h.wpIdx] ? [+h.waypoints[h.wpIdx].x.toFixed(1), +h.waypoints[h.wpIdx].z.toFixed(1)] : null,
+    ladder: h.ladder ? {
+      foot: [+h.ladder.anchorX.toFixed(1), +h.ladder.anchorZ.toFixed(1)],
+      land: [+h.ladder.landX.toFixed(1), +h.ladder.landY.toFixed(2), +h.ladder.landZ.toFixed(1)],
+      baseCount: h.ladder.baseCount, baseFilled: h.ladder.baseSlots.reduce((n, s) => n + (s ? 1 : 0), 0),
+      climbers: h.ladder.activeClimbers, onRoof: h.ladder.onRoofCount,
+      roofCap: h.ladder.roofCap, totalClimbs: h.ladder.totalClimbs || 0,
+    } : null,
   })),
+  ladderInfo: () => hordes.map(h => {
+    const ly = h.ladder;
+    if (!ly) return { hordeId: h.id, ladder: null };
+    let base = 0, climbers = 0, roof = 0;
+    for (const pk of h.packs) {
+      for (const z of pk.zombies) {
+        if (!z || z.dead) continue;
+        if (z.ladderRole === 'base' && z.ladderH === ly) base++;
+        else if (z.ladderRole === 'climb' && z.ladderH === ly) climbers++;
+        else if (z.y > ly.baseY + ly.profile.wallH - 0.62) roof++;
+      }
+    }
+    return {
+      hordeId: h.id, mode: h.mode,
+      foot: [+ly.anchorX.toFixed(2), +ly.baseY.toFixed(2), +ly.anchorZ.toFixed(2)],
+      land: [+ly.landX.toFixed(2), +ly.landY.toFixed(2), +ly.landZ.toFixed(2)],
+      eaveSide: ly.eaveSide, baseCount: ly.baseCount, baseFilled: base,
+      climbers, roof, roofCap: ly.roofCap, totalClimbs: ly.totalClimbs || 0,
+    };
+  }),
   directorInfo: () => ({
     phase: director.phase, phaseT: +director.phaseT.toFixed(1),
     intensity: +director.intensity.toFixed(2),

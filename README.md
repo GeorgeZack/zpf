@@ -74,20 +74,28 @@ market-town map**, ignoring `?map=` and saved drafts):
 
 - Fixed **top-down camera 32 m above the map centre**, looking down
   (FOV 78) with the normal HUD hidden; a small top-left test status panel shows
-  the bait countdown, zombie/horde/loner counts. Press `F1` for the normal
-  debug stats overlay.
+  the bait countdown, zombie/horde/pack/loner counts, the current phase and
+  live roof-climb stats (`on roof`, stacked ladder zombies, active climbers).
+  Press `F1` for the normal debug stats overlay.
 - Spawns a **1,000-zombie natural horde** (not a debug horde) around the map; it
   converges on the centre.
 - A visible **bait avatar** (the normal player body rig, with **no camera
   attached**) holds at the centre for 8 s, then drifts around a wide **12 m
   circle** (~72 s per orbit) to attract the horde; the horde's flow field and
   steering are observable from above.
+- **After 30 s of circling** (at 38 s total) the bait **leaps up onto a nearby
+  low roof** (automatically chosen from the map's building profiles — in
+  market-town the house west of the square at `(-28, 5, 15)`) and stays there
+  until the bait disappears. The active horde travels to the wall, stacks a
+  zombie ant-ladder against it and sends climbers crawling over the stack onto
+  the roof to test the roof-climbing behaviour.
 - At **90 s** the bait disappears (rig hidden, removed from zombie
   senses/attacks). Hordes then search the last bait spot, lose interest after
   the search timeout, and go through the normal idle split/dissolve lifecycle
   until they are independent loners again.
-- Console helpers: `__zpf.testInfo()` and `__zpf.setTestTime(seconds)` for
-  scripting/skipping time in tests.
+- Console helpers: `__zpf.testInfo()` (includes phase/roof/ladder counts),
+  `__zpf.ladderInfo()` (active ladder anchors, stack/climber counts and totals)
+  and `__zpf.setTestTime(seconds)` for scripting/skipping time in tests.
 - Top-down camera is independent of the bait and stays fixed; the sun/shadow
   frustum also stays centred on the map.
 - The test camera renders zombies with the baked **top-down overhead sprite
@@ -261,7 +269,7 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   - `setDebugInfo(true)`, `toggleDebugInfo()`
   - `debugState()`, `physics()`, `catalog`, `instances`, `ropes`, `flags`
   - `setMode('playing')`, `groundHeightAt(x,z)`, `jump()`, `tryPunch()`, `tryKick()`
-  - `perf()`, `invincible()`, `stealth()`, `swarmInfo()`, `hordeCheck()`
+  - `perf()`, `invincible()`, `stealth()`, `swarmInfo()`, `hordeInfo()`, `packInfo()`, `ladderInfo()`, `hordeCheck()`
   - `flowGridInfo()`, `flowProbe(tx,tz,ty, x,z,y)` (layer/doorway path diagnostics)
   - `testInfo()`, `setTestTime(seconds)` (`?test=1` observation mode)
 
@@ -414,7 +422,22 @@ chimneys, torches, trees or scenery left in the test area.
   ceilings/lintels), so hordes can follow the player down tunnel portals,
   through flat galleries and into furnished interiors. Zombies have broader
   collision/separation radii and larger sprites, spreading out into an
-  imposing crowd instead of collapsing into one blob. **Instanced zombie
+  imposing crowd instead of collapsing into one blob. **Prop vaulting:**
+  low props up to ~1.15 m high (barrels, crates, sacks, hay bales, tables,
+  carts, troughs, fences, gravestones and similar clutter) are ignored as
+  walls by the surface flow grid; zombies step/collide onto their tops with a
+  smooth short climb and drop down the far side, while taller obstacles
+  (stalls, haystacks, walls, buildings) still block. **Horde ant-ladders:**
+  when an active horde with enough packs (≥3 packs / ≥18 zombies) is hunting
+  or searching prey that is up on a roof, it picks an unobstructed wall/eave
+  foot near the horde and stacks 2–4 base zombies vertically against the wall
+  like ants (leaning inward up to 0.95 m per body). The rest of the ground
+  horde flows to that foot; nearby zombies climb up the stack and crawl over
+  the roof edge (up to two concurrent climbers, with roof occupancy capped by
+  roof area at 8–24 so the roof doesn't overload), while roof zombies bypass
+  the ground flow field and steer directly for the prey/last-seen roof spot.
+  Ladders are released cleanly when the horde dissolves, merges, loses enough
+  members, or the target leaves the roof. **Instanced zombie
   rendering**: all live/dying zombies render in ONE camera-facing
   `InstancedMesh` sampling the single zombie atlas texture (per-instance UV
   cell + tint/flash), and all corpses render in a second `InstancedMesh` over a
