@@ -15,6 +15,7 @@ import { buildVillage } from './world.js';
 import {
   GROUND_TEXTURE_INFO, texturePreviewDataUrl, drawPaintDab,
 } from './ground-paint.js';
+import { prefabMeta, PREFAB_CATEGORY_META } from './prefab-manifest.js';
 
 // ---------------------------------------------------------------- utilities
 const $ = (id) => document.getElementById(id);
@@ -112,6 +113,15 @@ const brushGroup = new THREE.Group();
 brushGroup.name = 'BrushRing';
 brushGroup.visible = false;
 scene.add(brushGroup);
+const ghostRoot = new THREE.Group();
+ghostRoot.name = 'PlacementGhost';
+scene.add(ghostRoot);
+const drawRoot = new THREE.Group();
+drawRoot.name = 'DrawPreview';
+scene.add(drawRoot);
+const scatterRoot = new THREE.Group();
+scatterRoot.name = 'ScatterPreview';
+scene.add(scatterRoot);
 
 // ---------------------------------------------------------------- editor state
 let currentMapId = normalizeMapId(new URLSearchParams(location.search).get('map') || 'market-town');
@@ -163,6 +173,19 @@ let dragState = null;
 let paintState = null;
 let paletteDragActive = false;
 const TERRAIN_MIN = -8, TERRAIN_MAX = 30;
+
+// --- expanded map tools state
+let paletteCategoryFilter = 'all';
+let clipboard = null;
+let drawMode = 'wall';
+let drawState = null;
+let scatterPrefab = null;
+let scatterState = null;
+const scatterBrush = { size: 6, density: 0.45, randomRotation: true, randomScale: false };
+let ghost = null;
+let drawPreviewLine = null;
+let playWindow = null;
+const layerVisibility = { buildings: true, structures: true, tunnels: true, interior: true, props: true, traversal: true, pickups: true };
 
 // shared marker geometries / materials (owned by the editor)
 const markerGeos = {
@@ -291,25 +314,30 @@ function buildPalette() {
     items.className = 'palette-items';
     for (const leaf of sec.leaves) {
       total++;
+      const pmeta = prefabMeta(leaf.id);
       const card = document.createElement('div');
       card.className = 'prefab-card';
       card.draggable = true;
       card.dataset.prefab = leaf.id;
-      card.dataset.search = `${leaf.label} ${leaf.id}`.toLowerCase();
-      card.title = `${leaf.label}\n${leaf.id}\nDrag onto the map (double-click to place at view centre)`;
-      card.innerHTML = `<span class="glyph">${glyphForPrefab(leaf.id)}</span><span class="txt"><div class="label">${escapeHtml(leaf.label || leaf.id)}</div><div class="id">${escapeHtml(leaf.id)}</div></span>`;
+      card.dataset.category = sec.key;
+      card.dataset.search = `${leaf.label} ${leaf.id} ${pmeta.tags.join(' ')}`.toLowerCase();
+      card.title = `${leaf.label}\n${leaf.id}\nTags: ${pmeta.tags.join(', ')}\nDrag onto the map (double-click to place at view centre)`;
+      const thumbHtml = pmeta.thumbnail ? `<img class="thumb" src="${pmeta.thumbnail}" alt="">` : `<span class="glyph">${glyphForPrefab(leaf.id)}</span>`;
+      card.innerHTML = `${thumbHtml}<span class="txt"><div class="label">${escapeHtml(leaf.label || leaf.id)}</div><div class="id">${escapeHtml(leaf.id)}</div></span>`;
       card.addEventListener('dragstart', (e) => {
         e.dataTransfer.setData('text/plain', leaf.id);
         e.dataTransfer.effectAllowed = 'copy';
         card.classList.add('dragging');
         paletteDragActive = true;
         document.body.dataset.draggingPrefab = leaf.id;
+        ensureGhost(leaf.id);
       });
       card.addEventListener('dragend', () => {
         card.classList.remove('dragging');
         paletteDragActive = false;
         delete document.body.dataset.draggingPrefab;
         $('dropHint').classList.add('hidden');
+        hideGhost();
       });
       card.addEventListener('dblclick', () => addPrefabAt(leaf.id, panX, panZ));
       items.appendChild(card);
@@ -318,20 +346,43 @@ function buildPalette() {
     paletteEl.appendChild(details);
   }
   $('prefabCount').textContent = `${total} prefabs`;
+  buildPaletteFilters(sections);
   filterPalette();
+}
+
+function buildPaletteFilters(sections) {
+  const root = $('paletteFilters');
+  if (!root) return;
+  root.innerHTML = '';
+  const add = (key, label) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'palette-filter' + (paletteCategoryFilter === key ? ' active' : '');
+    b.textContent = label;
+    b.dataset.filter = key;
+    b.addEventListener('click', () => {
+      paletteCategoryFilter = key;
+      for (const el of root.querySelectorAll('.palette-filter')) el.classList.toggle('active', el.dataset.filter === key);
+      filterPalette();
+    });
+    root.appendChild(b);
+  };
+  add('all', 'All');
+  for (const sec of sections) add(sec.key, sec.label.split(' ')[0]);
 }
 
 function filterPalette() {
   const q = paletteSearch.value.trim().toLowerCase();
   for (const details of paletteEl.querySelectorAll('details')) {
     let visible = 0;
+    const catOk = paletteCategoryFilter === 'all' || details.dataset.section === paletteCategoryFilter;
     for (const card of details.querySelectorAll('.prefab-card')) {
-      const match = !q || card.dataset.search.includes(q);
+      const match = catOk && (!q || card.dataset.search.includes(q));
       card.style.display = match ? '' : 'none';
       if (match) visible++;
     }
     details.style.display = visible ? '' : 'none';
-    if (q && visible) details.open = true;
+    if ((q || paletteCategoryFilter !== 'all') && visible) details.open = true;
   }
 }
 
@@ -482,6 +533,7 @@ function rebuildWorld() {
   rebuildHerbMarkers();
   rebuildSpawnMarkers();
   buildGrid();
+  applyLayerVisibility();
   refreshSelectionOutline();
   if (interiorFocus) {
     const fo = map.objects[interiorFocus.idx];
@@ -491,6 +543,17 @@ function rebuildWorld() {
       updateInteriorFocusCutaway();
     }
   }
+}
+
+function applyLayerVisibility() {
+  if (!map) return;
+  map.objects.forEach((o, i) => {
+    const g = groupByIndex.get(i);
+    if (!g) return;
+    const cat = o.prefab.split('.')[0];
+    g.visible = layerVisibility[cat] !== false;
+  });
+  if (herbRoot) herbRoot.visible = layerVisibility.pickups !== false;
 }
 
 function selectedMarkerGroup() {
@@ -507,7 +570,7 @@ function refreshSelectionOutline() {
   clearChildren(selectionRoot);
   for (const idx of selection) {
     const g = groupByIndex.get(idx);
-    if (!g) continue;
+    if (!g || !isVisibleChain(g)) continue;
     if (interiorFocus && idx === interiorFocus.idx) continue; // cutaway shell: skip bulky roof AABB outline
     g.updateWorldMatrix(true, true);
     const box = new THREE.Box3().setFromObject(g);
@@ -706,6 +769,9 @@ function saveCurrent() {
     dirty = false;
     updateTopbar();
     refreshMapSelect();
+    if (playWindow && !playWindow.closed) {
+      try { playWindow.location.href = `./?map=${encodeURIComponent(currentMapId)}&draft=1&t=${Date.now()}`; } catch { /* ignore */ }
+    }
     showToast(`Saved draft: ${currentMapId}`);
     return true;
   } catch (err) {
@@ -768,8 +834,11 @@ function importText(text, filename) {
 
 function playMap() {
   if (!saveCurrent()) return;
-  const url = `./?map=${encodeURIComponent(currentMapId)}&draft=1`;
-  window.open(url, '_blank', 'noopener');
+  const url = `./?map=${encodeURIComponent(currentMapId)}&draft=1&t=${Date.now()}`;
+  if (playWindow && !playWindow.closed) {
+    try { playWindow.location.href = url; playWindow.focus(); return; } catch { /* reopen below */ }
+  }
+  playWindow = window.open(url, '_blank');
 }
 
 function newMap() {
@@ -1024,6 +1093,61 @@ function rotateSelection(direction) {
   pushHistory(direction > 0 ? 'Rotate left' : 'Rotate right');
 }
 
+function rotateSelectionAroundPivot(direction) {
+  if (selectedHandle || !selection.size) { showToast('Select objects to pivot-rotate', true); return; }
+  const items = [...selection].map((i) => ({ o: map.objects[i], c: objectCenter(map.objects[i]) })).filter((it) => it.o);
+  if (!items.length) return;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const it of items) {
+    minX = Math.min(minX, it.c.x); maxX = Math.max(maxX, it.c.x);
+    minZ = Math.min(minZ, it.c.z); maxZ = Math.max(maxZ, it.c.z);
+  }
+  const pivot = { x: (minX + maxX) / 2, z: (minZ + maxZ) / 2 };
+  const angle = direction * Math.PI / 2;
+  for (const it of items) {
+    const rule = rotationRule(it.o.prefab);
+    if (rule === 'fine') rotateObject(it.o, direction * 90);
+    else if (rule === 'free') rotateObject(it.o, direction * Math.max(1, Math.round(90 / Math.max(1, rotSnapDeg))));
+    else rotateObject(it.o, direction);
+    const nc = rotatePointAround(it.c.x, it.c.z, pivot.x, pivot.z, angle);
+    translateObject(it.o, nc.x - it.c.x, nc.z - it.c.z);
+  }
+  rebuildWorld();
+  refreshInspector();
+  pushHistory(direction > 0 ? 'Pivot rotate left' : 'Pivot rotate right');
+}
+
+function copySelection() {
+  if (!selection.size || selectedHandle) { showToast('Select objects to copy', true); return; }
+  const items = [...selection].map((i) => map.objects[i]).filter(Boolean);
+  if (!items.length) return;
+  const base = objectCenter(items[0]);
+  clipboard = items.map((o) => {
+    const c = objectCenter(o);
+    return { o: clone(o), dx: c.x - base.x, dz: c.z - base.z };
+  });
+  showToast(`Copied ${items.length} object${items.length === 1 ? '' : 's'}`);
+}
+
+function pasteClipboard() {
+  if (!clipboard || !clipboard.length) { showToast('Clipboard is empty', true); return; }
+  const target = clampToBounds(snapValue(pointerWorld.x), snapValue(pointerWorld.z));
+  const newSel = new Set();
+  for (const item of clipboard) {
+    const copy = clone(item.o);
+    const c = objectCenter(copy);
+    translateObject(copy, target.x + item.dx - c.x, target.z + item.dz - c.z);
+    map.objects.push(copy);
+    newSel.add(map.objects.length - 1);
+  }
+  selection = newSel;
+  selectedHandle = null;
+  rebuildWorld();
+  refreshInspector();
+  pushHistory('Paste');
+  showToast(`Pasted ${clipboard.length} object${clipboard.length === 1 ? '' : 's'}`);
+}
+
 function nudgeSelection(dx, dz) {
   if (selectedHandle?.kind === 'playerSpawn') {
     const b = map.bounds;
@@ -1065,6 +1189,77 @@ function fieldArray(label, prop, value) {
   return `<div class="field wide"><label>${escapeHtml(label)}</label><div class="range-pair">${[0, 1, 2].map((i) => `<input type="number" step="0.1" data-prop="${prop}" data-arr="${i}" data-type="number" value="${typeof arr[i] === 'number' ? round3(arr[i]) : ''}">`).join('')}</div></div>`;
 }
 
+// ---------------------------------------------------------------- snapshots & camera views
+function snapStorageKey() { return `zpf.editor.snaps.v1.${currentMapId}`; }
+function viewStorageKey() { return `zpf.editor.views.v1.${currentMapId}`; }
+function loadSnaps() {
+  try { const raw = localStorage.getItem(snapStorageKey()); const arr = raw ? JSON.parse(raw) : []; return Array.isArray(arr) ? arr : []; } catch { return []; }
+}
+function storeSnaps(list) {
+  try { localStorage.setItem(snapStorageKey(), JSON.stringify(list.slice(0, 12))); return true; }
+  catch (err) { showToast('Snapshot storage full: ' + err.message, true); return false; }
+}
+function saveSnapshotNamed(name) {
+  const list = loadSnaps();
+  const clean = (name || '').trim() || `Snapshot ${list.length + 1}`;
+  const out = clone(map);
+  delete out._baseRevision;
+  list.unshift({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: clean, time: Date.now(), map: out });
+  if (storeSnaps(list)) { showToast(`Saved snapshot: ${clean}`); refreshInspector(); }
+}
+function restoreSnapshot(id) {
+  const snap = loadSnaps().find((x) => x.id === id);
+  if (!snap) return;
+  if (!confirm(`Restore snapshot "${snap.name}"? Current unsaved changes will be replaced.`)) return;
+  map = ensureMapShape(clone(snap.map));
+  delete map._baseRevision;
+  selection.clear(); selectedHandle = null;
+  resetHistory();
+  rebuildWorld();
+  fitView();
+  refreshInspector();
+  markDirtyFromSnapshot();
+  updateTopbar();
+  updateStatus();
+  showToast(`Restored snapshot: ${snap.name}`);
+}
+function deleteSnapshot(id) {
+  const list = loadSnaps();
+  const next = list.filter((x) => x.id !== id);
+  storeSnaps(next);
+  refreshInspector();
+}
+function loadViews() {
+  try { const raw = localStorage.getItem(viewStorageKey()); const arr = raw ? JSON.parse(raw) : []; return Array.isArray(arr) ? arr : []; } catch { return []; }
+}
+function storeViews(list) {
+  try { localStorage.setItem(viewStorageKey(), JSON.stringify(list.slice(0, 12))); return true; } catch { return false; }
+}
+function saveCurrentView() {
+  const name = prompt('Camera view name:', `View ${loadViews().length + 1}`);
+  if (name == null) return;
+  const list = loadViews();
+  list.unshift({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: name.trim() || `View ${list.length + 1}`,
+    panX, panZ, camYaw, camPitch, camDist, camTargetY, topView,
+  });
+  if (storeViews(list)) { showToast('Saved camera view'); refreshInspector(); }
+}
+function restoreView(id) {
+  const v = loadViews().find((x) => x.id === id);
+  if (!v) return;
+  panX = v.panX; panZ = v.panZ; camYaw = v.camYaw; camPitch = v.camPitch;
+  camDist = v.camDist; camTargetY = v.camTargetY ?? 0; topView = !!v.topView;
+  const btn = $('viewBtn'); if (btn) btn.textContent = topView ? '3D' : 'Top';
+  updateCamera();
+  showToast(`Restored view: ${v.name}`);
+}
+function deleteView(id) {
+  storeViews(loadViews().filter((x) => x.id !== id));
+  refreshInspector();
+}
+
 function renderMapInspector() {
   const b = map.bounds;
   const sp = map.playerSpawn;
@@ -1072,6 +1267,9 @@ function renderMapInspector() {
   const dabs = strokes.reduce((n, s) => n + (s.dabs?.length || 0), 0);
   const hasDraft = !!loadDraftMap(currentMapId);
   const builtin = resolveBuiltinMapId(currentMapId);
+  const snaps = loadSnaps();
+  const views = loadViews();
+  const layerKeys = ['buildings', 'structures', 'tunnels', 'interior', 'props', 'traversal', 'pickups'];
   inspectorEl.innerHTML = `
     <div class="insp-section">
       <div class="insp-pill">Map</div>
@@ -1106,10 +1304,34 @@ function renderMapInspector() {
       </div>
     </div>
     <div class="insp-section">
+      <div class="insp-section-title">Layers (viewport visibility)</div>
+      <div class="layer-grid">
+        ${layerKeys.map((k) => `<label class="toggle"><input type="checkbox" data-layer="${k}" ${layerVisibility[k] !== false ? 'checked' : ''}><span>${escapeHtml(PREFAB_CATEGORY_META[k]?.label || k)}</span></label>`).join('')}
+      </div>
+      <div class="field-note">Hidden layers stay in the saved map; use this to declutter while authoring.</div>
+    </div>
+    <div class="insp-section">
       <div class="insp-section-title">Ground paint</div>
-      <div class="field-note" style="margin-top:0;margin-bottom:8px">Use the Paint tool (<kbd>P</kbd>) to brush cobble, dirt, grass, mud, ash or blood onto the ground. Strokes are saved in world space and also display in-game.</div>
+      <div class="field-note" style="margin-top:0;margin-bottom:8px">Use the Paint tool (<kbd>P</kbd>) to brush cobble, dirt, grass, mud, ash, blood, rock, moss, sand or snow onto the ground. Strokes are saved in world space and also display in-game.</div>
       <div class="insp-actions">
         <button data-action="clear-paint" class="danger-ghost">Clear paint layer</button>
+      </div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Named snapshots</div>
+      <div class="field-grid">
+        <div class="field wide"><label>New snapshot name</label><input id="snapNameInput" type="text" placeholder="e.g. before castle pass"></div>
+      </div>
+      <div class="insp-actions"><button data-action="save-snapshot">Save snapshot</button></div>
+      <div class="snapshot-list">
+        ${snaps.length ? snaps.map((sn) => `<div class="snapshot-row"><span class="snap-name" title="${escapeHtml(new Date(sn.time).toLocaleString())}">${escapeHtml(sn.name)}</span><button data-action="restore-snapshot" data-snap-id="${escapeHtml(sn.id)}">Restore</button><button data-action="delete-snapshot" data-snap-id="${escapeHtml(sn.id)}" class="danger-ghost">✕</button></div>`).join('') : '<span class="lint-empty">No snapshots yet.</span>'}
+      </div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Camera views</div>
+      <div class="insp-actions"><button data-action="save-view">Save current view</button></div>
+      <div class="snapshot-list">
+        ${views.length ? views.map((v) => `<div class="snapshot-row"><span class="snap-name">${escapeHtml(v.name)}</span><button data-action="restore-view" data-view-id="${escapeHtml(v.id)}">Go</button><button data-action="delete-view" data-view-id="${escapeHtml(v.id)}" class="danger-ghost">✕</button></div>`).join('') : '<span class="lint-empty">No saved views yet.</span>'}
       </div>
     </div>
     <div class="insp-section">
@@ -1123,7 +1345,7 @@ function renderMapInspector() {
     </div>
     <div class="insp-section">
       <div class="insp-section-title">Quick help</div>
-      <div class="help-text">Drag prefabs from the left onto the map. Click an object to select, drag to rearrange. Q / E rotates; Shift+click selects multiple; Ctrl+D duplicates; Delete removes.</div>
+      <div class="help-text">Drag prefabs from the left onto the map (ghost shows placement validity). Click to select, drag to rearrange. Q/E rotate, Alt+Q/E pivot-rotate, Ctrl+C/V copy &amp; paste, Ctrl+D duplicate, Delete removes. Use Draw (B) for wall/fence/tightrope/road runs, Scatter (N) to paint prefab clusters, and Validate to lint the map.</div>
     </div>
   `;
 }
@@ -1384,6 +1606,14 @@ function refreshInspector() {
 inspectorEl.addEventListener('change', (e) => {
   const el = e.target;
   if (!(el instanceof HTMLElement)) return;
+  const layerKey = el.dataset.layer;
+  if (layerKey) {
+    layerVisibility[layerKey] = el.checked;
+    applyLayerVisibility();
+    refreshSelectionOutline();
+    if (interiorFocus) applyInteriorFocusVisibility();
+    return;
+  }
   const mapField = el.dataset.mapField;
   if (mapField) {
     const old = JSON.stringify(map);
@@ -1492,6 +1722,14 @@ inspectorEl.addEventListener('click', (e) => {
     if (interiorFocus) exitInteriorFocus();
     else if (idx !== undefined) enterInteriorFocus(idx);
   }
+  else if (action === 'pivot-left') rotateSelectionAroundPivot(1);
+  else if (action === 'pivot-right') rotateSelectionAroundPivot(-1);
+  else if (action === 'save-snapshot') saveSnapshotNamed($('snapNameInput')?.value || '');
+  else if (action === 'restore-snapshot') restoreSnapshot(btn.dataset.snapId);
+  else if (action === 'delete-snapshot') deleteSnapshot(btn.dataset.snapId);
+  else if (action === 'save-view') saveCurrentView();
+  else if (action === 'restore-view') restoreView(btn.dataset.viewId);
+  else if (action === 'delete-view') deleteView(btn.dataset.viewId);
   else if (action === 'clear-paint') clearGroundPaint();
   else if (action === 'export-json') exportJson();
   else if (action === 'delete-draft') {
@@ -1665,6 +1903,7 @@ function exitInteriorFocus(silent = false) {
     if (btn) btn.textContent = topView ? '3D' : 'Top';
   }
   applyInteriorFocusVisibility();
+  applyLayerVisibility();
   updateCamera();
   refreshSelectionOutline();
   refreshInspector();
@@ -1987,7 +2226,7 @@ function endDrag() {
 function brushRadius() { return brush.size / 2; }
 
 function updateBrushRing(worldPt) {
-  if (tool !== 'paint' && tool !== 'terrain') { brushGroup.visible = false; return; }
+  if (tool !== 'paint' && tool !== 'terrain' && tool !== 'scatter') { brushGroup.visible = false; return; }
   const b = map.bounds;
   if (worldPt.x < b.minX || worldPt.x > b.maxX || worldPt.z < b.minZ || worldPt.z > b.maxZ) {
     brushGroup.visible = false;
@@ -1995,10 +2234,12 @@ function updateBrushRing(worldPt) {
   }
   brushGroup.visible = true;
   brushGroup.position.set(worldPt.x, rawTerrainH(worldPt.x, worldPt.z) + 0.24, worldPt.z);
-  brushRing.scale.setScalar(tool === 'terrain' ? Math.max(0.5, terrainBrush.size / 2) : brushRadius());
+  brushRing.scale.setScalar(tool === 'terrain' ? Math.max(0.5, terrainBrush.size / 2)
+    : tool === 'scatter' ? Math.max(0.5, scatterBrush.size / 2) : brushRadius());
   brushRingMat.color.set(tool === 'terrain'
     ? (terrainBrush.mode === 'lower' ? 0xffb4a0 : terrainBrush.mode === 'flatten' ? 0xf2c14e : 0x9be3b4)
-    : (brush.tex === 'erase' ? 0xffb4a0 : 0xf2e8d0));
+    : tool === 'scatter' ? 0x8fe6a0
+      : (brush.tex === 'erase' ? 0xffb4a0 : 0xf2e8d0));
 }
 
 function setupBrushSwatches() {
@@ -2150,6 +2391,579 @@ function objectsInScreenRect(x0, y0, x1, y1) {
   return hits;
 }
 
+// ---------------------------------------------------------------- placement ghost
+function prefabFootprint(prefabId) {
+  const def = catalogIndex[prefabId]?.defaults || {};
+  let w = Number(def.w ?? def.len ?? 1.6);
+  let d = Number(def.d ?? def.len ?? w);
+  let h = Number(def.h ?? 2.4);
+  let round = false;
+  if (Number.isFinite(def.r)) { w = d = def.r * 2; h = Number(def.h ?? 3.2); round = true; }
+  if (prefabId === 'structures.market.stall') { w = 3.1; d = 2.3; h = 2.45; }
+  else if (prefabId === 'structures.market.well') { w = d = 2.9; h = 1.05; round = true; }
+  else if (prefabId === 'structures.market.fountain') { const r = (def.r ?? 1.35) * 1.05; w = d = r * 2; h = 2.0; round = true; }
+  else if (prefabId === 'structures.market.cart') { w = d = 3.4; h = 1.4; round = true; }
+  else if (prefabId === 'structures.market.table') { w = d = 1.7; h = 0.85; round = true; }
+  else if (prefabId === 'traversal.flag') { w = d = 0.6; h = def.poleH ?? 4.8; }
+  else if (prefabId === 'traversal.tightrope') { w = 6; d = 0.4; h = 3.2; }
+  else if (prefabId === 'structures.yard.fence') { w = 4; d = 0.3; h = 0.95; }
+  else if (prefabId.includes('wall') || prefabId === 'structures.fortification.palisadeWall') { w = Number(def.len ?? 10); d = 0.8; h = Number(def.h ?? 3); }
+  else if (prefabId === 'structures.fortification.gate') { w = 5.6; d = 0.9; h = 3.65; }
+  else if (prefabId === 'structures.fortification.gatehouse') { w = 6.6; d = 2.6; h = 6.6; }
+  else if (prefabId === 'structures.fortification.palisadeGate') { w = 4.2; d = 0.8; h = 3.5; }
+  else if (prefabId === 'structures.fortification.drawbridge') { w = Number(def.width ?? 2.6); d = Number(def.len ?? 4.2); h = 0.3; }
+  else if (prefabId.startsWith('tunnels.')) {
+    w = (def.w ?? 3.2) + 1.4;
+    d = prefabId === 'tunnels.chamber' ? (def.d ?? 6.8) : prefabId.includes('slope') || prefabId.includes('straight') || prefabId.includes('portal') ? (def.len ?? 6) + 1.4 : (def.d ?? def.w ?? 3.2) + 1.4;
+    h = (def.h ?? 2.8) + 0.9;
+  }
+  else if (prefabId.startsWith('props.')) {
+    const s0 = Number(def.s ?? 1);
+    if (prefabId.includes('barrel')) { w = d = 0.9 * s0; h = 0.85 * s0; round = true; }
+    else if (prefabId.includes('crate')) { w = d = 0.95 * s0; h = s0; }
+    else if (prefabId.includes('hayBale')) { w = d = 1.1; h = 1.05; round = true; }
+    else if (prefabId.includes('sack') || prefabId.includes('basket')) { w = d = 1.0 * s0; h = 0.7; round = true; }
+    else { w = Math.max(0.8, 1.2 * s0); d = w; h = Math.max(0.7, 1.0 * s0); }
+  }
+  else if (prefabId.startsWith('pickups.')) { w = d = 0.6; h = 0.6; round = true; }
+  else if (prefabId.startsWith('interior.')) { h = Math.max(0.6, Number(def.h ?? 2.2)); }
+  return { w: Math.max(0.4, w), d: Math.max(0.4, d), h: Math.max(0.4, h), round };
+}
+
+function ghostBoundingRadius(prefabId) {
+  const fp = prefabFootprint(prefabId);
+  return Math.max(0.35, Math.min(fp.w, fp.d) * 0.45);
+}
+
+function pointInColliderLite(c, x, z, pad = 0) {
+  const dx = x - c.cx, dz = z - c.cz;
+  const cos = c.cos ?? 1, sin = c.sin ?? 0;
+  const lx = dx * cos - dz * sin, lz = dx * sin + dz * cos;
+  return Math.abs(lx) <= c.hw + pad && Math.abs(lz) <= c.hd + pad;
+}
+
+function isPlacementFree(prefabId, x, z, ignoreIdx = null) {
+  if (!world) return true;
+  const b = map.bounds;
+  const fp = prefabFootprint(prefabId);
+  const hw = fp.w / 2, hd = fp.d / 2;
+  if (x - hw < b.minX || x + hw > b.maxX || z - hd < b.minZ || z + hd > b.maxZ) return false;
+  const pts = [[x - hw, z - hd], [x + hw, z - hd], [x + hw, z + hd], [x - hw, z + hd], [x, z]];
+  for (const c of world.colliders) {
+    const minY = c.minY || 0, top = Number.isFinite(c.topY) ? c.topY : 99;
+    if (minY > 1.4 || top <= 0.35) continue;
+    for (const [px, pz] of pts) if (pointInColliderLite(c, px, pz, 0.04)) return false;
+  }
+  const r = Math.max(0.2, Math.min(hw, hd) * 0.8);
+  for (const c of world.circles) {
+    if (c.topY <= 0.35) continue;
+    if (Math.hypot(x - c.x, z - c.z) < c.r + r) return false;
+  }
+  return true;
+}
+
+function disposeGhost() {
+  if (!ghost) return;
+  ghostRoot.remove(ghost.group);
+  disposeTree(ghost.group);
+  ghost = null;
+}
+
+function ensureGhost(prefabId) {
+  if (ghost && ghost.id === prefabId) return ghost;
+  disposeGhost();
+  if (!catalogIndex[prefabId]) return null;
+  const fp = prefabFootprint(prefabId);
+  const color = (PREFAB_CATEGORY_META[prefabId.split('.')[0]]?.color || '#ffd24a');
+  const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color), transparent: true, opacity: 0.38, depthWrite: false });
+  const edgeMat = new THREE.LineBasicMaterial({ color: 0xa9ffd0, transparent: true, opacity: 0.85, depthTest: false });
+  const group = new THREE.Group();
+  let geo;
+  if (fp.round) geo = new THREE.CylinderGeometry(Math.max(0.2, fp.w / 2), Math.max(0.2, fp.w / 2), fp.h, 18).translate(0, fp.h / 2, 0);
+  else geo = new THREE.BoxGeometry(fp.w, fp.h, fp.d).translate(0, fp.h / 2, 0);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.renderOrder = 900;
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), edgeMat);
+  edges.renderOrder = 901;
+  group.add(mesh, edges);
+  group.visible = false;
+  ghostRoot.add(group);
+  ghost = { id: prefabId, group, mat, edgeMat, mesh, edges };
+  return ghost;
+}
+
+function updateGhost(w, prefabId) {
+  const g = ensureGhost(prefabId);
+  if (!g) return;
+  const x = clamp(snapValue(w.x), map.bounds.minX, map.bounds.maxX);
+  const z = clamp(snapValue(w.z), map.bounds.minZ, map.bounds.maxZ);
+  // snap to raw terrain height so the ghost sits on hills/tunnels
+  let y = w.y ?? 0;
+  if (map.terrain && world?.rawTerrainHeightAt && world.terrainHeightAt && world.terrainHeightAt(x, z) !== null) {
+    y = world.rawTerrainHeightAt(x, z);
+  }
+  g.group.position.set(x, y, z);
+  g.group.visible = true;
+  const free = isPlacementFree(prefabId, x, z);
+  g.mat.color.set(free ? 0x6fe08a : 0xff6b58);
+  g.mat.opacity = free ? 0.34 : 0.42;
+  g.edgeMat.color.set(free ? 0xa9ffd0 : 0xffb0a0);
+  const hint = $('dropHint');
+  if (hint) hint.textContent = free ? 'Drop to place on the map' : 'Drop to place (overlaps existing geometry)';
+}
+
+function hideGhost() {
+  if (ghost) ghost.group.visible = false;
+}
+
+// ---------------------------------------------------------------- draw tool (walls/fences/ropes/roads)
+const drawPreviewMat = new THREE.LineBasicMaterial({ color: 0xffd24a, transparent: true, opacity: 0.95, depthTest: false });
+const drawPreviewDotMat = new THREE.MeshBasicMaterial({ color: 0xffd24a, depthTest: false });
+const drawDotGeo = new THREE.SphereGeometry(0.16, 8, 6);
+function initDrawPreview() {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 0], 3));
+  drawPreviewLine = new THREE.Line(geo, drawPreviewMat);
+  drawPreviewLine.frustumCulled = false;
+  drawPreviewLine.renderOrder = 940;
+  const d1 = new THREE.Mesh(drawDotGeo, drawPreviewDotMat); d1.renderOrder = 941;
+  const d2 = new THREE.Mesh(drawDotGeo, drawPreviewDotMat); d2.renderOrder = 941;
+  drawRoot.add(drawPreviewLine, d1, d2);
+  drawRoot.userData.dots = [d1, d2];
+  drawRoot.visible = false;
+}
+
+function surfaceYWorld(x, z) {
+  if (!container) return 0;
+  const rc = new THREE.Raycaster(new THREE.Vector3(x, 180, z), new THREE.Vector3(0, -1, 0), 0, 360);
+  container.updateMatrixWorld(true);
+  const hits = rc.intersectObject(container, true);
+  for (const h of hits) {
+    if (!h.object.visible) continue;
+    if (h.object.name === 'ground-paint') continue;
+    return h.point.y;
+  }
+  return map.terrain && world?.rawTerrainHeightAt ? world.rawTerrainHeightAt(x, z) : 0;
+}
+
+function drawAlignedEnd(start, cur, mode) {
+  const b = map.bounds;
+  if (mode === 'wall' || mode === 'fence') {
+    const sx = clamp(snapValue(cur.x), b.minX, b.maxX);
+    const sz = clamp(snapValue(cur.z), b.minZ, b.maxZ);
+    if (Math.abs(sx - start.x) >= Math.abs(sz - start.z)) return { x: sx, z: start.z };
+    return { x: start.x, z: sz };
+  }
+  return { x: clamp(snapValue(cur.x), b.minX, b.maxX), z: clamp(snapValue(cur.z), b.minZ, b.maxZ) };
+}
+
+function updateDrawPreview(worldPt) {
+  if (!drawPreviewLine || !drawState) { if (drawRoot) drawRoot.visible = false; return; }
+  const end = drawAlignedEnd(drawState.start, worldPt, drawState.mode);
+  drawState.end = end;
+  let y1, y2;
+  if (drawState.mode === 'tightrope') {
+    y1 = surfaceYWorld(drawState.start.x, drawState.start.z) + 0.08;
+    y2 = surfaceYWorld(end.x, end.z) + 0.08;
+  } else {
+    y1 = drawState.start.y + 0.18;
+    y2 = (worldPt.y ?? drawState.start.y) + 0.18;
+  }
+  const pos = drawPreviewLine.geometry.attributes.position;
+  pos.setXYZ(0, drawState.start.x, y1, drawState.start.z);
+  pos.setXYZ(1, end.x, y2, end.z);
+  pos.needsUpdate = true;
+  drawPreviewLine.geometry.computeBoundingSphere();
+  const dots = drawRoot.userData.dots || [];
+  if (dots[0]) dots[0].position.set(drawState.start.x, y1, drawState.start.z);
+  if (dots[1]) dots[1].position.set(end.x, y2, end.z);
+  drawPreviewMat.color.set(drawState.mode === 'paintline' ? 0xb071ff : 0xffd24a);
+  drawPreviewDotMat.color.set(drawState.mode === 'paintline' ? 0xb071ff : 0xffd24a);
+  drawRoot.visible = true;
+}
+
+function finishDraw() {
+  if (!drawState) return;
+  const st = drawState;
+  drawState = null;
+  if (drawRoot) drawRoot.visible = false;
+  const start = st.start, end = st.end;
+  if (!end) return;
+  const dx = end.x - start.x, dz = end.z - start.z;
+  const dist = Math.hypot(dx, dz);
+  if (st.mode === 'paintline') {
+    if (dist < 0.25) return;
+    const r = Math.max(0.2, brush.size / 2);
+    const spacing = Math.max(0.12, r * 0.28);
+    const steps = Math.max(1, Math.ceil(dist / spacing));
+    const dabs = [];
+    const mode = brush.tex === 'erase' ? 'erase' : 'paint';
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      dabs.push([round3(start.x + dx * t), round3(start.z + dz * t), round3(r), round3(Math.random() * Math.PI * 2), round3(brush.opacity)]);
+    }
+    map.groundPaint = map.groundPaint || { strokes: [] };
+    map.groundPaint.strokes.push({ tex: mode === 'erase' ? null : brush.tex, mode, dabs });
+    rebuildWorld();
+    pushHistory('Draw paint road');
+    showToast(`Painted ${dist.toFixed(1)} m strip`);
+    return;
+  }
+  if (dist < 0.8) return;
+  let o = null;
+  let label = '';
+  if (st.mode === 'wall') {
+    const axis = Math.abs(dx) >= Math.abs(dz) ? 'x' : 'z';
+    o = { prefab: 'structures.fortification.wall', x: round3((start.x + end.x) / 2), z: round3((start.z + end.z) / 2), len: round3(dist), axis, h: 3 };
+    label = 'Draw wall';
+  } else if (st.mode === 'fence') {
+    o = { prefab: 'structures.yard.fence', x1: round3(start.x), z1: round3(start.z), x2: round3(end.x), z2: round3(end.z) };
+    label = 'Draw fence';
+  } else if (st.mode === 'tightrope') {
+    const y1 = round3(surfaceYWorld(start.x, start.z) + 0.08);
+    const y2 = round3(surfaceYWorld(end.x, end.z) + 0.08);
+    o = { prefab: 'traversal.tightrope', from: [round3(start.x), y1, round3(start.z)], to: [round3(end.x), y2, round3(end.z)] };
+    label = 'Draw tightrope';
+  }
+  if (!o) return;
+  map.objects.push(o);
+  const idx = map.objects.length - 1;
+  selection = new Set([idx]);
+  selectedHandle = null;
+  rebuildWorld();
+  refreshInspector();
+  pushHistory(label);
+  showToast(`${label.replace('Draw ', '')} ${dist.toFixed(1)} m`);
+}
+
+// ---------------------------------------------------------------- scatter brush
+function setScatterPrefab(prefabId) {
+  scatterPrefab = prefabId && catalogIndex[prefabId] ? prefabId : null;
+  const label = $('scatterPrefabLabel');
+  if (label) label.textContent = scatterPrefab ? (catalogIndex[scatterPrefab]?.label || scatterPrefab) : 'none — select an object and click below';
+  if (scatterPrefab) {
+    const base = prefabMeta(scatterPrefab);
+    showToast(`Scatter asset: ${catalogIndex[scatterPrefab]?.label || scatterPrefab}`);
+  }
+}
+
+function scatterCanPlace(x, z, rad) {
+  const b = map.bounds;
+  if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) return false;
+  if (world?.terrainHeightAt && world.terrainHeightAt(x, z) === null) return false; // skip tunnel cutouts
+  for (const c of world.colliders) {
+    const minY = c.minY || 0, top = Number.isFinite(c.topY) ? c.topY : 99;
+    if (minY > 1.4 || top <= 0.55) continue;
+    if (pointInColliderLite(c, x, z, rad * 0.5 + 0.05)) return false;
+  }
+  for (const c of world.circles) {
+    if (c.topY <= 0.25) continue;
+    if (Math.hypot(x - c.x, z - c.z) < c.r + rad * 0.55) return false;
+  }
+  if (scatterState) {
+    for (const p of scatterState.points) {
+      if (Math.hypot(x - p.x, z - p.z) < (p.r + rad) * 0.72) return false;
+    }
+  }
+  return true;
+}
+
+function clearScatterMarkers() {
+  while (scatterRoot.children.length) scatterRoot.remove(scatterRoot.children[0]);
+}
+
+function scatterStampAt(x, z) {
+  if (!scatterPrefab || !scatterState) return;
+  const fp = prefabFootprint(scatterPrefab);
+  const fpR = Math.min(2.6, Math.max(0.42, Math.min(fp.w, fp.d) * 0.45));
+  const stampCount = Math.max(1, Math.round(scatterBrush.size * scatterBrush.size * scatterBrush.density * 0.09));
+  for (let i = 0; i < stampCount; i++) {
+    if (scatterState.added.length >= 220) break;
+    const ang = Math.random() * Math.PI * 2;
+    const dist = Math.sqrt(Math.random()) * scatterBrush.size / 2;
+    let px = x + Math.cos(ang) * dist, pz = z + Math.sin(ang) * dist;
+    if (!scatterCanPlace(px, pz, fpR)) {
+      // try a few jittered candidates around the point
+      let ok = false;
+      for (let k = 0; k < 4 && !ok; k++) {
+        const a2 = Math.random() * Math.PI * 2, d2 = Math.random() * Math.max(0.5, scatterBrush.size * 0.35);
+        const nx = x + Math.cos(a2) * d2, nz = z + Math.sin(a2) * d2;
+        if (scatterCanPlace(nx, nz, fpR)) { px = nx; pz = nz; ok = true; }
+      }
+      if (!ok) continue;
+    }
+    const o = createObjectAt(scatterPrefab, round3(px), round3(pz), true);
+    if (!o) continue;
+    if (scatterBrush.randomRotation) {
+      const rule = rotationRule(scatterPrefab);
+      if (rule === 'quarter') {
+        const q = Math.floor(Math.random() * 4);
+        if (q) o.ry = normAngle(q * Math.PI / 2);
+      } else if (rule === 'free' || rule === 'fine') {
+        const step = rule === 'fine' ? 1 : Math.max(1, rotSnapDeg);
+        const maxSteps = Math.max(1, Math.floor(360 / step));
+        o.ry = normAngle((o.ry || 0) + rad(Math.floor(Math.random() * maxSteps) * step));
+      }
+    }
+    if (scatterBrush.randomScale && typeof o.s === 'number') {
+      o.s = round3(clamp(o.s * (0.8 + Math.random() * 0.45), 0.35, 2.5));
+    }
+    map.objects.push(o);
+    const idx = map.objects.length - 1;
+    scatterState.added.push(idx);
+    scatterState.points.push({ x: px, z: pz, r: fpR });
+    // tiny marker so the user sees what was placed during the stroke
+    const mk = new THREE.Mesh(drawDotGeo, new THREE.MeshBasicMaterial({ color: 0x7fe28a, depthTest: false }));
+    mk.position.set(px, (world?.rawTerrainHeightAt ? world.rawTerrainHeightAt(px, pz) : 0) + 0.7, pz);
+    mk.scale.setScalar(1.3);
+    mk.renderOrder = 945;
+    scatterRoot.add(mk);
+  }
+}
+
+function finishScatter() {
+  if (!scatterState) return;
+  const st = scatterState;
+  scatterState = null;
+  clearScatterMarkers();
+  if (st.added.length) {
+    const firstNew = st.added[0];
+    const count = st.added.length;
+    rebuildWorld();
+    // keep the whole scatter stroke selected so it can be moved/deleted as a group
+    selection = new Set(st.added.map((oldIdx) => {
+      // indices are stable after rebuild (objects appended, no reordering)
+      return oldIdx;
+    }));
+    // object indices in map.objects never change on rebuild; guard against stale ones
+    selection = new Set([...selection].filter((i) => i < map.objects.length));
+    selectedHandle = null;
+    refreshSelectionOutline();
+    refreshInspector();
+    updateStatus();
+    pushHistory(`Scatter ${count}`);
+    showToast(`Scattered ${count} × ${catalogIndex[scatterPrefab]?.label || scatterPrefab}`);
+  }
+}
+
+// ---------------------------------------------------------------- map validation / lint
+function buildingRectForLint(o) {
+  const def = catalogIndex[o.prefab]?.defaults || {};
+  const w = Number(o.w ?? def.w ?? 8), d = Number(o.d ?? def.d ?? 6);
+  return { x: o.x ?? 0, z: o.z ?? 0, w, d, ry: o.ry ?? def.ry ?? 0 };
+}
+function rectCorners(r) {
+  const c = Math.cos(r.ry || 0), s = Math.sin(r.ry || 0);
+  const hw = r.w / 2, hd = r.d / 2;
+  return [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([lx, lz]) => ({
+    x: r.x + lx * c + lz * s,
+    z: r.z - lx * s + lz * c,
+  }));
+}
+function obbOverlapAmount(a, b) {
+  const ca = rectCorners(a), cb = rectCorners(b);
+  const axes = [];
+  for (const r of [a, b]) {
+    const c = Math.cos(r.ry || 0), s = Math.sin(r.ry || 0);
+    axes.push({ x: c, z: -s }, { x: s, z: c });
+  }
+  let minOverlap = Infinity;
+  for (const ax of axes) {
+    let amin = Infinity, amax = -Infinity, bmin = Infinity, bmax = -Infinity;
+    for (const p of ca) { const d = p.x * ax.x + p.z * ax.z; amin = Math.min(amin, d); amax = Math.max(amax, d); }
+    for (const p of cb) { const d = p.x * ax.x + p.z * ax.z; bmin = Math.min(bmin, d); bmax = Math.max(bmax, d); }
+    const o = Math.min(amax, bmax) - Math.max(amin, bmin);
+    if (o <= 0) return 0;
+    minOverlap = Math.min(minOverlap, o);
+  }
+  return minOverlap;
+}
+function lintPointFree(x, z, r, ignoreMinY = false) {
+  for (const c of world.colliders) {
+    if (!ignoreMinY && (c.minY || 0) > 1.4) continue;
+    if (pointInColliderLite(c, x, z, r)) return true;
+  }
+  for (const c of world.circles) {
+    if (Math.hypot(x - c.x, z - c.z) < c.r + r) return true;
+  }
+  return false;
+}
+function runMapLint() {
+  const issues = [];
+  const add = (level, type, msg, extra = {}) => issues.push({ level, type, msg, ...extra });
+  if (!map || !world) return issues;
+
+  // spawn points (emulate game pointFree, which checks all colliders/circles)
+  const ps = map.playerSpawn;
+  if (lintPointFree(ps.x ?? 0, ps.z ?? 0, 0.34, true)) {
+    add('error', 'spawn', `Player spawn (${ps.x}, ${ps.z}) is blocked by a collider or circle`, { spawn: 'player' });
+  }
+  map.zombieSpawns.forEach((s, i) => {
+    if (lintPointFree(s.x, s.z, 0.4, true)) {
+      add('error', 'zombie', `Zombie spawn #${i + 1} (${s.x}, ${s.z}) is blocked`, { zombieIndex: i });
+    }
+  });
+
+  // out-of-bounds object centers
+  const b = map.bounds;
+  map.objects.forEach((o, i) => {
+    if (o.x === undefined) return;
+    if (o.x < b.minX || o.x > b.maxX || o.z < b.minZ || o.z > b.maxZ) {
+      add('warn', 'bounds', `${o.prefab} at ${o.x}, ${o.z} is outside map bounds`, { objectIndex: i });
+    }
+  });
+
+  // building footprint overlaps
+  const bs = [];
+  map.objects.forEach((o, i) => {
+    if (o.prefab.startsWith('buildings.') && !o.prefab.includes('windmill')) bs.push({ i, o, r: buildingRectForLint(o) });
+  });
+  for (let a = 0; a < bs.length; a++) for (let c = a + 1; c < bs.length; c++) {
+    const A = bs[a], B = bs[c];
+    if (A.o.prefab.startsWith('buildings.church.') && B.o.prefab.startsWith('buildings.church.')) continue; // attached nave/tower
+    const ov = obbOverlapAmount(A.r, B.r);
+    if (ov > 0.12) {
+      add('warn', 'overlap', `${A.o.prefab} and ${B.o.prefab} overlap by ${ov.toFixed(2)} m`, { objectIndex: A.i, objectIndex2: B.i });
+    }
+  }
+
+  // tunnel checks
+  const tunnels = map.objects.filter((o) => o.prefab.startsWith('tunnels.'));
+  if (tunnels.length && !map.terrain) add('error', 'tunnel', `${tunnels.length} tunnel pieces exist but map.terrain heightfield is missing`);
+  if (map.terrain) {
+    for (const o of tunnels) {
+      if (!/slope|portal/.test(o.prefab)) continue;
+      const len = o.len ?? 6, ry = o.ry || 0;
+      const lz = len / 2 + 0.4;
+      const hx = (o.x ?? 0) + lz * Math.sin(ry);
+      const hz = (o.z ?? 0) + lz * Math.cos(ry);
+      const t = map.terrain;
+      let minH = Infinity, maxH = -Infinity;
+      for (const [ox, oz] of [[-1.4, 0], [1.4, 0], [0, -1.2], [0, 1.2]]) {
+        const x = hx + ox * Math.cos(ry) + oz * Math.sin(ry);
+        const z = hz - ox * Math.sin(ry) + oz * Math.cos(ry);
+        const fx = clamp((x - t.minX) / t.cell, 0, t.nx - 1), fz = clamp((z - t.minZ) / t.cell, 0, t.nz - 1);
+        const vx = Math.round(fx), vz = Math.round(fz);
+        const h = Number.isFinite(t.heights[vz * t.nx + vx]) ? t.heights[vz * t.nx + vx] : 0;
+        minH = Math.min(minH, h); maxH = Math.max(maxH, h);
+      }
+      if (maxH - minH > 1.5 || Math.abs(maxH - (o.elev ?? 0)) > 0.8) {
+        add('warn', 'tunnel', `${o.prefab} portal at (${o.x}, ${o.z}) has rough terrain at its entry (${minH.toFixed(1)}…${maxH.toFixed(1)} m) — flatten/grade the approach`);
+      }
+    }
+  }
+
+  // ground reachability flood fill from player spawn
+  const step = 1;
+  const nx = Math.ceil((b.maxX - b.minX) / step) + 1;
+  const nz = Math.ceil((b.maxZ - b.minZ) / step) + 1;
+  const blocked = new Uint8Array(nx * nz);
+  const barrierRects = world.colliders.filter((c) => (c.minY || 0) < 1.4 && Number.isFinite(c.topY) && c.topY > 0.55);
+  const barrierCircles = world.circles.filter((c) => c.topY > 0.55);
+  const rr = 0.32;
+  for (let ix = 0; ix < nx; ix++) {
+    const x = b.minX + ix * step;
+    for (let iz = 0; iz < nz; iz++) {
+      const z = b.minZ + iz * step;
+      let bl = 0;
+      for (const c of barrierRects) if (pointInColliderLite(c, x, z, rr)) { bl = 1; break; }
+      if (!bl) for (const c of barrierCircles) if (Math.hypot(x - c.x, z - c.z) < c.r + rr) { bl = 1; break; }
+      blocked[ix * nz + iz] = bl;
+    }
+  }
+  const idxOf = (x, z) => {
+    const ix = clamp(Math.round((x - b.minX) / step), 0, nx - 1);
+    const iz = clamp(Math.round((z - b.minZ) / step), 0, nz - 1);
+    return ix * nz + iz;
+  };
+  const startI = idxOf(ps.x ?? 0, ps.z ?? 0);
+  const vis = new Uint8Array(nx * nz);
+  if (!blocked[startI]) {
+    const q = [startI]; vis[startI] = 1;
+    while (q.length) {
+      const cur = q.pop();
+      const ix = Math.floor(cur / nz), iz = cur % nz;
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const jx = ix + dx, jz = iz + dz;
+        if (jx < 0 || jz < 0 || jx >= nx || jz >= nz) continue;
+        const ni = jx * nz + jz;
+        if (vis[ni] || blocked[ni]) continue;
+        vis[ni] = 1; q.push(ni);
+      }
+    }
+  } else {
+    add('error', 'reach', 'Player spawn sits on a blocked ground cell — cannot flood-fill reachable ground');
+  }
+  const reachableNear = (x, z) => {
+    const cx = Math.round((x - b.minX) / step), cz = Math.round((z - b.minZ) / step);
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+      const ix = cx + dx, iz = cz + dz;
+      if (ix < 0 || iz < 0 || ix >= nx || iz >= nz) continue;
+      if (vis[ix * nz + iz]) return true;
+    }
+    return false;
+  };
+  map.zombieSpawns.forEach((s, i) => {
+    if (!reachableNear(s.x, s.z)) add('warn', 'reach', `Zombie spawn #${i + 1} (${s.x}, ${s.z}) is not reachable on foot from the player spawn`, { zombieIndex: i });
+  });
+
+  return issues;
+}
+
+function renderLintResults(issues) {
+  const body = $('lintBody');
+  if (!body) return;
+  const errors = issues.filter((i) => i.level === 'error');
+  const warns = issues.filter((i) => i.level === 'warn');
+  const summaryCls = issues.length ? (errors.length ? 'warn' : 'warn') : 'ok';
+  const summaryTxt = issues.length
+    ? `${errors.length} error${errors.length === 1 ? '' : 's'}, ${warns.length} warning${warns.length === 1 ? '' : 's'} — ${map.objects.length} objects · ${map.zombieSpawns.length} zombie spawns`
+    : `All clear — ${map.objects.length} objects · ${map.zombieSpawns.length} zombie spawns · ${map.playerSpawn ? 'spawn OK' : ''}`;
+  const itemHtml = (ik, i) => {
+    const btn = i.objectIndex !== undefined
+      ? `<button data-lint-object="${i.objectIndex}">Select</button>`
+      : i.zombieIndex !== undefined ? `<button data-lint-zombie="${i.zombieIndex}">Select</button>`
+        : i.spawn === 'player' ? `<button data-lint-player="1">Select</button>` : '';
+    return `<div class="lint-item ${i.level === 'warn' ? 'warn' : ''}"><span class="badge">${i.level}</span><span class="msg">${escapeHtml(i.msg)}</span>${btn}</div>`;
+  };
+  body.innerHTML = `<div class="lint-summary ${summaryCls}">${escapeHtml(summaryTxt)}</div>` +
+    (issues.length
+      ? `<div class="lint-section-title">Issues</div>` + issues.map((i, k) => itemHtml(k, i)).join('')
+      : `<div class="lint-empty">No blocked spawns, overlaps, tunnel entry problems, or unreachable zombie spawns detected.</div>`);
+}
+
+function openLint() {
+  $('lintModal').classList.remove('hidden');
+  renderLintResults(runMapLint());
+}
+
+function focusLintObject(idx) {
+  if (!map.objects[idx]) return;
+  const cat = map.objects[idx].prefab.split('.')[0];
+  if (layerVisibility[cat] === false) {
+    layerVisibility[cat] = true;
+    applyLayerVisibility();
+  }
+  selection = new Set([idx]);
+  selectedHandle = null;
+  const c = objectCenter(map.objects[idx]);
+  panX = c.x; panZ = c.z;
+  camTargetY = 0;
+  updateCamera();
+  refreshSelectionOutline();
+  refreshInspector();
+  updateStatus();
+}
+
+// ---------------------------------------------------------------- heightmap editor link
+function openTerrainEditor() {
+  if (dirty) {
+    if (!confirm('Save the current draft before opening the heightmap editor?')) return;
+    if (!saveCurrent()) return;
+  }
+  window.open(`./terrain.html?map=${encodeURIComponent(currentMapId)}&draft=1`, '_blank', 'noopener');
+}
+
 // ---------------------------------------------------------------- pointer events
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -2168,6 +2982,30 @@ canvas.addEventListener('pointerdown', (e) => {
     return;
   }
   if (e.button !== 0) return;
+  if (tool === 'draw') {
+    const w = eventWorld(e);
+    pointerWorld = w;
+    const sx = clamp(snapValue(w.x), map.bounds.minX, map.bounds.maxX);
+    const sz = clamp(snapValue(w.z), map.bounds.minZ, map.bounds.maxZ);
+    drawState = { mode: drawMode, start: { x: sx, z: sz, y: w.y ?? 0 }, cur: w, end: null };
+    updateDrawPreview(w);
+    e.preventDefault();
+    return;
+  }
+  if (tool === 'scatter') {
+    const w = eventWorld(e);
+    pointerWorld = w;
+    if (!scatterPrefab) {
+      showToast('Scatter: select an object, then click "Use selected prefab" in the Scatter panel', true);
+      return;
+    }
+    scatterState = { added: [], points: [], lastStamp: null };
+    clearScatterMarkers();
+    scatterStampAt(w.x, w.z);
+    scatterState.lastStamp = { x: w.x, z: w.z };
+    e.preventDefault();
+    return;
+  }
   if (tool === 'terrain') {
     if (ensureTerrain()) rebuildWorld();
     const w = eventWorld(e);
@@ -2261,10 +3099,35 @@ canvas.addEventListener('pointermove', (e) => {
       statusCursor.textContent = 'outside map bounds';
     }
   }
+  if (drawState) {
+    drawState.cur = w;
+    updateDrawPreview(w);
+    updateCursorStatusExt(w);
+    return;
+  }
+  if (scatterState) {
+    const spacing = Math.max(0.45, scatterBrush.size * 0.18);
+    const ls = scatterState.lastStamp;
+    if (!ls || Math.hypot(w.x - ls.x, w.z - ls.z) >= spacing) {
+      scatterStampAt(w.x, w.z);
+      scatterState.lastStamp = { x: w.x, z: w.z };
+    }
+    updateBrushRing(w);
+    updateCursorStatusExt(w);
+    return;
+  }
   updateBrushRing(w);
   if (paintState) { movePaint(e); return; }
   if (dragState) { updateDrag(e); return; }
 });
+
+function updateCursorStatusExt(w) {
+  const b = map?.bounds;
+  if (b && w.x >= b.minX && w.x <= b.maxX && w.z >= b.minZ && w.z <= b.maxZ) {
+    const thTxt = map?.terrain ? ` · h ${rawTerrainH(w.x, w.z).toFixed(2)}` : '';
+    statusCursor.textContent = `x ${w.x.toFixed(2)} · z ${w.z.toFixed(2)}${thTxt}`;
+  } else statusCursor.textContent = 'outside map bounds';
+}
 
 function finishPointer(e) {
   try { canvas.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
@@ -2304,6 +3167,8 @@ function finishPointer(e) {
     orbitState = null;
     canvas.classList.remove('orbiting');
   }
+  if (drawState) finishDraw();
+  if (scatterState) finishScatter();
   if (paintState) endPaint();
   if (dragState) endDrag();
 }
@@ -2329,13 +3194,19 @@ viewport.addEventListener('dragover', (e) => {
   e.preventDefault();
   e.dataTransfer.dropEffect = 'copy';
   $('dropHint').classList.remove('hidden');
+  const prefabId = document.body.dataset.draggingPrefab;
+  if (prefabId && catalogIndex[prefabId]) updateGhost(eventWorld(e), prefabId);
 });
 viewport.addEventListener('dragleave', (e) => {
-  if (!viewport.contains(e.relatedTarget)) $('dropHint').classList.add('hidden');
+  if (!viewport.contains(e.relatedTarget)) {
+    $('dropHint').classList.add('hidden');
+    hideGhost();
+  }
 });
 viewport.addEventListener('drop', (e) => {
   e.preventDefault();
   $('dropHint').classList.add('hidden');
+  hideGhost();
   paletteDragActive = false;
   const prefabId = e.dataTransfer.getData('text/plain') || document.body.dataset.draggingPrefab;
   if (!prefabId || !catalogIndex[prefabId]) return;
@@ -2356,7 +3227,10 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape') {
     if (!$('helpModal').classList.contains('hidden')) { $('helpModal').classList.add('hidden'); return; }
+    if (!$('lintModal').classList.contains('hidden')) { $('lintModal').classList.add('hidden'); return; }
     if (typing) { e.target.blur(); return; }
+    if (drawState) { drawState = null; drawRoot.visible = false; return; }
+    if (scatterState) { finishScatter(); return; }
     if (interiorFocus) { exitInteriorFocus(); return; }
     selection.clear(); selectedHandle = null;
     refreshSelectionOutline(); refreshInspector(); updateStatus();
@@ -2373,6 +3247,8 @@ window.addEventListener('keydown', (e) => {
   }
   if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
   if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateSelection(); return; }
+  if (mod && e.key.toLowerCase() === 'c') { e.preventDefault(); copySelection(); return; }
+  if (mod && e.key.toLowerCase() === 'v') { e.preventDefault(); pasteClipboard(); return; }
   if (mod && e.key.toLowerCase() === 'a') {
     e.preventDefault();
     selection = new Set(map.objects.map((_, i) => i));
@@ -2386,9 +3262,11 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
-  if (e.key === 'q' || e.key === 'Q') { rotateSelection(1); e.preventDefault(); return; }
-  if (e.key === 'e' || e.key === 'E') { rotateSelection(-1); e.preventDefault(); return; }
+  if (e.key === 'q' || e.key === 'Q') { if (e.altKey) rotateSelectionAroundPivot(1); else rotateSelection(1); e.preventDefault(); return; }
+  if (e.key === 'e' || e.key === 'E') { if (e.altKey) rotateSelectionAroundPivot(-1); else rotateSelection(-1); e.preventDefault(); return; }
   if (e.key === 'v' || e.key === 'V') { setTool('select'); return; }
+  if (e.key === 'b' || e.key === 'B') { setTool('draw'); return; }
+  if (e.key === 'n' || e.key === 'N') { setTool('scatter'); return; }
   if (e.key === 'p' || e.key === 'P') { setTool('paint'); return; }
   if (e.key === 'r' || e.key === 'R') { setTool('terrain'); return; }
   if (e.key === 'g' || e.key === 'G') {
@@ -2417,9 +3295,20 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === '[' || e.key === ']') {
-    brush.size = clamp(round3(brush.size + (e.key === ']' ? 0.4 : -0.4)), 0.5, 12);
-    $('brushSize').value = brush.size;
-    $('brushSizeVal').textContent = `${brush.size.toFixed(1)} m`;
+    const delta = e.key === ']' ? 1 : -1;
+    if (tool === 'scatter') {
+      scatterBrush.size = clamp(round3(scatterBrush.size + delta), 1, 40);
+      $('scatterSize').value = scatterBrush.size;
+      $('scatterSizeVal').textContent = `${scatterBrush.size.toFixed(1)} m`;
+    } else if (tool === 'terrain') {
+      terrainBrush.size = clamp(round3(terrainBrush.size + delta * 1.5), 1, 24);
+      $('terrainSize').value = terrainBrush.size;
+      $('terrainSizeVal').textContent = `${terrainBrush.size.toFixed(1)} m`;
+    } else {
+      brush.size = clamp(round3(brush.size + delta * 0.4), 0.5, 12);
+      $('brushSize').value = brush.size;
+      $('brushSizeVal').textContent = `${brush.size.toFixed(1)} m`;
+    }
     updateBrushRing(pointerWorld);
     return;
   }
@@ -2445,21 +3334,76 @@ window.addEventListener('blur', () => { spaceHeld = false; shiftHeld = false; mo
 
 // ---------------------------------------------------------------- tool / topbar UI
 function setTool(next) {
-  tool = next === 'paint' ? 'paint' : next === 'terrain' ? 'terrain' : 'select';
+  tool = ['paint', 'terrain', 'draw', 'scatter'].includes(next) ? next : 'select';
   $('toolSelect').classList.toggle('active', tool === 'select');
+  $('toolDraw').classList.toggle('active', tool === 'draw');
+  $('toolScatter').classList.toggle('active', tool === 'scatter');
   $('toolPaint').classList.toggle('active', tool === 'paint');
   $('toolTerrain').classList.toggle('active', tool === 'terrain');
+  $('drawPanel').classList.toggle('hidden', tool !== 'draw');
+  $('scatterPanel').classList.toggle('hidden', tool !== 'scatter');
   $('brushPanel').classList.toggle('hidden', tool !== 'paint');
   $('terrainPanel').classList.toggle('hidden', tool !== 'terrain');
   canvas.classList.toggle('tool-paint', tool === 'paint');
   canvas.classList.toggle('tool-terrain', tool === 'terrain');
-  if (tool !== 'paint' && tool !== 'terrain') brushGroup.visible = false;
+  canvas.classList.toggle('tool-scatter', tool === 'scatter');
+  if (drawState) { drawState = null; if (drawRoot) drawRoot.visible = false; }
+  if (scatterState) finishScatter();
+  if (tool !== 'paint' && tool !== 'terrain' && tool !== 'scatter') brushGroup.visible = false;
   else updateBrushRing(pointerWorld);
 }
 
 $('toolSelect').addEventListener('click', () => setTool('select'));
+$('toolDraw').addEventListener('click', () => setTool('draw'));
+$('toolScatter').addEventListener('click', () => setTool('scatter'));
 $('toolPaint').addEventListener('click', () => setTool('paint'));
 $('toolTerrain').addEventListener('click', () => setTool('terrain'));
+for (const m of ['wall', 'fence', 'tightrope', 'paintline']) {
+  $('draw_' + m).addEventListener('click', () => {
+    drawMode = m;
+    for (const k of ['wall', 'fence', 'tightrope', 'paintline']) $('draw_' + k).classList.toggle('active', k === m);
+    showToast(`Draw mode: ${m}`);
+  });
+}
+$('scatterUseSelected').addEventListener('click', () => {
+  if (selection.size === 1) {
+    const o = map.objects[[...selection][0]];
+    if (o) setScatterPrefab(o.prefab);
+  } else showToast('Select exactly one object to use as the scatter prefab', true);
+});
+$('scatterClearPrefab').addEventListener('click', () => setScatterPrefab(null));
+$('scatterSize').addEventListener('input', (e) => {
+  scatterBrush.size = parseFloat(e.target.value) || 6;
+  $('scatterSizeVal').textContent = `${scatterBrush.size.toFixed(1)} m`;
+  if (tool === 'scatter') updateBrushRing(pointerWorld);
+});
+$('scatterDensity').addEventListener('input', (e) => {
+  scatterBrush.density = parseFloat(e.target.value) || 0.45;
+  $('scatterDensityVal').textContent = scatterBrush.density.toFixed(2);
+});
+$('scatterRot').addEventListener('change', (e) => { scatterBrush.randomRotation = e.target.checked; });
+$('scatterScale').addEventListener('change', (e) => { scatterBrush.randomScale = e.target.checked; });
+$('pivotLBtn').addEventListener('click', () => rotateSelectionAroundPivot(1));
+$('pivotRBtn').addEventListener('click', () => rotateSelectionAroundPivot(-1));
+$('lintBtn').addEventListener('click', openLint);
+$('lintCloseBtn').addEventListener('click', () => $('lintModal').classList.add('hidden'));
+$('lintRunBtn').addEventListener('click', () => renderLintResults(runMapLint()));
+$('lintModal').addEventListener('click', (e) => { if (e.target === $('lintModal')) $('lintModal').classList.add('hidden'); });
+$('lintBody').addEventListener('click', (e) => {
+  const btn = e.target instanceof HTMLElement ? e.target.closest('button') : null;
+  if (!btn) return;
+  $('lintModal').classList.add('hidden');
+  if (btn.dataset.lintObject !== undefined) focusLintObject(parseInt(btn.dataset.lintObject, 10));
+  else if (btn.dataset.lintZombie !== undefined) {
+    const i = parseInt(btn.dataset.lintZombie, 10);
+    selection.clear(); selectedHandle = { kind: 'zombie', index: i };
+    refreshSelectionOutline(); refreshInspector(); updateStatus();
+  } else if (btn.dataset.lintPlayer !== undefined) {
+    selection.clear(); selectedHandle = { kind: 'playerSpawn' };
+    refreshSelectionOutline(); refreshInspector(); updateStatus();
+  }
+});
+$('terrainEditorBtn').addEventListener('click', openTerrainEditor);
 for (const id of ['raise', 'lower', 'smooth', 'flatten']) {
   $(`terrain_${id}`).addEventListener('click', () => {
     terrainBrush.mode = id;
@@ -2585,6 +3529,7 @@ function resizeObserverInit() {
 
 function init() {
   setupBrushSwatches();
+  initDrawPreview();
   resizeObserverInit();
   resize();
   loadMap(currentMapId, { silent: true });
@@ -2606,7 +3551,13 @@ window.__editor = {
   addPrefabAt, rotateSelection, translateObject, rotateObject, objectCenter,
   undo, redo, saveCurrent, loadMap, setTool, rebuildWorld, refreshInspector,
   fitView, exportJs, exportJson, importText, clearGroundPaint,
-  brush, terrainBrush, toggleTopView, clearTerrain, enterInteriorFocus, exitInteriorFocus,
+  copySelection, pasteClipboard, rotateSelectionAroundPivot, runMapLint, openLint,
+  setScatterPrefab, setDrawMode: (m) => { drawMode = m; }, drawModeGet: () => drawMode,
+  prefabFootprint, scatterCanPlace, scatterStampAt, finishScatter,
+  get drawState() { return drawState; }, get scatterState() { return scatterState; },
+  get clipboard() { return clipboard; }, get scatterPrefab() { return scatterPrefab; },
+  get layerVisibility() { return layerVisibility; },
+  brush, terrainBrush, scatterBrush, toggleTopView, clearTerrain, enterInteriorFocus, exitInteriorFocus,
   get interiorFocus() { return interiorFocus; }, get camera() { return camera; }, get scene() { return scene; },
   get viewState() { return { panX, panZ, camYaw, camPitch, camDist, topView }; },
   get container() { return container; },

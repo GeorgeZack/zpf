@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ZPF — Heightmap Editor</title>
+<link rel="stylesheet" href="css/editor.css">
+<link rel="stylesheet" href="css/terrain-editor.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="editorApp">
+  <header id="topbar">
+    <div class="brand">
+      <span class="logo">▲</span>
+      <b>ZPF</b>
+      <span class="sub">HEIGHTMAP EDITOR</span>
+    </div>
+    <div class="tb-group">
+      <label class="selectWrap" title="Switch map">
+        <span>Map</span>
+        <select id="mapSelect"></select>
+      </label>
+      <button id="revertBtn" title="Discard edits and reload saved draft / source">Revert</button>
+    </div>
+    <div class="tb-group">
+      <button id="undoBtn" title="Undo (Ctrl+Z)">Undo</button>
+      <button id="redoBtn" title="Redo (Ctrl+Shift+Z)">Redo</button>
+    </div>
+    <div class="tb-group">
+      <button id="saveBtn" class="primary" title="Save terrain draft (Ctrl+S)">Save</button>
+      <button id="exportJsBtn" title="Download updated map module (.js)">Export JS</button>
+      <button id="levelEditorBtn" title="Open this map in the level editor">Level Editor →</button>
+      <button id="playBtn" title="Save draft and open in the game">Play</button>
+    </div>
+    <div class="tb-spacer"></div>
+    <div id="saveState" class="save-state saved">Saved</div>
+    <button id="helpBtn" class="ghost" title="Shortcuts">?</button>
+  </header>
+
+  <div id="workspace">
+    <aside id="leftPanel" class="panel te-left">
+      <div class="panel-header"><span>Terrain Tools</span><span class="muted" id="gridInfo"></span></div>
+      <div class="te-tabs">
+        <button id="tabSculpt" class="te-tab active">Sculpt</button>
+        <button id="tabPaint" class="te-tab">Texture paint</button>
+      </div>
+
+      <div id="sculptPanel" class="te-scroll">
+        <div class="te-section-title">Brush mode</div>
+        <div class="terrain-modes te-modes">
+          <button id="mode_raise" class="tool active" data-mode="raise">Raise</button>
+          <button id="mode_lower" class="tool" data-mode="lower">Lower</button>
+          <button id="mode_smooth" class="tool" data-mode="smooth">Smooth</button>
+          <button id="mode_flatten" class="tool" data-mode="flatten">Flatten</button>
+          <button id="mode_noise" class="tool" data-mode="noise">Noise</button>
+          <button id="mode_terrace" class="tool" data-mode="terrace">Terrace</button>
+          <button id="mode_erode" class="tool" data-mode="erode">Erode</button>
+          <button id="mode_grade" class="tool" data-mode="grade">Grade line</button>
+        </div>
+        <div class="slider-row">
+          <label for="brushSize">Brush size <span id="brushSizeVal">8.0 m</span></label>
+          <input id="brushSize" type="range" min="1" max="48" step="0.5" value="8">
+        </div>
+        <div class="slider-row">
+          <label for="brushStrength">Strength <span id="brushStrengthVal">3.5 m/s</span></label>
+          <input id="brushStrength" type="range" min="0.2" max="16" step="0.1" value="3.5">
+        </div>
+        <div class="slider-row">
+          <label for="brushFalloff">Falloff <span id="brushFalloffVal">60%</span></label>
+          <input id="brushFalloff" type="range" min="0.1" max="1" step="0.05" value="0.6">
+        </div>
+        <div class="slider-row">
+          <label for="terraceStep">Terrace step <span id="terraceStepVal">1.0 m</span></label>
+          <input id="terraceStep" type="range" min="0.25" max="4" step="0.25" value="1">
+        </div>
+
+        <div class="te-section-title">Display</div>
+        <div class="field-grid">
+          <div class="field"><label>Min height</label><input id="displayMin" type="number" step="1" value="-4"></div>
+          <div class="field"><label>Max height</label><input id="displayMax" type="number" step="1" value="12"></div>
+          <div class="field"><label>Contour step</label><input id="contourStep" type="number" step="0.5" min="0.5" value="2"></div>
+          <div class="field"><label>Slope rock &gt;</label><input id="rockSlope" type="number" step="0.05" min="0.1" value="0.55"></div>
+        </div>
+        <div class="te-checks">
+          <label class="toggle"><input id="chkContours" type="checkbox" checked><span>Contours</span></label>
+          <label class="toggle"><input id="chkHillshade" type="checkbox" checked><span>Hillshade</span></label>
+          <label class="toggle"><input id="chkGrid" type="checkbox" checked><span>Grid</span></label>
+          <label class="toggle"><input id="chkTunnels" type="checkbox" checked><span>Tunnel map</span></label>
+        </div>
+
+        <div class="te-section-title">Heightmap PNG (8-bit grayscale)</div>
+        <div class="field-note" style="margin-top:0">Imported pixel brightness 0..255 maps linearly to the height range below. Export uses the same range.</div>
+        <div class="field-grid" style="margin-top:7px">
+          <div class="field"><label>PNG min m</label><input id="pngMin" type="number" step="1" value="-4"></div>
+          <div class="field"><label>PNG max m</label><input id="pngMax" type="number" step="1" value="12"></div>
+        </div>
+        <div class="te-action-row">
+          <button id="importPngBtn">Import PNG</button>
+          <button id="exportPngBtn">Export PNG</button>
+          <input id="pngFile" type="file" accept="image/png,image/*" hidden>
+        </div>
+        <label class="toggle te-invert"><input id="pngInvert" type="checkbox"><span>Invert imported PNG</span></label>
+        <div class="te-action-row">
+          <button id="exportHeightsBtn">Export heights JSON</button>
+          <button id="smoothAllBtn">Smooth all</button>
+        </div>
+        <div class="te-action-row">
+          <button id="autoRockBtn">Auto rock on slopes</button>
+          <button id="resetTerrainBtn" class="danger-ghost">Reset flat</button>
+        </div>
+        <div class="field-note">Grade line: drag a start→end line; the strip is flattened to a linear grade between the endpoint heights. Tunnels cut terrain openings automatically in-game.</div>
+      </div>
+
+      <div id="paintPanel" class="te-scroll hidden">
+        <div class="te-section-title">Terrain texture brushes</div>
+        <div id="paintSwatches" class="swatches"></div>
+        <div class="slider-row">
+          <label for="paintSize">Brush size <span id="paintSizeVal">3.0 m</span></label>
+          <input id="paintSize" type="range" min="0.5" max="24" step="0.1" value="3">
+        </div>
+        <div class="slider-row">
+          <label for="paintOpacity">Opacity <span id="paintOpacityVal">85%</span></label>
+          <input id="paintOpacity" type="range" min="0.1" max="1" step="0.05" value="0.85">
+        </div>
+        <div class="te-action-row">
+          <button id="clearPaintBtn" class="danger-ghost">Clear terrain paint</button>
+        </div>
+        <div class="field-note">Painted texture strokes are stored in <code>map.groundPaint</code>, draped over the sculpted terrain in-game. Use Auto rock on slopes in the Sculpt tab to blanket steep faces with rock.</div>
+      </div>
+
+      <div class="panel-foot">Left-drag sculpt/paint · right/middle-drag pan · wheel zoom · WASD pan · F fit · [ / ] brush size</div>
+    </aside>
+
+    <main id="viewport">
+      <canvas id="terrainCanvas"></canvas>
+      <div id="teLegend" class="te-legend"></div>
+      <div id="statusbar" class="status-bar">
+        <span id="statusCursor">x 0.0 · z 0.0</span>
+        <span id="statusStats"></span>
+        <span id="statusZoom"></span>
+      </div>
+    </main>
+
+    <aside id="rightPanel" class="panel">
+      <div class="panel-header"><span>Terrain Info</span></div>
+      <div id="terrainInfo" class="inspector"></div>
+    </aside>
+  </div>
+
+  <div id="toast"></div>
+
+  <div id="helpModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head"><span>Heightmap editor shortcuts</span><button id="helpCloseBtn" class="ghost">✕</button></div>
+      <div class="shortcut-grid">
+        <div><kbd>1..8</kbd> Brush modes (Raise…Grade)</div>
+        <div><kbd>Q</kbd> / <kbd>E</kbd> Shrink / grow brush</div>
+        <div><kbd>Left-drag</kbd> Sculpt or paint</div>
+        <div><kbd>Right / middle-drag</kbd> Pan map</div>
+        <div><kbd>Wheel</kbd> Zoom toward cursor</div>
+        <div><kbd>W A S D</kbd> Pan map</div>
+        <div><kbd>F</kbd> Fit map</div>
+        <div><kbd>G</kbd> Toggle grid</div>
+        <div><kbd>C</kbd> Toggle contours</div>
+        <div><kbd>Ctrl + Z</kbd> Undo</div>
+        <div><kbd>Ctrl + Shift + Z</kbd> / Ctrl+Y Redo</div>
+        <div><kbd>Ctrl + S</kbd> Save draft</div>
+        <div><kbd>Esc</kbd> Cancel grade line / close modal</div>
+      </div>
+    </div>
+  </div>
+</div>
+<script type="module" src="js/terrain-editor.js"></script>
+</body>
+</html>

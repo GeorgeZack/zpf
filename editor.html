@@ -38,7 +38,8 @@
       <button id="exportJsBtn" title="Download this map as a JS module">Export JS</button>
       <button id="importBtn" title="Import a map JSON or module file">Import</button>
       <input type="file" id="importFile" accept=".json,.js,application/json,text/javascript" hidden>
-      <button id="playBtn" title="Save draft and open in the game">Play</button>
+      <button id="terrainEditorBtn" title="Open the dedicated heightmap / terrain editor">Heightmap →</button>
+      <button id="playBtn" title="Save draft and open/reload in the game">Play</button>
     </div>
     <div class="tb-spacer"></div>
     <div id="saveState" class="save-state saved">Saved</div>
@@ -49,7 +50,8 @@
     <aside id="leftPanel" class="panel">
       <div class="panel-header"><span>Prefabs</span><span class="muted" id="prefabCount"></span></div>
       <div class="search-wrap">
-        <input id="paletteSearch" type="search" placeholder="Search prefabs…" autocomplete="off">
+        <input id="paletteSearch" type="search" placeholder="Search prefabs, tags…" autocomplete="off">
+        <div id="paletteFilters" class="palette-filters"></div>
       </div>
       <div id="palette" class="palette"></div>
       <div class="panel-foot">Drag a prefab onto the map · double-click to place at view centre</div>
@@ -61,13 +63,18 @@
 
       <div id="toolbar" class="floating-bar">
         <button id="toolSelect" class="tool active" title="Select / move / rotate (V)">Select</button>
+        <button id="toolDraw" class="tool" title="Draw walls, fences, tightropes or roads (B)">Draw</button>
+        <button id="toolScatter" class="tool" title="Scatter-brush prefabs (N)">Scatter</button>
         <button id="toolPaint" class="tool" title="Paint ground textures (P)">Paint</button>
         <button id="toolTerrain" class="tool" title="Sculpt heightfield terrain (R)">Terrain</button>
         <span class="bar-sep"></span>
         <button id="rotLBtn" title="Rotate left (Q)">Rot L</button>
         <button id="rotRBtn" title="Rotate right (E)">Rot R</button>
+        <button id="pivotLBtn" title="Rotate selection around group pivot (Alt+Q)">Pivot L</button>
+        <button id="pivotRBtn" title="Rotate selection around group pivot (Alt+E)">Pivot R</button>
         <button id="dupBtn" title="Duplicate selection (Ctrl+D)">Dup</button>
         <button id="delBtn" title="Delete selection (Del)">Del</button>
+        <button id="lintBtn" title="Validate map (spawns, overlaps, reachability, tunnels)">Validate</button>
         <span class="bar-sep"></span>
         <label class="toggle" title="Show grid (G)"><input type="checkbox" id="gridToggle" checked><span>Grid</span></label>
         <label class="toggle" title="Snap moves to grid"><input type="checkbox" id="snapToggle" checked><span>Snap</span></label>
@@ -86,6 +93,36 @@
         <span class="bar-sep"></span>
         <button id="fitBtn" title="Zoom to fit (F)">Fit</button>
         <button id="viewBtn" title="Toggle top-down / 3D orbit view (T)">Top</button>
+      </div>
+
+      <div id="drawPanel" class="floating-panel hidden draw-panel">
+        <div class="panel-title">Draw tool</div>
+        <div class="terrain-modes">
+          <button id="draw_wall" class="tool active" data-draw="wall" title="Axis-aligned climbable wall run">Wall</button>
+          <button id="draw_fence" class="tool" data-draw="fence" title="Axis-aligned fence run">Fence</button>
+          <button id="draw_tightrope" class="tool" data-draw="tightrope" title="Tightrope between two surfaces">Tightrope</button>
+          <button id="draw_paintline" class="tool" data-draw="paintline" title="Straight textured road/strip using the paint brush">Paint road</button>
+        </div>
+        <div class="hint">Left-drag start → end. Wall/fence snap to the dominant axis; tightrope endpoints snap to the surface below; paint road uses the Paint brush texture/size/opacity.</div>
+      </div>
+
+      <div id="scatterPanel" class="floating-panel hidden scatter-panel">
+        <div class="panel-title">Scatter brush</div>
+        <div class="scatter-current">Asset: <span id="scatterPrefabLabel">none — select an object and click below</span></div>
+        <div class="brush-actions"><button id="scatterUseSelected">Use selected prefab</button><button id="scatterClearPrefab" class="danger-ghost">Clear</button></div>
+        <div class="slider-row">
+          <label for="scatterSize">Brush size <span id="scatterSizeVal">6.0 m</span></label>
+          <input id="scatterSize" type="range" min="1" max="40" step="0.5" value="6">
+        </div>
+        <div class="slider-row">
+          <label for="scatterDensity">Density <span id="scatterDensityVal">0.45</span></label>
+          <input id="scatterDensity" type="range" min="0.05" max="2" step="0.05" value="0.45">
+        </div>
+        <div class="te-checks">
+          <label class="toggle"><input id="scatterRot" type="checkbox" checked><span>Random rotation</span></label>
+          <label class="toggle"><input id="scatterScale" type="checkbox"><span>Random scale</span></label>
+        </div>
+        <div class="hint">Left-drag over the map to scatter copies. Collisions and tunnel openings are skipped automatically. One undo step per stroke.</div>
       </div>
 
       <div id="terrainPanel" class="floating-panel hidden">
@@ -149,6 +186,16 @@
 
   <div id="toast"></div>
 
+  <div id="lintModal" class="modal hidden">
+    <div class="modal-card lint-card">
+      <div class="modal-head"><span>Map validation</span><button id="lintCloseBtn" class="ghost">✕</button></div>
+      <div id="lintBody" class="lint-body"></div>
+      <div class="te-action-row" style="margin-top:12px">
+        <button id="lintRunBtn">Run validation again</button>
+      </div>
+    </div>
+  </div>
+
   <div id="helpModal" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head"><span>Editor shortcuts</span><button id="helpCloseBtn" class="ghost">✕</button></div>
@@ -170,6 +217,10 @@
         <div><kbd>Q</kbd> / <kbd>E</kbd> Rotate selection</div>
         <div><kbd>Ctrl + D</kbd> Duplicate selection</div>
         <div><kbd>Delete</kbd> / <kbd>Backspace</kbd> Delete selection</div>
+        <div><kbd>Alt + Q / E</kbd> Rotate selection around group pivot</div>
+        <div><kbd>B</kbd> Draw tool (wall / fence / tightrope / paint road)</div>
+        <div><kbd>N</kbd> Scatter brush tool</div>
+        <div><kbd>Ctrl + C</kbd> / <kbd>Ctrl + V</kbd> Copy / paste selection at cursor</div>
         <div><kbd>Ctrl + Z</kbd> Undo</div>
         <div><kbd>Ctrl + Shift + Z</kbd> / <kbd>Ctrl + Y</kbd> Redo</div>
         <div><kbd>Ctrl + S</kbd> Save draft</div>

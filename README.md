@@ -125,12 +125,31 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
   rearrange, Shift+click to toggle multiple, or **left-drag empty space to
   box-select** (Shift+drag adds). Dragging any selected object or using the
   arrow keys moves the whole selection together.
+- **Palette**: category filters + tag-aware search, and procedurally drawn
+  prefab thumbnails/tooltips from `js/prefab-manifest.js`. Layer visibility
+  toggles in the map Inspector hide whole categories while authoring.
 - **Rotate / duplicate / delete** with the toolbar or `Q` / `E`, `Ctrl+D`,
   `Delete`. Buildings and interior pieces rotate freely in **1° steps** — their
   oriented colliders (OBB), roof slopes and eave climb lips rotate with them
   in-game. Stalls, gates and siege engines use 90° steps; props and flags use
   configurable steps; walls toggle axis; fence runs and tightrope endpoints
-  rotate around their midpoint.
+  rotate around their midpoint. **Alt+Q / Alt+E** (or Pivot L/R) rotates the
+  whole selection around its group pivot.
+- **Copy/paste** — `Ctrl+C` copies the selection; `Ctrl+V` pastes it at the
+  cursor with relative offsets preserved.
+- **Draw tool (`B`)** — drag to create axis-aligned walls or fences, tightropes
+  anchored to the surface under each endpoint, or a texture-painted road strip
+  using the current Paint brush settings.
+- **Scatter brush (`N`)** — pick an asset with **Use selected prefab**, then
+  drag to scatter copies inside the brush with adjustable size, density, random
+  rotation and optional random scale. Collisions and tunnel openings are
+  skipped automatically; each stroke is one undo step.
+- **Validation (`Validate`)** — map lint modal checks blocked player/zombie
+  spawns, building footprint overlaps, out-of-bounds objects, tunnel entries
+  without flat/valid terrain and ground reachability (flood-fill from spawn);
+  results are clickable to select the offending object/spawn.
+- **Named snapshots & camera views** — save/restore up to 12 in-browser
+  snapshots of the map and bookmark camera angles from the map Inspector.
 - **Interior focus (dollhouse cutaway)**: with a hollow building selected, press
   `I`, the **Edit interior (dollhouse)** Inspector button, or pick it from the
   toolbar flow. Exterior objects/ground/markers are hidden, the roof and
@@ -169,20 +188,20 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
   Terrain tool) so the ground mesh is cut for below-ground passages. Flatten
   terrain under a tunnel footprint first for clean entrances.
 - **Ground texture painting**: press `P` (or the Paint button) and brush
-  Cobble, Dirt, Grass, Mud, Ash, Blood or Eraser onto the ground with adjustable
-  size and opacity. Strokes are stored in world space in `map.groundPaint` and
-  replay identically in the editor and in-game (rendered as a transparent
-  overlay plane at `y = 0.06`). The same brush engine in `js/ground-paint.js`
-  is designed to be reused later for projected building decals (e.g. blood
-  splatters wrapping onto walls and ground).
+  Cobble, Dirt, Grass, Mud, Ash, Blood, Rock, Moss, Sand, Snow or Eraser onto
+  the ground with adjustable size and opacity. Strokes are stored in world
+  space in `map.groundPaint` and replay identically in the editor and in-game
+  (draped over the terrain when a heightfield exists). The same brush engine in
+  `js/ground-paint.js` is designed to be reused later for projected building
+  decals (e.g. blood splatters wrapping onto walls and ground).
 - **Spawns**: drag the green player-spawn arrow and red zombie-spawn markers,
   add/delete zombie spawns from the inspector.
 - **Save / load**: `Save` (`Ctrl+S`) writes a local draft to `localStorage`;
   `map.js` automatically loads saved drafts over built-in maps (use `?source=1`
   to ignore drafts, or Revert in the editor to restore the source).
   `Export JS` downloads a ready-to-use `js/maps/<id>.js` module; `Export JSON`
-  / `Import` exchange editable JSON/modules. `Play` saves and opens the map in
-  the game.
+  / `Import` exchange editable JSON/modules. `Play` saves and reuses/reloads a
+  game preview tab for quick live playtesting.
 - **3D view**: the editor uses a perspective orbit camera by default. `W A S D`
   moves the camera across the ground (`Shift` faster), right-drag orbits around
   the target, middle-drag / `Shift+right-drag` / `Space+drag` pans, wheel zooms
@@ -193,6 +212,33 @@ Open **`/editor.html`** (e.g. `http://localhost:8317/editor.html?map=market-town
   arrow-key nudge, palette search, unsaved indicator, and a `?` shortcuts
   panel. Inspector edits keep input focus while the world updates live.
 - Debug hooks are exposed at `window.__editor` for scripting/tests.
+
+## Heightmap / terrain editor
+
+Open **`/terrain.html`** (e.g. `http://localhost:8317/terrain.html?map=market-town`),
+or click **Heightmap →** in the level editor. It is a dedicated 2D heightfield
+authoring tool sharing the same maps, drafts and Export JS format:
+
+- **Sculpt brushes:** Raise, Lower, Smooth, Flatten, Noise (random roughing),
+  Terrace (quantized steps), Erode (thermal-style relaxation) and **Grade line**
+  (drag a start→end strip to flatten roads/ramps/tunnel approaches to a linear
+  grade between endpoint heights). Adjustable brush size, strength, falloff and
+  terrace step.
+- **PNG heightmap import/export:** 8-bit grayscale PNG brightness maps linearly
+  onto a configurable min/max height range (default −4…12 m), resampled to the
+  map grid; export uses the same range and writes `<map>-heightmap.png`.
+  Height grids can also be exported as JSON with full metadata.
+- **Preview:** hypsometric colour ramp with hillshade, slope rock tint,
+  contour lines (configurable interval), grid, and orange tunnel-footprint
+  overlays (with high-end markers for slopes/portals) so entrances align.
+- **Terrain texture painting:** brush Grass, Dirt, Cobble, Mud, Ash, Rock, Moss,
+  Sand, Snow or Erase into `map.groundPaint`; **Auto rock on slopes** blankets
+  cells steeper than the configurable slope threshold with rock texture.
+- **Undo/redo**, reset flat, smooth all, fit height range, live stats (min/max/
+  mean, non-zero cells, max slope), Save draft, Export JS, Open in Level Editor
+  and Play.
+- Map drafts are revision-aware: stale drafts from before a source update are
+  ignored automatically (use `?draft=1` to force one).
 
 ## Controls
 
@@ -515,11 +561,15 @@ chimneys, torches, trees or scenery left in the test area.
 ```
 index.html          page shell, HUD DOM, import map (three@0.160.0 CDN)
 editor.html         level editor page shell
+terrain.html        dedicated heightmap / terrain editor page shell
 css/style.css       HUD / overlay / crosshair / touch controls
 css/editor.css      level editor UI styling
+css/terrain-editor.css  heightmap editor styling
 js/game.js          renderer, controller, climbing/grapple/traversal, combat, debug tools
 js/batch.js         runtime static-mesh batching (chunk/material merges for game FPS)
-js/editor.js        top-down level editor (drag/drop, transforms, undo/redo, save/load)
+js/editor.js        level editor (drag/drop, draw/scatter, transforms, lint, snapshots, save/load)
+js/terrain-editor.js  heightfield editor (PNG I/O, advanced brushes, contour/hillshade, paint)
+js/prefab-manifest.js  palette metadata, tags, category colours and thumbnails
 js/ground-paint.js  shared world-space ground paint / decal brush engine
 js/prefabs.js       prefab catalog tree + builders (the object library)
 js/map.js           map registry + hand-authored village layout (spawns, bounds)

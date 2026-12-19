@@ -22,6 +22,10 @@ export const GROUND_TEXTURE_INFO = {
   mud: { label: 'Mud', tileM: 2.4 },
   ash: { label: 'Ash', tileM: 2.6 },
   blood: { label: 'Blood', tileM: 1.8 },
+  rock: { label: 'Rock', tileM: 2.6 },
+  moss: { label: 'Moss', tileM: 2.2 },
+  sand: { label: 'Sand', tileM: 2.4 },
+  snow: { label: 'Snow', tileM: 2.8 },
 };
 
 const tileCache = new Map();
@@ -37,6 +41,10 @@ function tileCanvas(name) {
   else if (name === 'mud') c = makeCustomTile('mud');
   else if (name === 'ash') c = makeCustomTile('ash');
   else if (name === 'blood') c = makeCustomTile('blood');
+  else if (name === 'rock') c = makeCustomTile('rock');
+  else if (name === 'moss') c = makeCustomTile('moss');
+  else if (name === 'sand') c = makeCustomTile('sand');
+  else if (name === 'snow') c = makeCustomTile('snow');
   else c = makeCustomTile('dirt');
   tileCache.set(name, c);
   return c;
@@ -94,6 +102,48 @@ function makeCustomTile(kind) {
     for (let i = 0; i < 10; i++) {
       const cx = 24 + r() * 208, cy = 24 + r() * 208, rad = 10 + r() * 30;
       for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) splat(cx + ox, cy + oy, rad);
+    }
+    x.globalAlpha = 1;
+  } else if (kind === 'rock') {
+    x.fillStyle = '#5c5a55'; x.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 160; i++) {
+      x.globalAlpha = 0.18 + r() * 0.3;
+      x.fillStyle = ['#46443f', '#77756e', '#3a3935', '#8a877d', '#65635c'][(r() * 5) | 0];
+      x.beginPath();
+      const w = 8 + r() * 42, h = 5 + r() * 24;
+      x.roundRect(r() * 256 - 20, r() * 256 - 12, w, h, 2 + r() * 4);
+      x.fill();
+    }
+    x.globalAlpha = 0.35; x.strokeStyle = '#2e2c29'; x.lineWidth = 1.5;
+    for (let i = 0; i < 30; i++) {
+      const px = r() * 256, py = r() * 256;
+      x.beginPath(); x.moveTo(px, py);
+      x.lineTo(px + (r() - 0.5) * 34, py + (r() - 0.5) * 28);
+      x.stroke();
+    }
+    x.globalAlpha = 1;
+  } else if (kind === 'moss') {
+    x.fillStyle = '#4d5f3c'; x.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 280; i++) {
+      x.globalAlpha = 0.16 + r() * 0.32;
+      x.fillStyle = ['#3a4a2c', '#657a45', '#566b3b', '#74894e'][(r() * 4) | 0];
+      x.beginPath(); x.arc(r() * 256, r() * 256, 2 + r() * 12, 0, 7); x.fill();
+    }
+    x.globalAlpha = 1;
+  } else if (kind === 'sand') {
+    x.fillStyle = '#a8956c'; x.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 240; i++) {
+      x.globalAlpha = 0.12 + r() * 0.22;
+      x.fillStyle = ['#bfae84', '#94815b', '#c7b78f', '#887650'][(r() * 4) | 0];
+      x.beginPath(); x.ellipse(r() * 256, r() * 256, 5 + r() * 24, 2 + r() * 7, r() * 3, 0, 7); x.fill();
+    }
+    x.globalAlpha = 1;
+  } else if (kind === 'snow') {
+    x.fillStyle = '#d7dde2'; x.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 220; i++) {
+      x.globalAlpha = 0.15 + r() * 0.3;
+      x.fillStyle = ['#eef2f5', '#c3cdd5', '#ffffff', '#b9c5cf'][(r() * 4) | 0];
+      x.beginPath(); x.arc(r() * 256, r() * 256, 3 + r() * 16, 0, 7); x.fill();
     }
     x.globalAlpha = 1;
   }
