@@ -479,7 +479,7 @@ camera.add(footGroup);
 // ---------------------------------------------------------------- DOM refs
 const $ = (id) => document.getElementById(id);
 const healthFill = $('healthFill'), healthText = $('healthText');
-const waveText = $('waveText'), killsText = $('killsText');
+const waveText = $('waveText');
 const hitmarker = $('hitmarker'), damageFlash = $('damageFlash');
 const overlay = $('overlay'), overlayTitle = $('overlayTitle'), overlayBtn = $('overlayBtn');
 const minimapCanvas = $('minimap');
@@ -488,6 +488,11 @@ const debugPanel = $('debugPanel'), debugText = $('debugText');
 const soundFill = $('soundFill'), soundState = $('soundState');
 const interestFill = $('interestFill'), interestState = $('interestState');
 const testHud = $('testHud');
+function setOverlay(show, controls = false) {
+  overlay.style.display = show ? 'flex' : 'none';
+  overlay.classList.toggle('show-controls', !!show && !!controls);
+  document.body.classList.toggle('overlay-open', !!show);
+}
 
 // ---------------------------------------------------------------- ?test=1 observation mode
 const TEST_CENTER = { x: (world.bounds.minX + world.bounds.maxX) / 2, z: (world.bounds.minZ + world.bounds.maxZ) / 2 };
@@ -606,7 +611,7 @@ function updateTestHud() {
 }
 function setupTestMode() {
   document.body.classList.add('test-mode');
-  overlay.style.display = 'none';
+  setOverlay(false);
   mode = 'playing';
   minimapOn = false;
   testBaitActive = true; testTime = 0; testHudTimer = 0;
@@ -660,7 +665,7 @@ let mode = DEMO ? 'playing' : 'menu'; // menu | playing | paused | dead
 // Flip to false when real damage is wanted again.
 const PLAYER_INVINCIBLE = true;
 let locked = false;
-let hp = 100, lastHurtT = 99, kills = 0;
+let hp = 100, lastHurtT = 99;
 let bobPhase = 0, bobBlend = 0, shakeAmt = 0, hitT = 0, damageFlashAmt = 0, landDip = 0;
 let stepAlt = false, elapsed = 0;
 let minimapOn = true;
@@ -4115,7 +4120,7 @@ function triggerSwarmDebugUI() {
   const r = triggerDebugSwarm(100);
   if (mode !== 'playing') {
     if (touchUI) {
-      overlay.style.display = 'none';
+      setOverlay(false);
       mode = 'playing';
     } else if (mode === 'menu' || mode === 'paused') {
       try { const pr = canvas.requestPointerLock(); if (pr && pr.catch) pr.catch(() => {}); } catch { /* ignore */ }
@@ -4717,7 +4722,6 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
   if (killed) {
     z.dead = true;
     z.deathT = 0;
-    kills++;
     director.intensity = Math.min(1, director.intensity + 0.05);
     hp = Math.min(100, hp + 4); // adrenaline: every kill feeds the fantasy
     sfx.zombieDie();
@@ -4747,7 +4751,7 @@ function damagePlayer(amount, fromX, fromZ) {
     document.exitPointerLock?.();
     overlayTitle.textContent = 'YOU DIED';
     overlayBtn.textContent = 'Rise & retry';
-    overlay.style.display = 'flex';
+    setOverlay(true, false);
     updateHUD(true);
   }
 }
@@ -5596,7 +5600,7 @@ function updateTorches(dt) {
 }
 
 // ---------------------------------------------------------------- HUD / minimap
-let lastHudHp = -1, lastHudStatus = '', lastHudKills = -1, hudPollT = 0;
+let lastHudHp = -1, lastHudStatus = '', hudPollT = 0;
 function updateHUD(force = false) {
   const hpInt = Math.ceil(hp);
   if (force || hpInt !== lastHudHp) {
@@ -5625,10 +5629,6 @@ function updateHUD(force = false) {
       waveText.textContent = statusTxt;
       waveText.style.color = huntingHordes > 0 ? '#ff6454' : activeHordes > 0 ? '#f0a24a' : '';
     }
-  }
-  if (force || kills !== lastHudKills) {
-    lastHudKills = kills;
-    killsText.textContent = `☠ ${kills}`;
   }
 }
 
@@ -5737,7 +5737,7 @@ function renderDebugInfo() {
     row('Player', `${player.pos.x.toFixed(1)}, ${player.pos.y.toFixed(2)}, ${player.pos.z.toFixed(1)} · ${spd.toFixed(2)} m/s`),
     row('Motion', `${motion} · vy ${player.vel.y.toFixed(2)} · yaw ${yawDeg.toFixed(0)}° · pitch ${pitchDeg.toFixed(0)}°`),
     row('Stealth', `${moveSneak ? 'sneaking' : 'normal'} · noise ${Math.round(soundLevel * 100)}% · crouch ${(crouchBlend * 100).toFixed(0)}%`),
-    row('Status', `${mode}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · HP ${Math.ceil(hp)} · kills ${kills}`),
+    row('Status', `${mode}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · HP ${Math.ceil(hp)}`),
     row('Map', `${world.mapName || world.mapId || 'unknown'} · ${innerWidth}×${innerHeight}`),
   ].join('\n');
 }
@@ -5766,7 +5766,7 @@ function updateDebugInfo(rawDt) {
 // ---------------------------------------------------------------- reset
 function resetGame() {
   removeZombieSprites();
-  hp = 100; lastHurtT = 99; kills = 0;
+  hp = 100; lastHurtT = 99;
   const spawnY = groundHeightAt(world.playerSpawn.x, world.playerSpawn.z, 1000);
   player.pos.set(world.playerSpawn.x, Number.isFinite(spawnY) ? spawnY : 0, world.playerSpawn.z);
   player.vel.set(0, 0, 0);
@@ -5798,7 +5798,7 @@ function startFromOverlay() {
   }
   if (touchUI) {
     // No pointer lock on touch — just play. Look is drag-based instead.
-    overlay.style.display = 'none';
+    setOverlay(false);
     if (mode === 'menu' || mode === 'paused') mode = 'playing';
     return;
   }
@@ -5806,7 +5806,7 @@ function startFromOverlay() {
     const r = canvas.requestPointerLock();
     if (r && r.catch) r.catch(() => {});
   } catch { /* pointer lock unavailable — stay in menu */ }
-  if (DEMO) { overlay.style.display = 'none'; mode = 'playing'; }
+  if (DEMO) { setOverlay(false); mode = 'playing'; }
 }
 
 overlay.addEventListener('click', startFromOverlay);
@@ -5820,21 +5820,21 @@ document.addEventListener('pointerlockchange', () => {
   if (TEST_MODE) {
     // Test mode never pauses or shows the menu on pointer-lock exit; the
     // observation camera simply stops capturing the mouse (click again to lock).
-    overlay.style.display = 'none';
+    setOverlay(false);
     if (mode !== 'dead') mode = 'playing';
     if (locked) testLookDragging = false;
     return;
   }
-  if (DEMO) { overlay.style.display = 'none'; if (mode !== 'dead') mode = 'playing'; return; }
+  if (DEMO) { setOverlay(false); if (mode !== 'dead') mode = 'playing'; return; }
   if (locked) {
-    overlay.style.display = 'none';
+    setOverlay(false);
     if (mode === 'menu' || mode === 'paused') mode = 'playing';
   } else if (mode === 'playing') {
     mode = 'paused';
     mouse.down = false; mouse.right = false; grappleKey = false; releaseGrapple(false);
     overlayTitle.textContent = 'Paused';
     overlayBtn.textContent = 'Back to the fight';
-    overlay.style.display = 'flex';
+    setOverlay(true, true); // keybind reminders only on the pause screen
   }
 });
 
@@ -5911,7 +5911,7 @@ addEventListener('keydown', (e) => {
   if (e.code === 'Enter' && overlay.style.display !== 'none' && !DEMO) startFromOverlay();
   if (e.code === 'KeyR' && (mode === 'playing' || mode === 'dead')) {
     resetGame();
-    if (mode === 'dead') { mode = 'menu'; overlay.style.display = 'flex'; }
+    if (mode === 'dead') { mode = 'menu'; setOverlay(true, false); }
   }
 });
 addEventListener('keyup', (e) => {
@@ -6026,7 +6026,7 @@ bindTouchBtn('btnPause', () => {
   releaseGrapple(false);
   overlayTitle.textContent = 'Paused';
   overlayBtn.textContent = 'Back to the fight';
-  overlay.style.display = 'flex';
+  setOverlay(true, true); // keybind reminders only on the pause screen
 });
 
 // ---------------------------------------------------------------- main loop
@@ -6034,10 +6034,10 @@ resetGame();
 if (TEST_MODE) {
   setupTestMode();
 } else if (DEMO) {
-  overlay.style.display = 'none';
+  setOverlay(false);
   mode = 'playing';
 } else {
-  overlay.style.display = 'flex';
+  setOverlay(true, false);
   mode = 'menu';
 }
 

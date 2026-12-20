@@ -315,7 +315,7 @@ work the same as on desktop — tap `JUMP` at the banner to catch, again to fly.
   zombies, active/hunting/flow-ready hordes + lone-zombie count, player position + speed,
   motion state (`grounded`, `airborne`, `hanging`, `climbing`, `wall-run`,
   `rope-hang`, `flag-swing`, `grapple`, `tightrope`), velocity/yaw/pitch,
-  stealth/sneak/noise/crouch, mode/invincible/wave/HP/kills and map/viewport
+  stealth/sneak/noise/crouch, mode/invincible/wave/HP and map/viewport
   size. The overlay is purely
   observational (`pointer-events: none`) and F1 is suppressed from browser help.
 - **From the console** (`window.__zpf`):
@@ -552,9 +552,14 @@ chimneys, torches, trees or scenery left in the test area.
 - **Waves** — clear the targets and a slightly larger band of independent
   zombies shambles in; whoever clusters together becomes a growing horde.
 - **Menus & pause** — the start/pause/death overlay is intentionally minimal:
-  title, action button and a compact key list only. Pausing freezes the camera
-  exactly where the player was (no jump back to spawn or attract pan).
-- **Sound** — tiny WebAudio synth SFX, no audio files.
+  title and action button, with the compact key list shown only on the pause
+  screen (the always-on keybind reminder strip and the gameplay view are hidden
+  while any overlay is open). Pausing freezes the camera exactly where the
+  player was (no jump back to spawn or attract pan). The bottom-left HUD shows
+  health, horde/pack status, sound and zombie-interest meters — no kill counter.
+- **Audio disabled** — `js/audio.js` keeps `AUDIO_ENABLED = false`: no
+  AudioContext is created and every `Sfx` method is a no-op (ambience, steps,
+  groans, melee, horde swell, etc.).
 
 ## Layout
 
@@ -578,7 +583,7 @@ js/world.js         map builder: instantiates catalog, registers colliders & tra
 js/collision.js     shared 2D circle/OBB/ray collision helpers
 js/textures.js      procedural canvas textures (ground, grass, wood, moon...)
 js/sprites.js       baked zombie sprite atlas lookup, corpse, fists, flames...
-js/audio.js         WebAudio synth SFX
+js/audio.js         Sfx API (currently disabled/no-op)
 assets/zombies/     Quaternius CC0 zombie GLB + license + baked sprite atlas
 tools/bake-zombie.*  Three.js headless sprite baker (rebuilds the atlas)
 vendor/addons/      vendored Three.js GLTFLoader/BufferGeometryUtils for baking

@@ -1,4 +1,8 @@
 // Tiny procedural WebAudio synth — no audio assets needed.
+// Audio is intentionally disabled for now: no AudioContext is created and
+// every Sfx call below stays a no-op while this flag is false.
+const AUDIO_ENABLED = false;
+
 export class Sfx {
   constructor() {
     this.ctx = null;
@@ -9,6 +13,7 @@ export class Sfx {
   }
 
   ensure() {
+    if (!AUDIO_ENABLED) return;
     if (this.ctx) {
       if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
       return;

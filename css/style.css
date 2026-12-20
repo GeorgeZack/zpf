@@ -118,11 +118,6 @@ html, body {
   letter-spacing: 0.06em;
   color: #f0dfb2;
 }
-#killsText {
-  font-size: 17px;
-  color: #d8b98a;
-  margin-top: 2px;
-}
 #stealthWrap {
   width: 156px;
   text-shadow: 0 2px 6px #000;
@@ -174,6 +169,8 @@ html, body {
   position: absolute; left: 14px; top: 14px;
   z-index: 35;
   pointer-events: none;
+  max-width: calc(100vw - 28px);
+  overflow: hidden;
   white-space: pre;
   padding: 8px 11px;
   background: rgba(14, 11, 9, 0.82);
@@ -188,7 +185,6 @@ body.test-mode #hud,
 body.test-mode #minimap,
 body.test-mode #crosshair,
 body.test-mode #hitmarker,
-body.test-mode #controlsHint,
 body.test-mode #swarmDebugBtn,
 body.test-mode #touchControls,
 body.test-mode #overlay { display: none !important; }
@@ -258,22 +254,21 @@ body.touch-ui #debugPanel { left: 12px; top: 66px; transform: none; }
   #swarmDebugBtn { left: 12px; bottom: 86px; padding: 6px 8px; font-size: 10px; }
 }
 
-#controlsHint {
-  position: absolute; left: 50%; bottom: 14px;
-  transform: translateX(-50%);
-  font-size: 12.5px;
-  letter-spacing: 0.08em;
-  color: rgba(226, 208, 170, 0.75);
-  text-shadow: 0 1px 4px #000;
-  pointer-events: none;
-  z-index: 6;
-  white-space: nowrap;
-}
 @media (max-width: 760px) {
-  #controlsHint { display: none; }
   #healthBar { width: 150px; }
   #minimap { width: 130px; height: 90px; }
 }
+
+/* Keep the play view clean while the title / pause / death overlay is up. */
+body.overlay-open #hud,
+body.overlay-open #minimap,
+body.overlay-open #crosshair,
+body.overlay-open #hitmarker,
+body.overlay-open #damageFlash,
+body.overlay-open #swarmDebugBtn,
+body.overlay-open #touchControls,
+body.overlay-open #topRightControls,
+body.overlay-open #debugPanel { display: none !important; }
 
 /* start / pause / death overlay */
 #overlay, #loadError {
@@ -323,8 +318,9 @@ body.touch-ui #debugPanel { left: 12px; top: 66px; transform: none; }
   margin-top: 12px;
 }
 #loadError { cursor: default; }
+/* Keybind reminders belong only on the pause screen. */
 .panel .controls {
-  display: flex;
+  display: none;
   flex-wrap: wrap;
   justify-content: center;
   gap: 5px 13px;
@@ -332,12 +328,12 @@ body.touch-ui #debugPanel { left: 12px; top: 66px; transform: none; }
   color: #c9b995;
   margin-bottom: 0;
 }
+#overlay.show-controls .panel .controls { display: flex; }
 .panel .controls b { color: #f0dfb2; }
 
 /* ---------- touch controls (shown only in touch UI mode) ---------- */
 #touchControls { display: none; }
 body.touch-ui #touchControls { display: block; }
-body.touch-ui #controlsHint { display: none; }
 
 /* Floating movement stick: JS positions it under the player's thumb wherever
    they first touch the left half of the screen. */
@@ -406,17 +402,21 @@ body.touch-ui #controlsHint { display: none; }
   z-index: 15;
 }
 
-/* touch HUD: keep clear of the joystick + buttons */
+/* touch HUD: keep well clear of the floating joystick + action buttons */
 body.touch-ui #hud {
-  bottom: 158px; left: max(14px, env(safe-area-inset-left));
-  gap: 8px 12px; flex-wrap: wrap;
+  bottom: calc(max(20px, env(safe-area-inset-bottom)) + 180px);
+  left: max(14px, env(safe-area-inset-left));
+  gap: 8px 10px; flex-wrap: wrap;
   max-width: calc(100vw - 28px - env(safe-area-inset-right));
 }
 body.touch-ui #healthBar { width: 128px; }
 body.touch-ui #healthText { font-size: 19px; }
 body.touch-ui #waveText { font-size: 15px; }
-body.touch-ui #killsText { font-size: 14px; }
 body.touch-ui #minimap { width: 118px; height: 84px; }
-body.touch-ui #stealthWrap { width: 108px; }
-body.touch-ui #stealthWrap .hud-label { letter-spacing: 0.06em; gap: 4px; }
-body.touch-ui #hud { gap: 12px; }
+body.touch-ui #stealthWrap { width: 124px; }
+body.touch-ui #stealthWrap .hud-label { letter-spacing: 0.02em; gap: 2px; font-size: 9px; }
+body.touch-ui #stealthWrap .hud-label span:last-child { font-size: 8.5px; letter-spacing: 0.01em; }
+body.touch-ui #stealthWrap .lbl-long { display: none; }
+@media (max-width: 480px) {
+  #testHud { font-size: 11px; }
+}
