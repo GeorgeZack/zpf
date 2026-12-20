@@ -21,6 +21,13 @@ You need a local HTTP server (ES modules + pointer lock don't work from
 Add `?demo=1` for an autopilot scene (camera drifts, fists swing at wandering
 zombies) — handy for screenshots or a quick look.
 
+Open **`?fly=1`** (aliases `?flying=1`, `?flight=1`) for free-flight mode:
+you start hovering 8 m above the spawn with no gravity or collision. `WASD`
+flies relative to your view, `Space` rises, `C` / `Ctrl` descends, and holding
+**`Shift` boosts speed from 14 m/s to 90 m/s** for extremely fast travel
+across the map. Click the canvas to capture the mouse for look (click-drag
+also works; `Esc` releases/pauses as usual).
+
 ## Maps
 
 The default is the compact test village (`js/map.js`). A second, much larger

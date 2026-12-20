@@ -9,6 +9,11 @@ import { colliderLocalPoint, colliderLocalToWorldPoint, colliderLocalToWorldDir,
 const params = new URLSearchParams(location.search);
 const DEMO = params.has('demo') || params.has('autostart');
 const TEST_MODE = params.get('test') !== null && params.get('test') !== '0';
+// Free-fly mode (`?fly=1`, aliases `?flying=1` / `?flight=1`): no gravity or
+// collision, WASD flies relative to the view, Space/C rise & descend, and
+// holding Shift boosts movement to FLY_SHIFT_SPEED.
+const flyParam = params.get('fly') ?? params.get('flying') ?? params.get('flight');
+const FLY_MODE = !TEST_MODE && !DEMO && flyParam !== null && flyParam !== '0';
 // Debug tools: collision wireframes (B / ?boxes=1) and third-person camera (T / ?tp=1).
 let debugBoxes = params.get('boxes') === '1' || params.get('debug') === '1';
 let thirdPerson = params.get('tp') === '1' || params.get('thirdperson') === '1';
@@ -728,6 +733,12 @@ const grapple = {
   ropeLen: 0, cool: 0, visualT: 0, visualDur: 0.22,
 };
 const GRAV = 22, JUMP_VEL = 7.4;
+// Flight: comfortable cruise speed and a very fast Shift boost.
+const FLY_SPEED = 14;
+const FLY_SHIFT_SPEED = 90;
+const FLY_START_ALT = 8;
+const FLY_MIN_Y = -12, FLY_MAX_Y = 160, FLY_BOUNDS_PAD = 24;
+let flyLookDragging = false, flyLookLastX = 0, flyLookLastY = 0;
 const FALL_SAFE_SPEED = 11.0;      // impact speed below this (~2.75m drop) is safe
 const FALL_DAMAGE_PER_SPEED = 4.5; // HP per m/s above the safe landing speed
 
@@ -1116,7 +1127,7 @@ function raySolid3(o, d, b, maxT) {
 }
 
 function tryFireGrapple() {
-  if (mode !== 'playing' || DEMO || grapple.active || grapple.cool > 0 || climb || hang) return;
+  if (FLY_MODE || mode !== 'playing' || DEMO || grapple.active || grapple.cool > 0 || climb || hang) return;
   const o = _eye.set(player.pos.x, player.pos.y + 1.62, player.pos.z);
   const d = eyeDir();
   let bestT = 36, hit = false;
@@ -5326,6 +5337,80 @@ function updateFists(dt, speedFactor) {
   fistR.group.visible = !thirdPerson;
 }
 
+function updateFlyPlayer(dt) {
+  // Free flight: detach from ground/climb/rope/grapple states, ignore gravity
+  // and world collision, and move immediately in the view-relative direction.
+  onGround = false; climbArmed = false; jumpBufT = 0; coyoteT = 0;
+  climb = null; hang = null; ropeWalk = null; ropeHang = null; flagSwing = null;
+  wallRun.active = false; wallRunRoll = 0;
+  grapple.active = false; grapple.held = false; grapple.visualT = 0;
+  const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || (touchUI && touch.mag > 0.92);
+  moveSprint = boost;
+  moveSneak = false;
+  const speed = boost ? FLY_SHIFT_SPEED : FLY_SPEED;
+
+  let mf = 0, ms = 0, my = 0;
+  if (keys.has('KeyW') || keys.has('ArrowUp')) mf += 1;
+  if (keys.has('KeyS') || keys.has('ArrowDown')) mf -= 1;
+  if (keys.has('KeyD') || keys.has('ArrowRight')) ms += 1;
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) ms -= 1;
+  if (keys.has('Space')) my += 1;
+  if (keys.has('KeyC') || keys.has('KeyZ') || keys.has('ControlLeft') || keys.has('ControlRight')) my -= 1;
+  if (touchUI) { mf += -touch.y; ms += touch.x; }
+
+  const f = fwdVec(player.yaw);
+  const rx = Math.cos(player.yaw), rz = -Math.sin(player.yaw);
+  let wx = f.x * mf + rx * ms;
+  let wz = f.z * mf + rz * ms;
+  const wl = Math.hypot(wx, wz);
+  if (wl > 1) { wx /= wl; wz /= wl; }
+  const total = Math.hypot(wx, wz, my);
+  const n = total > 1 ? 1 / total : 1;
+  const wishX = wx * n * speed;
+  const wishY = my * n * speed;
+  const wishZ = wz * n * speed;
+  const k = 1 - Math.exp(-20 * dt);
+  player.vel.x += (wishX - player.vel.x) * k;
+  player.vel.y += (wishY - player.vel.y) * k;
+  player.vel.z += (wishZ - player.vel.z) * k;
+
+  player.pos.x += player.vel.x * dt;
+  player.pos.y += player.vel.y * dt;
+  player.pos.z += player.vel.z * dt;
+  const minX = bounds.minX - FLY_BOUNDS_PAD, maxX = bounds.maxX + FLY_BOUNDS_PAD;
+  const minZ = bounds.minZ - FLY_BOUNDS_PAD, maxZ = bounds.maxZ + FLY_BOUNDS_PAD;
+  if (player.pos.x < minX) { player.pos.x = minX; if (player.vel.x < 0) player.vel.x = 0; }
+  else if (player.pos.x > maxX) { player.pos.x = maxX; if (player.vel.x > 0) player.vel.x = 0; }
+  if (player.pos.z < minZ) { player.pos.z = minZ; if (player.vel.z < 0) player.vel.z = 0; }
+  else if (player.pos.z > maxZ) { player.pos.z = maxZ; if (player.vel.z > 0) player.vel.z = 0; }
+  if (player.pos.y < FLY_MIN_Y) { player.pos.y = FLY_MIN_Y; if (player.vel.y < 0) player.vel.y = 0; }
+  else if (player.pos.y > FLY_MAX_Y) { player.pos.y = FLY_MAX_Y; if (player.vel.y > 0) player.vel.y = 0; }
+  player.pitch = THREE.MathUtils.clamp(player.pitch, -1.45, 1.45);
+
+  // Level the viewmodel and silence footsteps/noise while airborne.
+  bobBlend += (0 - bobBlend) * Math.min(1, dt * 8);
+  crouchBlend += (0 - crouchBlend) * Math.min(1, dt * 8);
+  landDip *= Math.exp(-6.5 * dt);
+  shakeAmt *= Math.exp(-5.5 * dt);
+  soundPulse *= Math.exp(-3.5 * dt);
+  soundLevel += (0 - soundLevel) * Math.min(1, dt * 4);
+
+  const baseFov = BASE_FOV();
+  const targetFov = baseFov + (boost && total > 0.05 ? 12 : 0);
+  if (Math.abs(camera.fov - targetFov) > 0.05) {
+    camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 7);
+    camera.updateProjectionMatrix();
+  }
+  if (thirdPerson) {
+    updateThirdPersonCamera(dt);
+  } else {
+    const strafe = player.vel.x * rx + player.vel.z * rz;
+    const roll = THREE.MathUtils.clamp(-strafe * 0.0007, -0.03, 0.03);
+    camera.position.set(player.pos.x, player.pos.y + 1.62, player.pos.z);
+    camera.rotation.set(player.pitch, player.yaw, roll);
+  }
+}
+
 function readWish() {
   const f = fwdVec(player.yaw);
   const r = { x: Math.cos(player.yaw), z: -Math.sin(player.yaw) };
@@ -5344,6 +5429,13 @@ function readWish() {
 
 // ---------------------------------------------------------------- player update
 function updatePlayer(dt) {
+  if (FLY_MODE && mode === 'playing') {
+    updateFlyPlayer(dt);
+    updateFists(dt, 0.15);
+    updateGrappleVisual(dt);
+    updatePickups(dt);
+    return 0.15;
+  }
   const sneakNow = !DEMO && mode === 'playing' && (keys.has('KeyC') || touchSneak);
   moveSneak = sneakNow;
   moveSprint = false;
@@ -5712,7 +5804,7 @@ function renderDebugInfo() {
     else if (h.mode === 'sweeping') sweepingHordes++;
     else huntingHordes++;
   }
-  let motion = onGround ? 'grounded' : 'airborne';
+  let motion = FLY_MODE ? 'flying' : (onGround ? 'grounded' : 'airborne');
   if (hang) motion = 'hanging';
   else if (climb) motion = 'climbing';
   else if (ropeWalk) motion = 'tightrope';
@@ -5737,7 +5829,7 @@ function renderDebugInfo() {
     row('Player', `${player.pos.x.toFixed(1)}, ${player.pos.y.toFixed(2)}, ${player.pos.z.toFixed(1)} · ${spd.toFixed(2)} m/s`),
     row('Motion', `${motion} · vy ${player.vel.y.toFixed(2)} · yaw ${yawDeg.toFixed(0)}° · pitch ${pitchDeg.toFixed(0)}°`),
     row('Stealth', `${moveSneak ? 'sneaking' : 'normal'} · noise ${Math.round(soundLevel * 100)}% · crouch ${(crouchBlend * 100).toFixed(0)}%`),
-    row('Status', `${mode}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · HP ${Math.ceil(hp)}`),
+    row('Status', `${mode}${FLY_MODE ? ' · FLY' : ''}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · HP ${Math.ceil(hp)}`),
     row('Map', `${world.mapName || world.mapId || 'unknown'} · ${innerWidth}×${innerHeight}`),
   ].join('\n');
 }
@@ -5780,6 +5872,11 @@ function resetGame() {
   grapple.active = false; grapple.visualT = 0; grapple.held = false;
   player.yaw = world.playerSpawn.yaw;
   player.pitch = -0.02;
+  if (FLY_MODE) {
+    player.pos.y += FLY_START_ALT;
+    player.pitch = -0.18;
+    onGround = false;
+  }
   punchT = 0; punchCooldown = 0; punchKick = false; shakeAmt = 0; damageFlashAmt = 0; landDip = 0;
   lastZombieGroanAt = -99;
   soundPulse = 0; soundLevel = 0; crouchBlend = 0; moveSneak = false; moveSprint = false;
@@ -5827,6 +5924,7 @@ document.addEventListener('pointerlockchange', () => {
   }
   if (DEMO) { setOverlay(false); if (mode !== 'dead') mode = 'playing'; return; }
   if (locked) {
+    flyLookDragging = false;
     setOverlay(false);
     if (mode === 'menu' || mode === 'paused') mode = 'playing';
   } else if (mode === 'playing') {
@@ -5852,6 +5950,15 @@ document.addEventListener('mousemove', (e) => {
     }
     return;
   }
+  if (FLY_MODE && !locked) {
+    if (flyLookDragging) {
+      const dx = e.clientX - flyLookLastX, dy = e.clientY - flyLookLastY;
+      flyLookLastX = e.clientX; flyLookLastY = e.clientY;
+      player.yaw -= dx * 0.0021;
+      player.pitch = Math.max(-1.45, Math.min(1.45, player.pitch - dy * 0.0021));
+    }
+    return;
+  }
   if (!locked) return;
   player.yaw -= e.movementX * 0.0021;
   player.pitch -= e.movementY * 0.0021;
@@ -5871,12 +5978,22 @@ canvas.addEventListener('mousedown', (e) => {
     }
     return;
   }
+  if (FLY_MODE) {
+    if (e.button === 0 && !locked && !touchUI) {
+      flyLookDragging = true;
+      flyLookLastX = e.clientX; flyLookLastY = e.clientY;
+      try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch { /* drag fallback */ }
+    }
+    return;
+  }
   if (!locked) return;
   if (e.button === 0) { mouse.down = true; tryPunch(); }
   if (e.button === 2) { mouse.right = true; tryFireGrapple(); }
 });
 addEventListener('mouseup', (e) => {
   if (TEST_MODE && e.button === 0) testLookDragging = false;
+  if (FLY_MODE && e.button === 0) flyLookDragging = false;
+  if (FLY_MODE) return;
   if (e.button === 0) mouse.down = false;
   if (e.button === 2) { mouse.right = false; releaseGrapple(); }
 });
@@ -5904,10 +6021,10 @@ addEventListener('keydown', (e) => {
   }
   if (e.code === 'KeyE' && mode === 'playing' && locked) tryKick();
   if (e.code === 'Space') {
-    if (mode === 'playing' && locked) jumpBufT = 0.12;
+    if (mode === 'playing' && locked && !FLY_MODE) jumpBufT = 0.12;
     else if (overlay.style.display !== 'none' && !DEMO) startFromOverlay();
   }
-  if (e.code === 'KeyG' && mode === 'playing' && locked) { grappleKey = true; tryFireGrapple(); }
+  if (e.code === 'KeyG' && mode === 'playing' && locked && !FLY_MODE) { grappleKey = true; tryFireGrapple(); }
   if (e.code === 'Enter' && overlay.style.display !== 'none' && !DEMO) startFromOverlay();
   if (e.code === 'KeyR' && (mode === 'playing' || mode === 'dead')) {
     resetGame();
@@ -5918,7 +6035,7 @@ addEventListener('keyup', (e) => {
   keys.delete(e.code);
   if (e.code === 'KeyG') { grappleKey = false; releaseGrapple(); }
 });
-addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; touchSneak = false; testLookDragging = false; releaseGrapple(false); });
+addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; touchSneak = false; testLookDragging = false; flyLookDragging = false; releaseGrapple(false); });
 addEventListener('wheel', (e) => {
   if (!thirdPerson) return;
   thirdPersonDist = THREE.MathUtils.clamp(thirdPersonDist + Math.sign(e.deltaY) * 0.5, 2.2, 9);
@@ -6033,6 +6150,9 @@ bindTouchBtn('btnPause', () => {
 resetGame();
 if (TEST_MODE) {
   setupTestMode();
+} else if (FLY_MODE) {
+  setOverlay(false);
+  mode = 'playing';
 } else if (DEMO) {
   setOverlay(false);
   mode = 'playing';
@@ -6142,6 +6262,12 @@ window.__zpf = {
   setMode: (m) => { mode = m; },
   keys, touch, isTouchUI: () => touchUI, groundHeightAt, surfaceSoftnessAt, tryFireGrapple, releaseGrapple,
   invincible: () => PLAYER_INVINCIBLE,
+  flyMode: () => FLY_MODE,
+  flyInfo: () => ({
+    enabled: FLY_MODE, pos: player.pos.toArray(), vel: player.vel.toArray(),
+    baseSpeed: FLY_SPEED, shiftSpeed: FLY_SHIFT_SPEED,
+    minY: FLY_MIN_Y, maxY: FLY_MAX_Y,
+  }),
   testInfo: () => {
     let alive = 0, activeHordes = 0, activePacks = 0, loners = 0;
     for (const z of zombies) if (!z.dead) { alive++; if (!z.pack) loners++; }
