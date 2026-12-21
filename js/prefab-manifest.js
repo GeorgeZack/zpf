@@ -59,6 +59,13 @@ const TOKEN_TAGS = {
   windmill: ['windmill', 'farm', 'landmark', 'climb'],
   dovecote: ['dove', 'farm', 'small', 'tower'],
   monument: ['wonder', 'landmark', 'church', 'large'],
+  renaissance: ['hansa', 'hanseatic', 'dutch', 'baltic', 'nordic', '1600s', '1700s', 'renaissance'],
+  canalHouse: ['canal', 'gable', 'stepped', 'brick', 'townhouse', 'hansa', 'dutch'],
+  warehouse: ['warehouse', 'pakhuis', 'speicher', 'harbor', 'port', 'hoist', 'hansa'],
+  weighHouse: ['weigh', 'waag', 'kontor', 'customs', 'civic', 'cupola', 'copper', 'hansa'],
+  palaceWing: ['palace', 'citadel', 'governor', 'copper', 'renaissance', 'baltic'],
+  onionChapel: ['chapel', 'russian', 'orthodox', 'onion', 'dome', 'baltic', 'church'],
+  quayWall: ['quay', 'harbor', 'canal', 'seawall', 'embankment', 'stone', 'wall'],
   wall: ['wall', 'fortification', 'climb', 'barrier'],
   gate: ['gate', 'entrance', 'arch'],
   palisadeWall: ['palisade', 'wood', 'wall', 'fortification'],
@@ -67,6 +74,7 @@ const TOKEN_TAGS = {
   roundTower: ['tower', 'round', 'fortification', 'climb'],
   watchtower: ['watchtower', 'wood', 'climb', 'viewpoint'],
   drawbridge: ['bridge', 'castle', 'gate'],
+  pier: ['pier', 'dock', 'bridge', 'harbor', 'water', 'wood'],
   barricade: ['barricade', 'defense', 'wood'],
   ruinedWall: ['ruin', 'wall', 'stone', 'ruined'],
   well: ['well', 'water', 'town'],
@@ -111,6 +119,7 @@ const TOKEN_TAGS = {
   support: ['tunnel', 'support', 'timber', 'frame'],
   tightrope: ['tightrope', 'rope', 'roof', 'traversal'],
   flag: ['flag', 'banner', 'swing', 'traversal'],
+  ledge: ['ledge', 'handhold', 'climb', 'damage', 'noclmb', 'traversal'],
   herb: ['herb', 'heal', 'pickup', 'roof'],
   barrel: ['container', 'barrel', 'wood'],
   crate: ['container', 'crate', 'wood'],
@@ -146,6 +155,9 @@ const TOKEN_TAGS = {
   breadTray: ['market', 'bread', 'food'],
   goodsStack: ['market', 'goods', 'trade'],
   bedroll: ['camp', 'bed', 'cloth'],
+  nature: ['nature', 'tree', 'park', 'forest'],
+  tree: ['tree', 'oak', 'park', 'nature', 'foliage'],
+  pine: ['pine', 'tree', 'conifer', 'nature', 'foliage'],
 };
 
 const thumbCache = new Map();
@@ -214,7 +226,18 @@ export function prefabThumbnail(prefabId) {
     x.beginPath(); x.moveTo(12, 26); x.lineTo(36, 8); x.lineTo(60, 26); x.closePath(); x.fill();
     x.fillStyle = '#211a13'; x.fillRect(32, 32, 8, 10);
     x.fillStyle = '#9bd6ff'; x.fillRect(23, 30, 5, 6); x.fillRect(43, 30, 5, 6);
-  } else if (tokenIs('wall', 'fence', 'palisade', 'barricade', 'bridge', 'fence')) {
+  } else if (tokenIs('tree', 'pine')) {
+    x.fillStyle = '#6b5440'; x.fillRect(33, 28, 6, 16);
+    x.fillStyle = '#3b5932';
+    if (tokenIs('pine')) {
+      x.beginPath(); x.moveTo(36, 6); x.lineTo(20, 32); x.lineTo(52, 32); x.closePath(); x.fill();
+      x.fillStyle = '#4b6e3b';
+      x.beginPath(); x.moveTo(36, 10); x.lineTo(24, 24); x.lineTo(48, 24); x.closePath(); x.fill();
+    } else {
+      x.beginPath(); x.arc(36, 20, 12, 0, 7); x.fill();
+      x.fillStyle = '#5d8244'; x.beginPath(); x.arc(40, 17, 8, 0, 7); x.fill();
+    }
+  } else if (tokenIs('wall', 'fence', 'palisade', 'barricade', 'bridge', 'pier')) {
     x.fillStyle = wall; x.fillRect(10, 28, 52, 10);
     x.fillStyle = dark; x.fillRect(10, 23, 52, 5);
     for (let px = 14; px <= 58; px += 11) x.fillRect(px, 20, 4, 20);
@@ -223,9 +246,14 @@ export function prefabThumbnail(prefabId) {
     x.fillStyle = dark; x.fillRect(20, 18, 32, 5);
     x.fillStyle = '#e0b070'; x.fillRect(28, 28, 16, 3);
   } else if (parts[0] === 'traversal') {
-    x.strokeStyle = '#b57cff'; x.lineWidth = 3;
-    x.beginPath(); x.moveTo(12, 18); x.lineTo(60, 34); x.stroke();
-    x.fillStyle = wall; x.fillRect(9, 12, 6, 30); x.fillRect(57, 28, 6, 18);
+    if (leaf === 'ledge') {
+      x.fillStyle = '#38f2ff'; x.fillRect(10, 22, 52, 6);
+      x.fillStyle = '#d9b96e'; x.fillRect(14, 28, 6, 8); x.fillRect(52, 28, 6, 8);
+    } else {
+      x.strokeStyle = '#b57cff'; x.lineWidth = 3;
+      x.beginPath(); x.moveTo(12, 18); x.lineTo(60, 34); x.stroke();
+      x.fillStyle = wall; x.fillRect(9, 12, 6, 30); x.fillRect(57, 28, 6, 18);
+    }
   } else if (parts[0] === 'pickups') {
     x.fillStyle = '#7fd88a'; x.beginPath(); x.arc(36, 28, 11, 0, 7); x.fill();
     x.fillStyle = '#d8ffdf'; x.beginPath(); x.arc(33, 24, 4, 0, 7); x.fill();

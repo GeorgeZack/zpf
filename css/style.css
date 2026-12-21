@@ -189,54 +189,135 @@ body.test-mode #swarmDebugBtn,
 body.test-mode #touchControls,
 body.test-mode #overlay { display: none !important; }
 
-/* F1 debug stats overlay */
+/* F1 debug stats overlay: tucked upper-left, nearly transparent, faint legible text */
 #debugPanel {
   display: none;
-  position: absolute; left: 50%; top: 14px;
-  transform: translateX(-50%);
-  min-width: 290px;
-  max-width: calc(100vw - 24px);
-  padding: 8px 11px 9px;
-  background: rgba(14, 11, 9, 0.86);
-  border: 1px solid #8a734f;
-  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.55);
-  color: #e8dcc0;
+  position: absolute; left: 12px; top: 10px;
+  min-width: 240px;
+  max-width: calc(100vw - 96px); /* leave the debug button column clear */
+  padding: 5px 8px 6px;
+  background: rgba(10, 9, 8, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  color: rgba(255, 255, 255, 0.85);
   pointer-events: none;
   user-select: text;
   -webkit-user-select: text;
   z-index: 30;
 }
 #debugPanel.visible { display: block; }
+body.test-mode #debugPanel { top: 112px; }
 .dbg-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  margin-bottom: 5px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid rgba(138, 115, 79, 0.55);
-  color: #d8b98a;
-  font-size: 10px;
-  letter-spacing: 0.2em;
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  margin-bottom: 3px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 9px;
+  letter-spacing: 0.18em;
   text-transform: uppercase;
+  text-shadow: 0 1px 1px #000, 1px 1px 2px #000, 0 0 4px rgba(0, 0, 0, 0.9);
 }
 .dbg-key {
-  padding: 1px 4px;
-  border: 1px solid #8a734f;
-  border-radius: 3px;
-  color: #f0dfb2;
-  font-size: 9px;
+  padding: 0px 4px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 2px;
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 8.5px;
   letter-spacing: 0.08em;
 }
 #debugText {
   white-space: pre;
   overflow-x: auto;
-  font: 11px/1.58 ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
-  color: #f0dfb2;
-  text-shadow: 0 1px 2px #000;
+  font: 10.5px/1.46 ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  color: rgba(255, 255, 255, 0.88);
+  text-shadow: 0 1px 1px #000, 1px 1px 2px #000, 0 0 4px rgba(0, 0, 0, 0.95);
   font-variant-numeric: tabular-nums;
 }
-body.touch-ui #debugPanel { left: 12px; top: 66px; transform: none; }
+body.touch-ui #debugPanel { left: 10px; top: calc(max(14px, env(safe-area-inset-top)) + 52px); max-width: calc(100vw - 162px); }
+body.touch-ui.test-mode #debugPanel { left: 10px; top: calc(max(14px, env(safe-area-inset-top)) + 92px); max-width: calc(100vw - 96px); }
 @media (max-width: 480px) {
-  #debugText { font-size: 10px; }
-  #debugPanel { min-width: 0; width: calc(100vw - 24px); }
+  #debugText { font-size: 9.5px; }
+  #debugPanel { min-width: 0; }
+  body.touch-ui #debugPanel { max-width: calc(100vw - 152px); }
+  body.touch-ui.test-mode #debugPanel { max-width: calc(100vw - 90px); }
+}
+
+/* Top-right debug & test-speed controls: parked below the minimap so the
+   buttons and expanded debug submenu never cover the map. */
+#topRightControls {
+  position: absolute;
+  right: max(12px, env(safe-area-inset-right));
+  top: calc(max(12px, env(safe-area-inset-top)) + 140px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  pointer-events: none;
+}
+#topRightRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dbg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(14, 11, 9, 0.44);
+  color: rgba(255, 255, 255, 0.92);
+  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  text-shadow: 0 1px 2px #000;
+  pointer-events: auto;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.dbg-btn:hover {
+  background: rgba(34, 26, 20, 0.65);
+  border-color: rgba(255, 255, 255, 0.48);
+}
+.dbg-btn.active {
+  background: rgba(168, 128, 68, 0.62);
+  border-color: rgba(240, 223, 178, 0.85);
+  color: #fff;
+}
+#testSpeedBtn { display: none; min-width: 44px; }
+body.test2-mode #testSpeedBtn { display: inline-flex; }
+body.test-mode #topRightControls,
+body.touch-ui.test-mode #topRightControls {
+  top: calc(max(12px, env(safe-area-inset-top)) + 112px);
+}
+body.touch-ui #topRightControls {
+  top: calc(max(12px, env(safe-area-inset-top)) + 132px);
+}
+
+#debugToggleBtn { display: none; }
+body.touch-ui #debugToggleBtn,
+body.test-mode #debugToggleBtn,
+body.debug-open #debugToggleBtn { display: inline-flex; }
+
+#debugSubMenu {
+  display: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+#debugSubMenu.open { display: flex; }
+.dbg-sub {
+  min-width: 62px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 10px;
+  background: rgba(12, 10, 9, 0.56);
 }
 
 #swarmDebugBtn {
@@ -257,6 +338,10 @@ body.touch-ui #debugPanel { left: 12px; top: 66px; transform: none; }
 @media (max-width: 760px) {
   #healthBar { width: 150px; }
   #minimap { width: 130px; height: 90px; }
+  #topRightControls { top: calc(max(12px, env(safe-area-inset-top)) + 112px); }
+  body.touch-ui #topRightControls { top: calc(max(12px, env(safe-area-inset-top)) + 132px); }
+  body.test-mode #topRightControls,
+  body.touch-ui.test-mode #topRightControls { top: calc(max(12px, env(safe-area-inset-top)) + 112px); }
 }
 
 /* Keep the play view clean while the title / pause / death overlay is up. */
@@ -393,6 +478,8 @@ body.touch-ui #touchControls { display: block; }
 #btnJump { width: 68px; height: 68px; right: 92px; bottom: 14px; }
 #btnGrapple { width: 68px; height: 68px; right: 28px; bottom: 96px; }
 #btnSneak { width: 60px; height: 60px; right: 101px; bottom: 98px; font-size: 10px; }
+#btnSneak.crouch-on { background: rgba(168, 128, 68, 0.78); border-color: #f0dfb2; }
+#btnSneak.prone-on { background: rgba(46, 128, 108, 0.82); border-color: #8bf0d4; }
 #btnPause {
   position: absolute;
   left: max(14px, env(safe-area-inset-left));
@@ -402,21 +489,31 @@ body.touch-ui #touchControls { display: block; }
   z-index: 15;
 }
 
-/* touch HUD: keep well clear of the floating joystick + action buttons */
+/* touch HUD: keep clear of the joystick + buttons */
 body.touch-ui #hud {
+  /* clear the floating touch buttons (168 px + bottom inset + gap) */
   bottom: calc(max(20px, env(safe-area-inset-bottom)) + 180px);
   left: max(14px, env(safe-area-inset-left));
-  gap: 8px 10px; flex-wrap: wrap;
+  gap: 8px 12px; flex-wrap: wrap;
   max-width: calc(100vw - 28px - env(safe-area-inset-right));
 }
 body.touch-ui #healthBar { width: 128px; }
 body.touch-ui #healthText { font-size: 19px; }
 body.touch-ui #waveText { font-size: 15px; }
-body.touch-ui #minimap { width: 118px; height: 84px; }
+body.touch-ui #minimap {
+  width: 118px; height: 84px;
+  right: max(12px, env(safe-area-inset-right));
+  top: calc(max(12px, env(safe-area-inset-top)) + 40px);
+}
 body.touch-ui #stealthWrap { width: 124px; }
-body.touch-ui #stealthWrap .hud-label { letter-spacing: 0.02em; gap: 2px; font-size: 9px; }
-body.touch-ui #stealthWrap .hud-label span:last-child { font-size: 8.5px; letter-spacing: 0.01em; }
+body.touch-ui #stealthWrap .hud-label {
+  letter-spacing: 0.02em; gap: 2px; font-size: 9px;
+}
+body.touch-ui #stealthWrap .hud-label span:last-child {
+  font-size: 8.5px; letter-spacing: 0.01em;
+}
 body.touch-ui #stealthWrap .lbl-long { display: none; }
+body.touch-ui #hud { gap: 8px 10px; }
 @media (max-width: 480px) {
   #testHud { font-size: 11px; }
 }

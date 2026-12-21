@@ -1,21 +1,29 @@
 import * as THREE from 'three';
 import { buildVillage } from './world.js';
 import { batchStaticWorld } from './batch.js';
-import { makeZombieMaterials, fistTexture, kickFootTexture, glowMaterial } from './sprites.js';
+import { fistTexture, kickFootTexture, glowMaterial } from './sprites.js';
+import { createZombie3DSystem, makeZombieColors } from './zombie3d.js';
+import { RIG_DIMS, createHumanoidSkeleton, createPoseParams, solveHumanoidFK, solveTwoBoneMid, computeLimbSegment, orientFromDir } from './rig.js';
 import { mulberry32 } from './textures.js';
 import { Sfx } from './audio.js';
-import { colliderLocalPoint, colliderLocalToWorldPoint, colliderLocalToWorldDir, pointInCollider, colliderCirclePush, segmentColliderT } from './collision.js';
+import { colliderLocalPoint, colliderLocalToWorldPoint, colliderLocalToWorldDir, pointInCollider, colliderCirclePush, segmentColliderT, segmentColliderRange } from './collision.js';
+import { buildClimbTargets } from './ledges.js';
 
 const params = new URLSearchParams(location.search);
 const DEMO = params.has('demo') || params.has('autostart');
-const TEST_MODE = params.get('test') !== null && params.get('test') !== '0';
+const testParam = params.get('test');
+const TEST_MODE = testParam !== null && testParam !== '0';
+const TEST_VARIANT = !TEST_MODE ? 0 : (testParam === '2' ? 2 : 1);
+const TEST_ORBIT = TEST_VARIANT === 2;
 // Free-fly mode (`?fly=1`, aliases `?flying=1` / `?flight=1`): no gravity or
 // collision, WASD flies relative to the view, Space/C rise & descend, and
 // holding Shift boosts movement to FLY_SHIFT_SPEED.
 const flyParam = params.get('fly') ?? params.get('flying') ?? params.get('flight');
 const FLY_MODE = !TEST_MODE && !DEMO && flyParam !== null && flyParam !== '0';
-// Debug tools: collision wireframes (B / ?boxes=1) and third-person camera (T / ?tp=1).
+// Debug tools: collision wireframes (B / ?boxes=1), sector grid (V / ?grid=1), sightlines (K / ?sight=1), third-person (T / ?tp=1).
 let debugBoxes = params.get('boxes') === '1' || params.get('debug') === '1';
+let debugGrid = params.get('grid') === '1';
+let debugSight = params.get('sight') === '1';
 let thirdPerson = params.get('tp') === '1' || params.get('thirdperson') === '1';
 let thirdPersonDist = 4.8;
 // Touch UI mode: coarse-pointer devices (phones/tablets) get the virtual
@@ -31,17 +39,52 @@ const rand = mulberry32(4242);
 
 // ---------------------------------------------------------------- renderer
 const container = document.getElementById('app');
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio, touchUI ? 1.25 : 1.5));
+const dprOverride = params.has('dpr') ? Math.max(0.5, Math.min(2, Number(params.get('dpr')) || 1)) : 0;
+const DPR_MAX = Math.min(devicePixelRatio || 1, touchUI ? 1.15 : 1.35);
+const DPR_MIN = touchUI ? 0.68 : 0.85;
+// High-resolution mobile screens (e.g. 2000x1200 tablets) start slightly below 1x
+// so fill rate stays comfortably inside the 16.6 ms budget; adaptive DPR scales up/down.
+const screenPx = Math.max(1, innerWidth * innerHeight);
+let currentDpr = dprOverride || (touchUI && screenPx > 900000 ? Math.min(DPR_MAX, 0.9) : Math.min(DPR_MAX, touchUI ? 1.0 : 1.25));
+const renderer = new THREE.WebGLRenderer({ antialias: !touchUI, powerPreference: 'high-performance' });
+renderer.setPixelRatio(currentDpr);
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.type = touchUI ? THREE.BasicShadowMap : THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.04;
+renderer.toneMappingExposure = 1.01;
 container.appendChild(renderer.domElement);
 const canvas = renderer.domElement;
-// Subtle Source-style color correction: muted saturation, slightly firmer contrast.
-canvas.style.filter = 'saturate(0.84) contrast(1.015)';
+
+// Dynamic pixel-ratio scaler: nudges DPR down if frame time stays above 19.5 ms
+// (< 51 fps) and slowly recovers after a sustained lock near 60 fps.
+let dprSampleT = 0, dprSampleFrames = 0, dprCalmT = 0, dprHoldT = 0;
+function updateAdaptiveDpr(rawDt) {
+  if (dprOverride || !(rawDt > 0) || rawDt > 0.5) return;
+  dprSampleT += rawDt;
+  dprSampleFrames++;
+  if (dprHoldT > 0) dprHoldT = Math.max(0, dprHoldT - rawDt);
+  if (dprSampleT < 1.1) return;
+  const avgMs = (dprSampleT * 1000) / Math.max(1, dprSampleFrames);
+  dprSampleT = 0; dprSampleFrames = 0;
+  if (avgMs > 19.5 && currentDpr > DPR_MIN + 0.005) {
+    currentDpr = Math.max(DPR_MIN, +(currentDpr - 0.08).toFixed(2));
+    renderer.setPixelRatio(currentDpr);
+    dprCalmT = 0;
+    dprHoldT = 8.0;
+  } else if (avgMs <= 17.5 && currentDpr < DPR_MAX - 0.005 && dprHoldT <= 0) {
+    dprCalmT += 1.1;
+    if (dprCalmT >= 4.4) {
+      currentDpr = Math.min(DPR_MAX, +(currentDpr + 0.05).toFixed(2));
+      renderer.setPixelRatio(currentDpr);
+      dprCalmT = 0;
+    }
+  } else {
+    dprCalmT = 0;
+  }
+}
 
 const FOG_COLOR = 0xbdb8aa;
 const scene = new THREE.Scene();
@@ -54,11 +97,12 @@ camera.rotation.order = 'YXZ';
 scene.add(camera);
 
 // ---------------------------------------------------------------- lights (overcast late-afternoon mood)
-scene.add(new THREE.HemisphereLight(0xa9bccb, 0x62594b, 1.2));
+const hemi = new THREE.HemisphereLight(0xa9bccb, 0x62594b, 1.2);
+scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xffd9b0, 2.15);
 sun.position.set(-30, 24, -18);
 sun.castShadow = true;
-sun.shadow.mapSize.setScalar(touchUI ? 1024 : 2048);
+sun.shadow.mapSize.setScalar(touchUI ? 768 : 1024);
 sun.shadow.camera.left = -30; sun.shadow.camera.right = 30;
 sun.shadow.camera.top = 30; sun.shadow.camera.bottom = -30;
 sun.shadow.camera.near = 1; sun.shadow.camera.far = 95;
@@ -66,12 +110,14 @@ sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.03;
 scene.add(sun);
 scene.add(sun.target);
+let lastShadowX = NaN, lastShadowZ = NaN, shadowRefreshT = 0;
 const coolFill = new THREE.DirectionalLight(0x93afd0, 0.42);
 coolFill.position.set(24, 20, 22);
 scene.add(coolFill);
 
 // ---------------------------------------------------------------- world
 const world = buildVillage(scene, TEST_MODE ? { mapKey: 'market-town', ignoreDraft: true } : undefined);
+if (world.fogFar && scene.fog) scene.fog.far = world.fogFar;
 // Merge static prefab meshes into spatial chunks for the game runtime (the
 // editor keeps loose meshes for picking/selection). Flag cloth pivots remain
 // dynamic and are excluded from batching.
@@ -124,16 +170,15 @@ function updateDistanceCulling(dt, force = false) {
   visibleInstanceCount = visible;
 }
 
-// ---------------------------------------------------------------- sky dome + distant silhouettes
-// A gradient overcast-dusk dome, a hazy low sun glow, and a ring of distant
-// hills/towers/treeline outside the playable bounds for Source-like depth.
+// ---------------------------------------------------------------- sky dome
+// A gradient overcast-dusk dome and a hazy low sun glow (placeholder until a
+// proper matte skybox is added).
 const skyAnchor = new THREE.Group();
 skyAnchor.name = 'Sky';
 scene.add(skyAnchor);
 let skyRadius = 160;
 {
   const b = world.bounds;
-  const cx = (b.minX + b.maxX) / 2, cz = (b.minZ + b.maxZ) / 2;
   const halfW = (b.maxX - b.minX) / 2, halfD = (b.maxZ - b.minZ) / 2;
   const maxHalf = Math.max(halfW, halfD);
   skyRadius = Math.max(150, maxHalf + 95);
@@ -164,47 +209,6 @@ let skyRadius = 160;
   sunSpr.position.copy(sunDir).multiplyScalar(skyRadius * 0.86);
   sunSpr.scale.set(skyRadius * 0.34, skyRadius * 0.34, 1);
   skyAnchor.add(sunSpr);
-
-  // Distant skyline ring: hill silhouettes, dead treeline spikes, and a couple
-  // of far tower silhouettes — flat hazy colors, unaffected by fog.
-  const sil = new THREE.Group();
-  sil.name = 'DistantSilhouettes';
-  sil.position.set(cx, 0, cz);
-  scene.add(sil);
-  const srand = mulberry32(9173);
-  const silR = maxHalf + 30;
-  const farMat = new THREE.MeshBasicMaterial({ color: 0xa7ada8, fog: false });
-  const nearMat = new THREE.MeshBasicMaterial({ color: 0x979f9c, fog: false });
-  const hillCount = 26;
-  for (let i = 0; i < hillCount; i++) {
-    const a = (i / hillCount) * Math.PI * 2 + (srand() - 0.5) * 0.14;
-    const rr = silR + srand() * 26;
-    const h = 6 + srand() * 9 + maxHalf * 0.06;
-    const rad = Math.max(10, maxHalf * (0.16 + srand() * 0.14));
-    const hill = new THREE.Mesh(new THREE.ConeGeometry(rad, h, 6), farMat);
-    hill.position.set(Math.cos(a) * rr, h / 2 - 1, Math.sin(a) * rr);
-    hill.rotation.y = srand() * 3;
-    sil.add(hill);
-  }
-  // ragged distant treeline / pines around the ring
-  for (let i = 0; i < 42; i++) {
-    const a = srand() * Math.PI * 2;
-    const rr = silR + 2 + srand() * 18;
-    const h = 3.5 + srand() * 4.5;
-    const tree = new THREE.Mesh(new THREE.ConeGeometry(1.4 + srand() * 1.5, h, 5), nearMat);
-    tree.position.set(Math.cos(a) * rr, h / 2 + 1.5, Math.sin(a) * rr);
-    sil.add(tree);
-  }
-  // a pair of distant towers / abbey silhouette on the horizon
-  const towerSpots = [[0.55, silR + 10], [3.6, silR + 16]];
-  for (const [a, rr] of towerSpots) {
-    const tx = Math.cos(a) * rr, tz = Math.sin(a) * rr;
-    const bodyH = 14 + srand() * 6;
-    const body = new THREE.Mesh(new THREE.BoxGeometry(4.5, bodyH, 4.5), nearMat);
-    body.position.set(tx, bodyH / 2, tz); sil.add(body);
-    const spire = new THREE.Mesh(new THREE.ConeGeometry(3.4, 8, 4), nearMat);
-    spire.position.set(tx, bodyH + 4, tz); spire.rotation.y = Math.PI / 4; sil.add(spire);
-  }
 }
 
 // Building roof profiles store local dimensions (ridge along local X, slope
@@ -285,26 +289,181 @@ scene.add(debugGroup);
   debugGroup.add(roofLines);
 }
 
-// Third-person debug avatar: translucent body + gold facing nose + the
-// player's collision cylinder (radius 0.34, height 1.62) as a wireframe.
+// Sector density grid overlay (8x8 tactical outlines + live density heat tint).
+const debugGridGroup = new THREE.Group();
+debugGridGroup.name = 'DebugDensityGrid';
+debugGridGroup.visible = debugGrid;
+scene.add(debugGridGroup);
+let debugGridTiles = null;
+{
+  const b = world.bounds;
+  const gN = 8;
+  const minX = b.minX + 3.0, maxX = b.maxX - 3.0;
+  const minZ = b.minZ + 3.0, maxZ = b.maxZ - 3.0;
+  const cellW = Math.max(1, (maxX - minX) / gN);
+  const cellD = Math.max(1, (maxZ - minZ) / gN);
+  const yLine = 0.16;
+
+  // Major 8x8 sector grid lines (visible through geometry so it reads from overhead & street level).
+  const majorPts = [];
+  for (let i = 0; i <= gN; i++) {
+    const x = minX + i * cellW;
+    majorPts.push(x, yLine, minZ, x, yLine, maxZ);
+    const z = minZ + i * cellD;
+    majorPts.push(minX, yLine, z, maxX, yLine, z);
+  }
+  const majorGeo = new THREE.BufferGeometry();
+  majorGeo.setAttribute('position', new THREE.Float32BufferAttribute(majorPts, 3));
+  const majorLines = new THREE.LineSegments(majorGeo, new THREE.LineBasicMaterial({
+    color: 0x6ce8ff, transparent: true, opacity: 0.58, depthTest: false, depthWrite: false,
+  }));
+  majorLines.renderOrder = 28;
+  debugGridGroup.add(majorLines);
+
+  // Subtle 2x2 sub-cell ticks inside each sector.
+  const subPts = [];
+  for (let i = 0; i < gN; i++) {
+    const x = minX + (i + 0.5) * cellW;
+    subPts.push(x, yLine, minZ, x, yLine, maxZ);
+    const z = minZ + (i + 0.5) * cellD;
+    subPts.push(minX, yLine, z, maxX, yLine, z);
+  }
+  const subGeo = new THREE.BufferGeometry();
+  subGeo.setAttribute('position', new THREE.Float32BufferAttribute(subPts, 3));
+  const subLines = new THREE.LineSegments(subGeo, new THREE.LineBasicMaterial({
+    color: 0xa0f0ff, transparent: true, opacity: 0.18, depthTest: false, depthWrite: false,
+  }));
+  subLines.renderOrder = 27;
+  debugGridGroup.add(subLines);
+
+  // 64 instanced translucent sector tiles tinted by live zombie density.
+  const tileGeo = new THREE.PlaneGeometry(Math.max(1, cellW - 0.35), Math.max(1, cellD - 0.35));
+  tileGeo.rotateX(-Math.PI / 2);
+  const tileMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff, transparent: true, opacity: 0.22, depthWrite: false,
+  });
+  debugGridTiles = new THREE.InstancedMesh(tileGeo, tileMat, gN * gN);
+  debugGridTiles.renderOrder = 26;
+  debugGridTiles.frustumCulled = false;
+  const dummy = new THREE.Object3D();
+  const baseCol = new THREE.Color(0x2ad4ff);
+  for (let cz = 0; cz < gN; cz++) {
+    for (let cx = 0; cx < gN; cx++) {
+      const idx = cz * gN + cx;
+      dummy.position.set(minX + (cx + 0.5) * cellW, 0.09, minZ + (cz + 0.5) * cellD);
+      dummy.updateMatrix();
+      debugGridTiles.setMatrixAt(idx, dummy.matrix);
+      debugGridTiles.setColorAt(idx, baseCol);
+    }
+  }
+  debugGridTiles.instanceMatrix.needsUpdate = true;
+  if (debugGridTiles.instanceColor) debugGridTiles.instanceColor.needsUpdate = true;
+  debugGridGroup.add(debugGridTiles);
+}
+
+// Zombie sightline debug overlay:
+//   Red   = zombie currently has clear sight on you (+ overhead head diamond)
+//   Amber = broken sightline from zombie eye to exact cover hit point (+ lastSeen beacons)
+//   Green = occluded half from cover hit point to you (confirms cover broke LOS)
+const SIGHT_MAX_VERTS = 4096;
+const debugSightGroup = new THREE.Group();
+debugSightGroup.name = 'DebugSightlines';
+debugSightGroup.visible = debugSight;
+scene.add(debugSightGroup);
+function makeDynamicLines(color, opacity, order) {
+  const arr = new Float32Array(SIGHT_MAX_VERTS * 3);
+  const geo = new THREE.BufferGeometry();
+  const attr = new THREE.BufferAttribute(arr, 3);
+  attr.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('position', attr);
+  geo.setDrawRange(0, 0);
+  const mat = new THREE.LineBasicMaterial({
+    color, transparent: true, opacity, depthTest: false, depthWrite: false,
+  });
+  const lines = new THREE.LineSegments(geo, mat);
+  lines.frustumCulled = false;
+  lines.renderOrder = order;
+  debugSightGroup.add(lines);
+  return { lines, geo, attr, arr, count: 0 };
+}
+const sightActiveBuf = makeDynamicLines(0xff3838, 0.92, 34);
+const sightBrokenBuf = makeDynamicLines(0xffb830, 0.85, 33);
+const sightCoverBuf  = makeDynamicLines(0x38f2a8, 0.55, 32);
+const sightStats = { watching: 0, broken: 0, chasing: 0 };
+function pushSightSeg(buf, x1, y1, z1, x2, y2, z2) {
+  if (buf.count + 2 > SIGHT_MAX_VERTS) return;
+  const o = buf.count * 3;
+  buf.arr[o]     = x1; buf.arr[o + 1] = y1; buf.arr[o + 2] = z1;
+  buf.arr[o + 3] = x2; buf.arr[o + 4] = y2; buf.arr[o + 5] = z2;
+  buf.count += 2;
+}
+function flushSightBuf(buf) {
+  buf.geo.setDrawRange(0, buf.count);
+  buf.lines.visible = buf.count > 0;
+  if (buf.count > 0) buf.attr.needsUpdate = true;
+}
+
+// Third-person articulated humanoid player rig (11 jointed body parts:
+// pelvis, torso, head + facing visor, 2x upper arm/forearm, 2x thigh/shin).
+// Uses the same shared FK skeleton solver as the zombies (js/rig.js).
 const playerRig = new THREE.Group();
-playerRig.name = 'PlayerDebugAvatar';
+playerRig.name = 'PlayerHumanoidRig';
 playerRig.visible = thirdPerson;
 scene.add(playerRig);
+let rigColWire;
+const playerRigParts = {};
+const _playerSkel = createHumanoidSkeleton();
+const _playerPose = createPoseParams();
+const _pSegPos = new THREE.Vector3();
+const _pSegQuat = new THREE.Quaternion();
+const _pSegScale = new THREE.Vector3();
+const _pHeadOff = new THREE.Vector3();
 {
-  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x3fd6b0, roughness: 0.6, transparent: true, opacity: 0.55, depthWrite: false });
-  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 1.0, 4, 12), bodyMat);
-  body.position.y = 0.92; body.castShadow = true; playerRig.add(body);
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 12, 10), bodyMat);
-  head.position.y = 1.52; head.castShadow = true; playerRig.add(head);
-  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.36, 8), new THREE.MeshStandardMaterial({ color: 0xffd24a, emissive: 0x554400, roughness: 0.5 }));
-  nose.rotation.x = -Math.PI / 2; nose.position.set(0, 1.22, -0.46); playerRig.add(nose);
-  const colWire = new THREE.LineSegments(
-    new THREE.WireframeGeometry(new THREE.CylinderGeometry(0.34, 0.34, 1.62, 12, 1, false)),
-    new THREE.LineBasicMaterial({ color: 0x00e5a8, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false }),
+  const limbGeo = new THREE.SphereGeometry(1, 12, 9);
+  const jacketMat = new THREE.MeshLambertMaterial({ color: 0x2f9b8c });
+  const pantsMat  = new THREE.MeshLambertMaterial({ color: 0x2b3642 });
+  const skinMat   = new THREE.MeshLambertMaterial({ color: 0xe0b592 });
+  const sleeveMat = new THREE.MeshLambertMaterial({ color: 0x288477 });
+  const visorMat  = new THREE.MeshLambertMaterial({ color: 0xffd24a, emissive: 0x4a3800 });
+
+  const makePart = (mat) => {
+    const m = new THREE.Mesh(limbGeo, mat);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    playerRig.add(m);
+    return m;
+  };
+  playerRigParts.pelvis = makePart(pantsMat);
+  playerRigParts.torso  = makePart(jacketMat);
+  playerRigParts.head   = makePart(skinMat);
+  playerRigParts.armLU  = makePart(sleeveMat);
+  playerRigParts.armLL  = makePart(skinMat);
+  playerRigParts.armRU  = makePart(sleeveMat);
+  playerRigParts.armRL  = makePart(skinMat);
+  playerRigParts.legLU  = makePart(pantsMat);
+  playerRigParts.legLL  = makePart(pantsMat);
+  playerRigParts.legRU  = makePart(pantsMat);
+  playerRigParts.legRL  = makePart(pantsMat);
+
+  // Subtle visor/brow bar on the front of the head so facing reads cleanly in 3rd-person.
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.055, 0.08), visorMat);
+  visor.castShadow = true;
+  playerRig.add(visor);
+  playerRigParts.visor = visor;
+
+  rigColWire = new THREE.LineSegments(
+    new THREE.WireframeGeometry(new THREE.CylinderGeometry(1, 1, 1, 12, 1, false)),
+    new THREE.LineBasicMaterial({ color: 0x00e5a8, transparent: true, opacity: 0.42, depthTest: false, depthWrite: false }),
   );
-  colWire.position.y = 0.81; colWire.renderOrder = 31; playerRig.add(colWire);
+  rigColWire.renderOrder = 30;
+  rigColWire.visible = false;
+  playerRig.add(rigColWire);
 }
+const rigAnim = {
+  crouchW: 0, proneW: 0, climbW: 0, hangW: 0, ropeW: 0, airW: 0,
+  leanPitch: 0, leanRoll: 0, twistYaw: 0,
+  squash: 0, stridePhase: 0,
+};
 
 const _tpTarget = new THREE.Vector3();
 function pointBlockedForCamera(x, y, z, pad = 0.18) {
@@ -337,7 +496,8 @@ function pointBlockedForCamera(x, y, z, pad = 0.18) {
 
 function updateThirdPersonCamera(dt) {
   const f = eyeDir();
-  _tpTarget.set(player.pos.x, player.pos.y + 1.5, player.pos.z);
+  const focusY = Math.max(0.42, currentEyeY - 0.1);
+  _tpTarget.set(player.pos.x, player.pos.y + focusY, player.pos.z);
   const ox = -f.x * thirdPersonDist, oy = -f.y * thirdPersonDist, oz = -f.z * thirdPersonDist;
   let t = 1;
   const steps = 18;
@@ -354,12 +514,214 @@ function updateThirdPersonCamera(dt) {
   void dt;
 }
 
-function updatePlayerRig() {
+function setPlayerLimbMesh(mesh, pA, pB, rx, rz, pad = 1.15) {
+  computeLimbSegment(pA, pB, rx, rz, _pSegPos, _pSegQuat, _pSegScale, pad);
+  mesh.position.copy(_pSegPos);
+  mesh.quaternion.copy(_pSegQuat);
+  mesh.scale.copy(_pSegScale);
+}
+
+function updatePlayerRig(dt = 0.016) {
   const show = thirdPerson || (TEST_MODE && testBaitActive);
   playerRig.visible = show;
   if (!show) return;
-  playerRig.position.copy(player.pos);
-  playerRig.rotation.y = player.yaw;
+
+  const spec = STANCE_SPECS[stance] || STANCE_SPECS.stand;
+  const r = spec.radius;
+  const h = spec.height;
+  const sc = 1.0, bw = 1.0;
+
+  // Smooth state weights (stand / crouch / prone / climb / hang / ropeWalk / airborne)
+  const isHang = !!(hang || ropeHang || flagSwing);
+  const isClimb = !!climb;
+  const isRopeWalk = !!ropeWalk;
+  const isAir = !onGround && !isHang && !isClimb && !isRopeWalk && !wallRun.active;
+  const kPose = 1 - Math.exp(-11 * dt);
+  rigAnim.crouchW += ((stance === 'crouch' && !isHang && !isClimb ? 1 : 0) - rigAnim.crouchW) * kPose;
+  rigAnim.proneW  += ((stance === 'prone'  && !isHang && !isClimb ? 1 : 0) - rigAnim.proneW)  * kPose;
+  rigAnim.climbW  += ((isClimb ? 1 : 0) - rigAnim.climbW) * kPose;
+  rigAnim.hangW   += ((isHang ? 1 : 0) - rigAnim.hangW) * kPose;
+  rigAnim.ropeW   += ((isRopeWalk ? 1 : 0) - rigAnim.ropeW) * kPose;
+  rigAnim.airW    += ((isAir ? 1 : 0) - rigAnim.airW) * kPose;
+
+  const cw = rigAnim.crouchW;
+  const pw = rigAnim.proneW;
+  const clw = rigAnim.climbW;
+  const hgw = rigAnim.hangW;
+  const rpw = rigAnim.ropeW;
+  const airw = rigAnim.airW;
+  const sw = Math.max(0, 1 - Math.min(1, cw + pw + clw + hgw));
+
+  // Project velocity onto player forward & left axes
+  const f = fwdVec(player.yaw);
+  const lx = -Math.cos(player.yaw), lz = Math.sin(player.yaw); // player left (+X in rig local when yaw = player.yaw + PI)
+  const fwdSpd = player.vel.x * f.x + player.vel.z * f.z;
+  const sideSpd = player.vel.x * lx + player.vel.z * lz;
+  const horizSpd = Math.hypot(player.vel.x, player.vel.z);
+
+  const strideRate = horizSpd > 0.2 ? Math.min(14, 3.8 + horizSpd * 1.45) : 1.6;
+  rigAnim.stridePhase += dt * strideRate;
+  const moveBlend = Math.min(1, horizSpd / 2.6) * (1 - hgw);
+  const sprintBlend = Math.min(1, Math.max(0, (horizSpd - 3.6) / 3.0));
+
+  // Dynamic movement lean & squash
+  const uprightF = Math.max(0.15, 1 - pw * 0.88);
+  let targetPitch = THREE.MathUtils.clamp(fwdSpd * 0.045, -0.18, 0.30) * uprightF;
+  let targetRoll = THREE.MathUtils.clamp(-sideSpd * 0.042, -0.24, 0.24) * uprightF;
+  if (wallRun.active) targetRoll += wallRun.rollTarget * 2.3;
+  if (isHang) targetPitch = THREE.MathUtils.clamp(-fwdSpd * 0.06, -0.22, 0.28);
+
+  let targetTwist = 0;
+  let punchFrac = 0, kickFrac = 0;
+  if (punchT > 0) {
+    const u = Math.sin(Math.min(1, punchT / Math.max(0.05, punchDur)) * Math.PI);
+    if (punchKick) {
+      kickFrac = u;
+      targetPitch -= 0.24 * u;
+      targetTwist = 0.28 * u;
+    } else {
+      punchFrac = u;
+      targetTwist = (punchSide || 1) * 0.45 * u;
+      targetPitch += 0.14 * u;
+    }
+  }
+  const targetSquash = !onGround && !isHang && !isClimb
+    ? THREE.MathUtils.clamp(player.vel.y * 0.016, -0.09, 0.11)
+    : -Math.min(0.14, landDip * 0.95);
+
+  const kLean = 1 - Math.exp(-12 * dt);
+  rigAnim.leanPitch += (targetPitch - rigAnim.leanPitch) * kLean;
+  rigAnim.leanRoll  += (targetRoll  - rigAnim.leanRoll)  * kLean;
+  rigAnim.twistYaw  += (targetTwist - rigAnim.twistYaw)  * (1 - Math.exp(-18 * dt));
+  rigAnim.squash    += (targetSquash - rigAnim.squash)   * (1 - Math.exp(-14 * dt));
+
+  const ph = rigAnim.stridePhase;
+  const sWalk = Math.sin(ph);
+  const cWalk = Math.cos(ph);
+  const bounce = Math.abs(sWalk) * 0.048 * moveBlend * (1 - pw);
+  const breath = Math.sin(elapsed * 2.1) * 0.012 * (1 - moveBlend * 0.7);
+
+  // Fill shared FK pose struct (local +Z = forward, so yaw = player.yaw + PI)
+  const p = _playerPose;
+  p.pelvisX = sWalk * 0.024 * moveBlend * (1 - pw);
+  p.pelvisY = sw * (0.86 + bounce) + cw * (0.58 + bounce * 0.5) + pw * 0.21 + clw * 0.80 + hgw * 0.84;
+  p.pelvisZ = cw * -0.06 + pw * -0.18 + clw * -0.08;
+  p.pelvisPitch = pw * 1.44 + clw * 0.22 + rigAnim.leanPitch * 0.35;
+  p.pelvisRoll  = rigAnim.leanRoll * 0.75 + rpw * Math.sin(elapsed * 2.6) * 0.08;
+  p.pelvisYaw   = -sWalk * 0.12 * moveBlend * (1 - pw) + rigAnim.twistYaw * 0.35;
+  p.legFramePitch = pw * 1.44 + clw * 0.25;
+
+  p.spinePitch = rigAnim.leanPitch * 0.65 + cw * 0.36 + pw * -0.12 + clw * 0.14 + hgw * -0.10 + breath * 1.2;
+  p.spineRoll  = rigAnim.leanRoll * 0.35 + sWalk * 0.05 * moveBlend;
+  p.spineYaw   = sWalk * (0.14 + sprintBlend * 0.10) * moveBlend * (1 - pw) + rigAnim.twistYaw * 0.65;
+
+  p.headPitch  = THREE.MathUtils.clamp(-player.pitch * 0.55, -0.45, 0.45) - pw * 1.05 - cw * 0.25;
+  p.headRoll   = -rigAnim.leanRoll * 0.35;
+  p.headYaw    = -p.spineYaw * 0.5;
+  p.squash     = rigAnim.squash;
+
+  // Base gait arm & leg angles
+  const legAmp = (0.48 + sprintBlend * 0.42) * moveBlend * (1 - pw);
+  const armAmp = (0.45 + sprintBlend * 0.55) * moveBlend * (1 - pw);
+  const legLBase = sWalk * legAmp;
+  const legRBase = -sWalk * legAmp;
+  const kneeLBase = Math.max(0.06, -cWalk * (0.55 + sprintBlend * 0.55) * moveBlend + (0.18 + sprintBlend * 0.15) * moveBlend);
+  const kneeRBase = Math.max(0.06,  cWalk * (0.55 + sprintBlend * 0.55) * moveBlend + (0.18 + sprintBlend * 0.15) * moveBlend);
+
+  const armLBase = -sWalk * armAmp + 0.08;
+  const armRBase =  sWalk * armAmp + 0.08;
+  const elLBase  = 0.25 + (0.45 + sprintBlend * 0.55) * moveBlend + Math.max(0, -sWalk) * 0.45 * moveBlend;
+  const elRBase  = 0.25 + (0.45 + sprintBlend * 0.55) * moveBlend + Math.max(0,  sWalk) * 0.45 * moveBlend;
+
+  // Blend across crouch, prone crawl, climb, hang, tightrope, airborne
+  const crawlS = Math.sin(ph * 0.85) * (0.15 + 0.85 * moveBlend);
+  const climbS = Math.sin(elapsed * 7.5);
+  const hangSway = Math.sin(elapsed * 2.4) * 0.18;
+
+  p.legLPitch = legLBase * (1 - cw * 0.5 - pw - hgw - airw * 0.5) + cw * (0.88 + legLBase * 0.45) + pw * (0.12 + crawlS * 0.28) + clw * (0.55 + climbS * 0.55) + hgw * (-0.08 + hangSway) + airw * (0.42 - Math.min(0.4, player.vel.y * 0.05));
+  p.legRPitch = legRBase * (1 - cw * 0.5 - pw - hgw - airw * 0.5) + cw * (0.88 + legRBase * 0.45) + pw * (0.12 - crawlS * 0.28) + clw * (0.55 - climbS * 0.55) + hgw * (-0.08 - hangSway * 0.7) + airw * (0.24 - Math.min(0.3, player.vel.y * 0.04));
+  p.legLRoll  = 0.04 + cw * 0.10 + pw * 0.12 + clw * 0.16;
+  p.legRRoll  = 0.04 + cw * 0.10 + pw * 0.12 + clw * 0.16;
+  p.legLKnee  = kneeLBase * (1 - cw - pw - hgw) + cw * (1.52 + Math.max(0, -sWalk) * 0.25 * moveBlend) + pw * (0.24 + Math.max(0, crawlS) * 0.35) + clw * (0.95 + Math.max(0, climbS) * 0.55) + hgw * 0.32 + airw * 0.72;
+  p.legRKnee  = kneeRBase * (1 - cw - pw - hgw) + cw * (1.52 + Math.max(0,  sWalk) * 0.25 * moveBlend) + pw * (0.24 + Math.max(0, -crawlS) * 0.35) + clw * (0.95 + Math.max(0, -climbS) * 0.55) + hgw * 0.28 + airw * 0.52;
+
+  p.armLPitch = armLBase * (1 - pw - clw - hgw) + cw * 0.35 + pw * (1.35 + crawlS * 0.55) + clw * (2.50 - climbS * 0.55) + hgw * 2.95 + airw * 0.55;
+  p.armRPitch = armRBase * (1 - pw - clw - hgw) + cw * 0.35 + pw * (1.35 - crawlS * 0.55) + clw * (2.50 + climbS * 0.55) + hgw * 2.95 + airw * 0.55;
+  p.armLRoll  = 0.12 + cw * 0.16 + pw * 0.30 + clw * 0.24 + hgw * 0.18 + rpw * 1.25 + airw * 0.42;
+  p.armRRoll  = 0.12 + cw * 0.16 + pw * 0.30 + clw * 0.24 + hgw * 0.18 + rpw * 1.25 + airw * 0.42;
+  p.armLElbow = elLBase * (1 - pw - hgw - rpw) + cw * 0.85 + pw * (0.65 - crawlS * 0.35) + clw * (0.65 + Math.max(0, climbS) * 0.5) + hgw * 0.22 + rpw * 0.14;
+  p.armRElbow = elRBase * (1 - pw - hgw - rpw) + cw * 0.85 + pw * (0.65 + crawlS * 0.35) + clw * (0.65 + Math.max(0, -climbS) * 0.5) + hgw * 0.22 + rpw * 0.14;
+
+  // Grapple right arm extends toward anchor
+  if (grapple.active) {
+    p.armRPitch = 2.15;
+    p.armRRoll = 0.15;
+    p.armRElbow = 0.10;
+  }
+
+  // Combat overlays: Punch jab-cross & Kick snap
+  if (punchFrac > 0.01) {
+    if ((punchSide || 1) > 0) {
+      p.armRPitch = THREE.MathUtils.lerp(p.armRPitch, 1.56, punchFrac);
+      p.armRRoll  = THREE.MathUtils.lerp(p.armRRoll,  0.04, punchFrac);
+      p.armRElbow = THREE.MathUtils.lerp(p.armRElbow, 0.08, punchFrac);
+      p.armLPitch = THREE.MathUtils.lerp(p.armLPitch, 0.55, punchFrac);
+      p.armLElbow = THREE.MathUtils.lerp(p.armLElbow, 1.45, punchFrac);
+    } else {
+      p.armLPitch = THREE.MathUtils.lerp(p.armLPitch, 1.56, punchFrac);
+      p.armLRoll  = THREE.MathUtils.lerp(p.armLRoll,  0.04, punchFrac);
+      p.armLElbow = THREE.MathUtils.lerp(p.armLElbow, 0.08, punchFrac);
+      p.armRPitch = THREE.MathUtils.lerp(p.armRPitch, 0.55, punchFrac);
+      p.armRElbow = THREE.MathUtils.lerp(p.armRElbow, 1.45, punchFrac);
+    }
+  }
+  if (kickFrac > 0.01) {
+    p.legRPitch = THREE.MathUtils.lerp(p.legRPitch, 1.58, kickFrac);
+    p.legRKnee  = THREE.MathUtils.lerp(p.legRKnee,  0.08, kickFrac);
+    p.armLRoll  = THREE.MathUtils.lerp(p.armLRoll,  0.65, kickFrac);
+    p.armRRoll  = THREE.MathUtils.lerp(p.armRRoll,  0.55, kickFrac);
+  }
+
+  // Solve skeleton in world space (player.yaw faces -Z; rig +Z is forward -> yaw = player.yaw + PI)
+  playerRig.position.set(0, 0, 0);
+  playerRig.rotation.set(0, 0, 0);
+  solveHumanoidFK(_playerSkel, player.pos.x, player.pos.y, player.pos.z, player.yaw + Math.PI, sc, bw, p);
+
+  const sqY = THREE.MathUtils.clamp(1 + rigAnim.squash, 0.82, 1.20);
+  const sqXZ = THREE.MathUtils.clamp(1 - rigAnim.squash * 0.35, 0.85, 1.15);
+
+  playerRigParts.pelvis.position.copy(_playerSkel.pelvis);
+  playerRigParts.pelvis.quaternion.copy(_playerSkel.pelvisQ);
+  playerRigParts.pelvis.scale.set(0.185 * sqXZ, 0.142 * sqY, 0.142 * sqXZ);
+
+  playerRigParts.torso.position.copy(_playerSkel.chest);
+  playerRigParts.torso.quaternion.copy(_playerSkel.spineQ);
+  playerRigParts.torso.scale.set(0.215 * sqXZ, 0.26 * sqY, 0.148 * sqXZ);
+
+  playerRigParts.head.position.copy(_playerSkel.head);
+  playerRigParts.head.quaternion.copy(_playerSkel.headQ);
+  playerRigParts.head.scale.set(0.138, 0.165, 0.150);
+
+  _pHeadOff.set(0, 0.025, 0.135).applyQuaternion(_playerSkel.headQ);
+  playerRigParts.visor.position.copy(_playerSkel.head).add(_pHeadOff);
+  playerRigParts.visor.quaternion.copy(_playerSkel.headQ);
+
+  setPlayerLimbMesh(playerRigParts.armLU, _playerSkel.shL, _playerSkel.elL, 0.068, 0.068, 1.22);
+  setPlayerLimbMesh(playerRigParts.armLL, _playerSkel.elL, _playerSkel.handL, 0.056, 0.056, 1.20);
+  setPlayerLimbMesh(playerRigParts.armRU, _playerSkel.shR, _playerSkel.elR, 0.068, 0.068, 1.22);
+  setPlayerLimbMesh(playerRigParts.armRL, _playerSkel.elR, _playerSkel.handR, 0.056, 0.056, 1.20);
+
+  setPlayerLimbMesh(playerRigParts.legLU, _playerSkel.hipL, _playerSkel.kneeL, 0.092, 0.096, 1.22);
+  setPlayerLimbMesh(playerRigParts.legLL, _playerSkel.kneeL, _playerSkel.footL, 0.072, 0.075, 1.18);
+  setPlayerLimbMesh(playerRigParts.legRU, _playerSkel.hipR, _playerSkel.kneeR, 0.092, 0.096, 1.22);
+  setPlayerLimbMesh(playerRigParts.legRL, _playerSkel.kneeR, _playerSkel.footR, 0.072, 0.075, 1.18);
+
+  // Collision cylinder wireframe only appears when F2 collision debug is toggled on.
+  rigColWire.visible = debugBoxes;
+  if (debugBoxes) {
+    rigColWire.position.set(player.pos.x, player.pos.y + h * 0.5, player.pos.z);
+    rigColWire.scale.set(r, h, r);
+  }
 }
 
 function setThirdPerson(on) {
@@ -367,11 +729,26 @@ function setThirdPerson(on) {
   playerRig.visible = thirdPerson;
   fistL.group.visible = !thirdPerson;
   fistR.group.visible = !thirdPerson;
+  syncDebugToolButtons();
 }
 
 function setCollisionDebug(on) {
   debugBoxes = !!on;
   debugGroup.visible = debugBoxes;
+  syncDebugToolButtons();
+}
+
+function setGridDebug(on) {
+  debugGrid = !!on;
+  debugGridGroup.visible = debugGrid;
+  if (debugGrid) updateDensityGrid(0, true);
+  syncDebugToolButtons();
+}
+
+function setSightDebug(on) {
+  debugSight = !!on;
+  debugSightGroup.visible = debugSight;
+  syncDebugToolButtons();
 }
 
 
@@ -490,6 +867,9 @@ const overlay = $('overlay'), overlayTitle = $('overlayTitle'), overlayBtn = $('
 const minimapCanvas = $('minimap');
 const mctx = minimapCanvas.getContext('2d');
 const debugPanel = $('debugPanel'), debugText = $('debugText');
+const debugToggleBtn = $('debugToggleBtn'), debugSubMenu = $('debugSubMenu');
+const btnDbgGrid = $('btnDbgGrid'), btnDbgBoxes = $('btnDbgBoxes'), btnDbgSight = $('btnDbgSight'), btnDbgCam = $('btnDbgCam');
+const testSpeedBtn = $('testSpeedBtn');
 const soundFill = $('soundFill'), soundState = $('soundState');
 const interestFill = $('interestFill'), interestState = $('interestState');
 const testHud = $('testHud');
@@ -502,7 +882,32 @@ function setOverlay(show, controls = false) {
 // ---------------------------------------------------------------- ?test=1 observation mode
 const TEST_CENTER = { x: (world.bounds.minX + world.bounds.maxX) / 2, z: (world.bounds.minZ + world.bounds.maxZ) / 2 };
 const TEST_CAM_HEIGHT = 32;      // 32 m above the map centre (~105 ft)
+const TEST_CAM_OFFSET = 10;      // horizontal offset (m) away from directly overhead the bait
 const TEST_CAM_FOV = 78;
+const TEST2_ORBIT_RADIUS = 44;   // ?test=2 slow orbit radius around map centre
+const TEST_SPEED_STEPS = [1, 2, 4, 10];
+let testSpeedIdx = 0;
+let testSpeed = 1;
+function syncTestSpeedBtn() {
+  if (!testSpeedBtn) return;
+  testSpeedBtn.textContent = `${testSpeed}×`;
+  testSpeedBtn.classList.toggle('active', testSpeed > 1);
+}
+function setTestSpeed(mult) {
+  const idx = TEST_SPEED_STEPS.indexOf(mult);
+  testSpeedIdx = idx >= 0 ? idx : 0;
+  testSpeed = TEST_SPEED_STEPS[testSpeedIdx];
+  syncTestSpeedBtn();
+  updateTestHud();
+}
+function cycleTestSpeed() {
+  testSpeedIdx = (testSpeedIdx + 1) % TEST_SPEED_STEPS.length;
+  testSpeed = TEST_SPEED_STEPS[testSpeedIdx];
+  syncTestSpeedBtn();
+  updateTestHud();
+}
+const TEST2_CAM_HEIGHT = 28;     // ?test=2 elevated bird's-eye height
+const TEST2_ORBIT_SPEED = 0.065; // rad/s (~96 s per full lap)
 const TEST_CAM_PITCH_MIN = -Math.PI / 2; // straight down
 const TEST_CAM_PITCH_MAX = 0.35;         // tilt up toward the horizon to look across the map
 const TEST_BAIT_LIFETIME = 90;   // bait disappears after 90 s
@@ -511,9 +916,13 @@ let testTime = 0;
 let testHudTimer = 0;
 let testTower = null;            // church tower target { x, z, y, wallH, profile, tower }
 // Detached observation camera look angles (normal FPS yaw/pitch controls).
-// Starts aimed at the church tower; mouse/touch look turns it freely.
+// In ?test=1 starts aimed at the church tower; in ?test=2 orbits the town with
+// optional manual look offset via mouse/touch drag.
 let testCamYaw = 0;
 let testCamPitch = TEST_CAM_PITCH_MIN;
+let testOrbitAngle = 0.4;
+let testOrbitYawOff = 0;
+let testOrbitPitchOff = 0;
 let testLookDragging = false;
 let testLookLastX = 0, testLookLastY = 0;
 function findTestTowerTarget() {
@@ -533,12 +942,36 @@ function findTestTowerTarget() {
   const y = Number.isFinite(g) ? g : 9.29;
   return { x, z, y, wallH: y, profile: null, tower: true };
 }
+function getTestCameraAnchor() {
+  const tx = testTower ? testTower.x : TEST_CENTER.x;
+  const tz = testTower ? testTower.z : TEST_CENTER.z;
+  const dx = TEST_CENTER.x - tx, dz = TEST_CENTER.z - tz;
+  const dl = Math.hypot(dx, dz);
+  const ox = dl > 0.5 ? (dx / dl) * TEST_CAM_OFFSET : TEST_CAM_OFFSET;
+  const oz = dl > 0.5 ? (dz / dl) * TEST_CAM_OFFSET : 0;
+  return { x: tx + ox, z: tz + oz, tx, tz };
+}
 function updateTestCameraLook() {
-  // Anchor the observation camera directly above the church tower while the
-  // tower-extreme test is running (fallback to the map centre if no tower).
-  const ax = testTower ? testTower.x : TEST_CENTER.x;
-  const az = testTower ? testTower.z : TEST_CENTER.z;
-  camera.position.set(ax, TEST_CAM_HEIGHT, az);
+  if (TEST_ORBIT) {
+    const cx = TEST_CENTER.x + Math.cos(testOrbitAngle) * TEST2_ORBIT_RADIUS;
+    const cz = TEST_CENTER.z + Math.sin(testOrbitAngle) * TEST2_ORBIT_RADIUS;
+    const dx = TEST_CENTER.x - cx, dz = TEST_CENTER.z - cz;
+    const dy = 2.0 - TEST2_CAM_HEIGHT;
+    const baseYaw = Math.atan2(-dx, -dz);
+    const basePitch = Math.atan2(dy, Math.hypot(dx, dz));
+    testCamYaw = baseYaw + testOrbitYawOff;
+    testCamPitch = THREE.MathUtils.clamp(basePitch + testOrbitPitchOff, TEST_CAM_PITCH_MIN, TEST_CAM_PITCH_MAX);
+    camera.position.set(cx, TEST2_CAM_HEIGHT, cz);
+    camera.up.set(0, 1, 0);
+    camera.rotation.order = 'YXZ';
+    camera.rotation.set(testCamPitch, testCamYaw, 0);
+    camera.updateMatrixWorld();
+    return;
+  }
+  // Offset the observation camera 10 m from directly above the bait so the
+  // tower wall & rising 3D mound are visible at an angle instead of flat down.
+  const a = getTestCameraAnchor();
+  camera.position.set(a.x, TEST_CAM_HEIGHT, a.z);
   camera.up.set(0, 1, 0);
   camera.rotation.order = 'YXZ';
   camera.rotation.set(testCamPitch, testCamYaw, 0);
@@ -552,6 +985,12 @@ function applyTestCamera() {
 }
 function applyTestLook(dx, dy, sens = 0.0021) {
   if (!TEST_MODE || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
+  if (TEST_ORBIT) {
+    testOrbitYawOff -= dx * sens;
+    testOrbitPitchOff = THREE.MathUtils.clamp(testOrbitPitchOff - dy * sens, -0.85, 0.85);
+    updateTestCameraLook();
+    return;
+  }
   testCamYaw -= dx * sens;
   // Keep the angle bounded without snapping while spinning around.
   if (testCamYaw > Math.PI) testCamYaw -= Math.PI * 2;
@@ -565,6 +1004,7 @@ function applyTestLook(dx, dy, sens = 0.0021) {
 }
 function testPhase() {
   if (!TEST_MODE) return 'normal';
+  if (TEST_ORBIT) return 'orbit';
   if (testTime >= TEST_BAIT_LIFETIME) return 'observe';
   return 'tower';
 }
@@ -596,12 +1036,43 @@ function testTowerStats() {
 }
 function updateTestHud() {
   if (!testHud || !TEST_MODE) return;
-  let alive = 0, loners = 0, activePacks = 0, activeHordes = 0, dissipating = 0;
-  for (const z of zombies) if (!z.dead) { alive++; if (!z.pack) loners++; }
-  for (const pk of packs) if (packAliveCount(pk) > 0) activePacks++;
+  let alive = 0, loners = 0, migrating = 0, activePacks = 0, activeHordes = 0, dissipating = 0;
+  let restPacks = 0, roamPacks = 0, dispersePacks = 0, sheepPacks = 0, excitedPacks = 0, minPk = Infinity, maxPk = 0;
+  for (const z of zombies) {
+    if (z.dead) continue;
+    alive++;
+    if (!z.pack) {
+      loners++;
+      if ((z.migrateT || 0) > 0 && Number.isFinite(z.migrateX)) migrating++;
+    }
+  }
+  for (const pk of packs) {
+    const n = packAliveCount(pk);
+    if (n <= 0) continue;
+    activePacks++;
+    if (n < minPk) minPk = n;
+    if (n > maxPk) maxPk = n;
+    if (pk.horde || pk.state === 'aggressive') excitedPacks++;
+    else if (pk.roamKind === 'commotion') sheepPacks++;
+    else if (pk.roamKind === 'disperse') dispersePacks++;
+    else if (pk.roamKind === 'rest') restPacks++;
+    else roamPacks++;
+  }
   for (const h of hordes) {
     if (hordeAliveCount(h) > 0) activeHordes++;
     if (h.dissipating) dissipating++;
+  }
+  const camHint = touchUI ? 'drag right side to turn' : (locked ? 'mouse look active' : 'click/drag to turn camera');
+  const statsHint = touchUI ? 'STATS btn' : 'F1 stats';
+  if (TEST_ORBIT) {
+    const mm = Math.floor(testTime / 60), ss = String(Math.floor(testTime % 60)).padStart(2, '0');
+    const sizeTxt = activePacks ? `sizes ${minPk}–${maxPk}` : 'no packs';
+    const hordeTxt = activeHordes
+      ? `${activeHordes} storm horde(s)${dissipating ? ` (${dissipating} dissipating)` : ''}`
+      : (hordeIgniteCooldown > 0.5 ? `calm (storm cd ${Math.ceil(hordeIgniteCooldown)}s)` : 'calm (gathering…)');
+    const spdTag = testSpeed > 1 ? ` · ${testSpeed}×` : '';
+    testHud.textContent = `TEST 2 · 1000-ZOMBIE PACK & SNOWBALL STRESS TEST · ${mm}:${ss}${spdTag}\n${alive} zombies · ${activePacks} pack(s) (${sizeTxt}) · ${loners} loner(s) (${migrating} drifting)\n${restPacks} resting · ${roamPacks} roaming · ${dispersePacks} dispersing · ${sheepPacks} sheep · ${excitedPacks} in-horde · ${hordeTxt}\nOrbit camera · ${camHint} · ${statsHint}`;
+    return;
   }
   const left = Math.max(0, TEST_BAIT_LIFETIME - testTime);
   const mm = Math.floor(left / 60), ss = String(Math.floor(left % 60)).padStart(2, '0');
@@ -611,35 +1082,170 @@ function updateTestHud() {
   const ladderTxt = st.ladderHordes
     ? (st.base ? `zombie pyramid ${st.base}/${st.baseCount} piled · ${st.climbers} climbing` : `zombie pyramid forming · 0/${st.baseCount} piled`)
     : 'no pyramid';
-  const camHint = touchUI ? 'drag right side to turn' : (locked ? 'mouse look active' : 'click/drag to turn camera');
-  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${activeHordes} horde(s) · ${activePacks} pack(s) · ${loners} loner(s)\n${testPhase().toUpperCase()} · ${st.towerZ} on tower · ${ladderTxt}\nTop-down camera · ${camHint} · F1 stats`;
+  testHud.textContent = `TEST MODE · ${status}\n${alive} zombies · ${activeHordes} horde(s) · ${activePacks} pack(s) · ${loners} loner(s)\n${testPhase().toUpperCase()} · ${st.towerZ} on tower · ${ladderTxt}\nTop-down camera · ${camHint} · ${statsHint}`;
+}
+function populateTownZombies(totalTarget = 1000, opts = {}) {
+  // Fast spatial occupancy hash so placing up to 1,000 spaced-out zombies across
+  // the entire town as independent idle packs + loners takes only ~20 ms.
+  const avoidDist = opts.avoidPlayerDist || 0;
+  const avoidDist2 = avoidDist * avoidDist;
+  const px = player.pos.x, pz = player.pos.z;
+  const occCell = 1.0;
+  const occ = new Map();
+  const minSep = ZOMBIE_SHOULDER_DIST * 1.08;
+  const minSep2 = minSep * minSep;
+  const keyOf = (cx, cz) => cx * 4096 + cz;
+  const spotClear = (x, z) => {
+    if (avoidDist2 > 0) {
+      const dx = x - px, dz = z - pz;
+      if (dx * dx + dz * dz < avoidDist2) return false;
+    }
+    const gy = groundHeightAt(x, z, 1000);
+    if (Number.isFinite(gy) && gy > 1.5) return false; // keep spawns on streets, not rooftops
+    const cx = Math.floor(x / occCell), cz = Math.floor(z / occCell);
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const list = occ.get(keyOf(cx + dx, cz + dz));
+        if (!list) continue;
+        for (let i = 0; i < list.length; i += 2) {
+          const ox = list[i] - x, oz = list[i + 1] - z;
+          if (ox * ox + oz * oz < minSep2) return false;
+        }
+      }
+    }
+    return true;
+  };
+  const reserveSpot = (x, z) => {
+    const k = keyOf(Math.floor(x / occCell), Math.floor(z / occCell));
+    let list = occ.get(k);
+    if (!list) { list = []; occ.set(k, list); }
+    list.push(x, z);
+  };
+
+  let spawnedTotal = 0;
+  const packAnchors = [];
+  const targetPacks = Math.min(65, Math.max(4, Math.round(totalTarget * 0.065)));
+  const minX = bounds.minX + 3.5, maxX = bounds.maxX - 3.5;
+  const minZ = bounds.minZ + 3.5, maxZ = bounds.maxZ - 3.5;
+  const spanX = maxX - minX, spanZ = maxZ - minZ;
+
+  const candAnchors = (world.zombieSpawns && world.zombieSpawns.length) ? [...world.zombieSpawns] : [];
+  for (let i = candAnchors.length - 1; i > 0; i--) {
+    const j = (rand() * (i + 1)) | 0;
+    const tmp = candAnchors[i]; candAnchors[i] = candAnchors[j]; candAnchors[j] = tmp;
+  }
+  for (let k = 0; k < 260; k++) {
+    candAnchors.push({ x: minX + rand() * spanX, z: minZ + rand() * spanZ });
+  }
+
+  for (const s of candAnchors) {
+    if (packAnchors.length >= targetPacks || spawnedTotal >= totalTarget - Math.round(totalTarget * 0.25)) break;
+    if (!pointFree(s.x, s.z, ZOMBIE_COLLIDE_R + 0.15)) continue;
+    if (avoidDist2 > 0 && (s.x - px) ** 2 + (s.z - pz) ** 2 < avoidDist2) continue;
+    let tooClose = false;
+    for (const a of packAnchors) {
+      if (Math.hypot(a.x - s.x, a.z - s.z) < 11.5) { tooClose = true; break; }
+    }
+    if (tooClose) continue;
+    const desired = 6 + Math.floor(rand() * 4);
+    const members = [];
+    let tries = 0;
+    while (members.length < desired && tries < desired * 28 + 30) {
+      tries++;
+      const ang = rand() * Math.PI * 2;
+      const rad = 0.5 + Math.sqrt(rand()) * (2.6 + tries * 0.03);
+      const pt = clampToMap(s.x + Math.cos(ang) * rad, s.z + Math.sin(ang) * rad, 1.5);
+      if (!pointFree(pt.x, pt.z, ZOMBIE_COLLIDE_R + 0.05)) continue;
+      if (!spotClear(pt.x, pt.z)) continue;
+      reserveSpot(pt.x, pt.z);
+      const zb = createZombie(pt.x, pt.z, 100, null);
+      members.push(zb);
+      spawnedTotal++;
+    }
+    if (members.length >= PACK_MIN) {
+      const pk = createPack({ natural: true, debug: false });
+      for (const zb of members) { zb.pack = pk; pk.zombies.push(zb); }
+      assignPackSlots(pk);
+      updatePackCentroid(pk);
+      if (rand() < 0.45) {
+        pk.roamKind = 'rest'; pk.roamTarget = null;
+        pk.roamGoalX = pk.cx; pk.roamGoalZ = pk.cz; pk.roamGoalY = 0;
+        pk.roamT = 3.0 + rand() * 8.0;
+      } else {
+        choosePackRoamGoal(pk);
+        pk.roamT = 4.0 + rand() * 8.0;
+      }
+      packAnchors.push(s);
+    }
+  }
+
+  let tries = 0;
+  const maxTries = (totalTarget - spawnedTotal) * 35 + 1000;
+  while (spawnedTotal < totalTarget && tries < maxTries) {
+    tries++;
+    const x = minX + rand() * spanX;
+    const z = minZ + rand() * spanZ;
+    if (!pointFree(x, z, ZOMBIE_COLLIDE_R + 0.05)) continue;
+    if (!spotClear(x, z)) continue;
+    reserveSpot(x, z);
+    const zb = createZombie(x, z, 100, null);
+    zb.loiterT = rand() < 0.5 ? (2.5 + rand() * 7.0) : 0;
+    spawnedTotal++;
+  }
+  hordeIgniteCooldown = opts.igniteCooldown ?? 12.0;
+}
+function setupTest2Population(totalTarget = 1000) {
+  populateTownZombies(totalTarget, { avoidPlayerDist: 0, igniteCooldown: 12.0 });
 }
 function setupTestMode() {
   document.body.classList.add('test-mode');
   setOverlay(false);
   mode = 'playing';
   minimapOn = false;
-  testBaitActive = true; testTime = 0; testHudTimer = 0;
-  testCamYaw = 0; testCamPitch = TEST_CAM_PITCH_MIN;
+  testTime = 0; testHudTimer = 0;
   testLookDragging = false;
-  testTower = findTestTowerTarget();
-  // Start the extreme test with the bait perched on the church tower.
-  player.pos.set(testTower.x, testTower.y, testTower.z);
-  player.vel.set(0, 0, 0);
-  player.yaw = Math.atan2(-(TEST_CENTER.x - testTower.x), -(TEST_CENTER.z - testTower.z));
-  player.pitch = 0;
   fistL.group.visible = false; fistR.group.visible = false; footGroup.visible = false;
   removeZombieSprites();
-  // A pre-formed natural horde (not a debug horde) so it naturally splits and
-  // dissolves after the bait vanishes.
-  triggerDebugSwarm(1000, { debug: false, natural: true });
+  if (TEST_ORBIT) {
+    document.body.classList.add('test2-mode');
+    syncTestSpeedBtn();
+    testBaitActive = false;
+    testTower = null;
+    testOrbitAngle = 0.4;
+    testOrbitYawOff = 0;
+    testOrbitPitchOff = 0;
+    // Keep the invisible observer far out of sight/hearing so zombies stay purely organic.
+    player.pos.set(TEST_CENTER.x, -30, TEST_CENTER.z);
+    player.vel.set(0, 0, 0);
+    if (scene.fog) scene.fog.far = 165;
+    setupTest2Population();
+  } else {
+    testBaitActive = true;
+    testTower = findTestTowerTarget();
+    const camA = getTestCameraAnchor();
+    const lookY = testTower ? testTower.y * 0.5 : 0;
+    const ldx = camA.tx - camA.x, ldz = camA.tz - camA.z, ldy = lookY - TEST_CAM_HEIGHT;
+    testCamYaw = Math.atan2(-ldx, -ldz);
+    testCamPitch = THREE.MathUtils.clamp(Math.atan2(ldy, Math.hypot(ldx, ldz)), TEST_CAM_PITCH_MIN, TEST_CAM_PITCH_MAX);
+    // Start the extreme test with the bait perched on the church tower.
+    player.pos.set(testTower.x, testTower.y, testTower.z);
+    player.vel.set(0, 0, 0);
+    player.yaw = Math.atan2(-(TEST_CENTER.x - testTower.x), -(TEST_CENTER.z - testTower.z));
+    player.pitch = 0;
+    // A pre-formed natural horde (not a debug horde) so it naturally splits and
+    // dissolves after the bait vanishes.
+    triggerDebugSwarm(1000, { debug: false, natural: true });
+  }
   applyTestCamera();
   updateHUD(true);
   updateTestHud();
 }
 function updateTestMode(dt) {
   testTime += dt;
-  if (testBaitActive) {
+  if (TEST_ORBIT) {
+    testOrbitAngle = (testOrbitAngle + TEST2_ORBIT_SPEED * dt) % (Math.PI * 2);
+    updateTestCameraLook();
+  } else if (testBaitActive) {
     if (testTime >= TEST_BAIT_LIFETIME) {
       testBaitActive = false;
       // Hide bait from surface senses/attacks while keeping its last XZ so
@@ -661,7 +1267,7 @@ function updateTestMode(dt) {
 if (touchUI) {
   overlayBtn.textContent = 'Tap to play';
   const ctl = document.querySelector('.panel .controls');
-  if (ctl) ctl.innerHTML = '<span><b>Left side</b> move stick (full tilt = sprint)</span><span><b>Right side</b> look</span><span><b>SNEAK</b> quiet</span><span><b>JUMP</b> jump / climb</span><span><b>HOOK</b> grapple</span><span><b>PUNCH</b> punch</span><span><b>Purple</b> grab &amp; use</span>';
+  if (ctl) ctl.innerHTML = '<span><b>Left side</b> move stick (full tilt = sprint)</span><span><b>Right side</b> look</span><span><b>SNEAK</b> crouch / prone</span><span><b>JUMP</b> jump / climb</span><span><b>HOOK</b> grapple</span><span><b>PUNCH</b> punch</span><span><b>Purple</b> grab &amp; use</span>';
 }
 
 // ---------------------------------------------------------------- game state
@@ -677,14 +1283,73 @@ let minimapOn = true;
 // F1 debug overlay (hidden by default; cheap counters only accumulate while on).
 let debugInfoOn = false;
 let dbgFrames = 0, dbgTime = 0, dbgFps = 0, dbgMs = 0;
-// Stealth: hold C/Ctrl (or the SNEAK touch button) to crouch-walk quietly.
-const SNEAK_SPEED = 1.55;
+// Stealth stances: toggle crouch (C) and prone (Z / Ctrl), or tap SNEAK on touch.
+// Standing uses 2 stacked collision spheres (h=1.62, r=0.34); crouching drops the
+// top sphere (h=0.92, r=0.27); prone flattens low to hide from hordes (h=0.48, r=0.23).
+const STANCE_SPECS = {
+  stand:  { height: 1.62, radius: 0.34, eyeY: 1.62, visEyeY: 1.48, speed: 3.7,  stepNoise: 1.8,  contBase: 0.12,  contScale: 0.05,  visMove: 1.0,  visStill: 0.92, bumpStill: 1.85 },
+  crouch: { height: 0.92, radius: 0.27, eyeY: 0.94, visEyeY: 0.84, speed: 1.75, stepNoise: 0.24, contBase: 0.04,  contScale: 0.02,  visMove: 0.62, visStill: 0.44, bumpStill: 1.35 },
+  prone:  { height: 0.48, radius: 0.23, eyeY: 0.38, visEyeY: 0.34, speed: 0.92, stepNoise: 0.08, contBase: 0.015, contScale: 0.01,  visMove: 0.36, visStill: 0.22, bumpStill: 1.00 },
+};
+const SNEAK_SPEED = STANCE_SPECS.crouch.speed;
 const NOISE_GAUGE_RADIUS = 11;
-let touchSneak = false;
+let stance = 'stand'; // 'stand' | 'crouch' | 'prone'
+let currentEyeY = STANCE_SPECS.stand.eyeY;
 let moveSneak = false, moveSprint = false;
 let crouchBlend = 0;
 let soundPulse = 0, soundLevel = 0;
 let lastSoundPct = -1, lastSoundTxt = '', lastInterestPct = -1, lastInterestTxt = '';
+const btnSneakEl = $('btnSneak');
+
+function playerRadius() { return (STANCE_SPECS[stance] || STANCE_SPECS.stand).radius; }
+function playerHeight() { return (STANCE_SPECS[stance] || STANCE_SPECS.stand).height; }
+function playerVisEyeY() { return (STANCE_SPECS[stance] || STANCE_SPECS.stand).visEyeY; }
+
+function canEnterStance(next) {
+  const cur = STANCE_SPECS[stance] || STANCE_SPECS.stand;
+  const tgt = STANCE_SPECS[next] || STANCE_SPECS.stand;
+  if (tgt.height <= cur.height) return true;
+  const r = tgt.radius * 0.65;
+  const offsets = [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r]];
+  for (const [ox, oz] of offsets) {
+    const ceil = ceilingHeightAt(player.pos.x + ox, player.pos.z + oz, player.pos.y);
+    if (Number.isFinite(ceil) && player.pos.y + tgt.height + 0.05 > ceil) return false;
+  }
+  return true;
+}
+
+function syncSneakButton() {
+  if (!btnSneakEl) return;
+  btnSneakEl.textContent = stance === 'prone' ? 'PRONE' : (stance === 'crouch' ? 'CROUCH' : 'SNEAK');
+  btnSneakEl.classList.toggle('crouch-on', stance === 'crouch');
+  btnSneakEl.classList.toggle('prone-on', stance === 'prone');
+}
+
+function setStance(next, force = false) {
+  if (!STANCE_SPECS[next] || next === stance) return true;
+  if (!force && !canEnterStance(next)) return false;
+  stance = next;
+  moveSneak = stance !== 'stand';
+  syncSneakButton();
+  return true;
+}
+
+function toggleCrouch() {
+  if (stance === 'stand') setStance('crouch');
+  else if (stance === 'crouch') setStance('stand');
+  else if (!setStance('crouch')) setStance('prone');
+}
+
+function toggleProne() {
+  if (stance !== 'prone') setStance('prone');
+  else if (!setStance('stand')) setStance('crouch');
+}
+
+function cycleTouchStance() {
+  if (stance === 'stand') setStance('crouch');
+  else if (stance === 'crouch') setStance('prone');
+  else if (!setStance('stand')) setStance('crouch');
+}
 
 const player = {
   pos: new THREE.Vector3(world.playerSpawn.x, 0, world.playerSpawn.z), // pos.y = feet height
@@ -718,8 +1383,8 @@ let ropeHang = null;                         // slow hang under mid-rope: { rope
 let ropeCooldownT = 0, ropeCooldownObj = null;
 let flagSwing = null;                        // { flag, anchor, L }
 let flagCooldownT = 0, flagCooldownObj = null;
-const ROPE_WALK_SPEED = 1.35;                // measured tightrope stroll (m/s)
-const ROPE_HANG_SPEED = 0.32;                // very slow hand-over-hand hang drift
+const ROPE_WALK_SPEED = 2.65;                // agile tightrope stroll (slower than 3.7 m/s walk)
+const ROPE_HANG_SPEED = 2.05;                // brisk hand-over-hand shimmy (usable to escape hordes)
 const ROPE_WALK_OFFSET = 0.04;               // feet rest on top of the rope
 const ROPE_HANG_DROP = 1.55;                 // feet hang below the rope
 const ROPE_ENTER_RADIUS = 0.95;              // walk on only near origin/end points
@@ -886,12 +1551,16 @@ function groundHeightAt(x, z, feetY = Infinity) {
   return g;
 }
 
+const _gColQ = [], _gCirQ = [], _gProfQ = [];
+
 // Overhead clearance: hollow roofs and overhead colliders (tunnel ceilings,
 // lintels, loft floors) block upward motion instead of letting a jump snap
 // through to the roof/top surface above.
 function ceilingHeightAt(x, z, feetY) {
   let ceil = Infinity;
-  for (const pr of world.buildingProfiles) {
+  const profs = world.queryProfiles ? world.queryProfiles(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _gProfQ) : world.buildingProfiles;
+  for (let i = 0; i < profs.length; i++) {
+    const pr = profs[i];
     if (!pr.hollow) continue;
     const hw = pr.w / 2 - 0.18, hd = pr.d / 2 - 0.18;
     const { lx, lz } = roofLocalPoint(pr, x, z);
@@ -901,9 +1570,9 @@ function ceilingHeightAt(x, z, feetY) {
     const under = pr.wallH + pr.roofH * t - 0.14;
     if (under > feetY + 0.15 && under < ceil) ceil = under;
   }
-  for (const c of colliders) {
-    // Compare relative to the player's feet, not world y > 0: tunnel ceilings
-    // and support beams sit at negative world heights and were being ignored.
+  const cols = world.queryColliders ? world.queryColliders(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _gColQ) : colliders;
+  for (let i = 0; i < cols.length; i++) {
+    const c = cols[i];
     const cmin = c.minY ?? 0;
     if (!Number.isFinite(cmin)) continue;
     if (cmin > feetY + 0.05 && cmin < ceil && pointInCollider(c, x, z)) ceil = cmin;
@@ -915,12 +1584,16 @@ function ceilingHeightAt(x, z, feetY) {
 // collider (e.g. a tunnel support beam whose top pokes into the ceiling slab).
 // Such an edge has no exposed landing surface and must never be grabbable.
 function topSurfaceEmbedded(x, z, topY) {
-  for (const o of colliders) {
+  const cols = world.queryColliders ? world.queryColliders(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _gColQ) : colliders;
+  for (let i = 0; i < cols.length; i++) {
+    const o = cols[i];
     if (!Number.isFinite(o.topY)) continue;
     const omin = o.minY ?? 0;
     if (topY > omin + 0.03 && topY < o.topY - 0.03 && pointInCollider(o, x, z)) return true;
   }
-  for (const o of circles) {
+  const cirs = world.queryCircles ? world.queryCircles(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _gCirQ) : circles;
+  for (let i = 0; i < cirs.length; i++) {
+    const o = cirs[i];
     if (!Number.isFinite(o.topY) || topY > o.topY - 0.03) continue;
     const dx = x - o.x, dz = z - o.z;
     if (dx * dx + dz * dz < o.r * o.r) return true;
@@ -932,11 +1605,15 @@ function topSurfaceEmbedded(x, z, topY) {
 // 1 = hard, lower = softer (canvas/straw). Still leaves damage > 0.
 function surfaceSoftnessAt(x, z, targetY) {
   let soft = 1;
-  for (const c of colliders) {
+  const cols = world.queryColliders ? world.queryColliders(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _gColQ) : colliders;
+  for (let i = 0; i < cols.length; i++) {
+    const c = cols[i];
     if (!c.soft || !Number.isFinite(c.topY) || Math.abs(c.topY - targetY) > 0.12) continue;
     if (pointInCollider(c, x, z)) soft = Math.min(soft, c.soft);
   }
-  for (const c of circles) {
+  const cirs = world.queryCircles ? world.queryCircles(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _gCirQ) : circles;
+  for (let i = 0; i < cirs.length; i++) {
+    const c = cirs[i];
     if (!c.soft || !Number.isFinite(c.topY) || Math.abs(c.topY - targetY) > 0.12) continue;
     const dx = x - c.x, dz = z - c.z;
     if (dx * dx + dz * dz <= c.r * c.r) soft = Math.min(soft, c.soft);
@@ -944,40 +1621,46 @@ function surfaceSoftnessAt(x, z, targetY) {
   return soft;
 }
 
-// Climb targets: any tall enough collider — boxes (buildings, walls, poles)
-// and circles (market stalls, lamp posts). Hang + shimmy works around both.
-const climbTargets = [
-  ...colliders.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6)
-    .map(c => ({ kind: 'rect', topY: c.topY, minY: c.minY || 0, cx: c.cx, cz: c.cz, hw: c.hw, hd: c.hd, cos: c.cos, sin: c.sin, ry: c.ry })),
-  ...circles.filter(c => Number.isFinite(c.topY) && c.topY >= 1.6)
-    .map(c => ({ kind: 'circle', topY: c.topY, cx: c.x, cz: c.z, r: c.r })),
-  // Overhanging roof EAVE lips (the two sloping-roof edges, local +/-Z faces).
-  // Gable ends (local +/-X) are sheer sides and deliberately get no lip target.
-  ...world.buildingProfiles.flatMap(pr => {
-    const rw = pr.roofW ?? pr.w, rd = pr.roofD ?? pr.d;
-    if (rd <= (pr.d ?? rd) + 0.05) return [];
-    const ry = pr.ry || 0;
-    const c = Math.cos(ry), s = Math.sin(ry);
-    // local +X maps to world (c, -s); local +Z maps to world (s, c)
-    return [1, -1].map(sign => {
-      const start = roofWorldPoint(pr, -rw / 2, sign * rd / 2);
-      return {
-        kind: 'eave', topY: pr.wallH,
-        ox: start.x, oz: start.z,
-        tx: c, tz: -s,
-        nx: sign * s, nz: sign * c,
-        width: rw,
-      };
-    });
-  }),
-];
+// Climb targets: built by shared js/ledges.js from colliders, roof eaves,
+// per-building `noClimb` face restrictions, custom `traversal.ledge` segments,
+// and `block: true` no-climb damage strips.
+const { targets: climbTargets, blockedSegments: climbBlockedSegments } = buildClimbTargets(world);
+{
+  const ledgePts = [], handholdPts = [], blockedPts = [];
+  for (const t of climbTargets) {
+    if (t.kind !== 'ledge' && t.kind !== 'eave') continue;
+    if (!t.custom && t.kind !== 'ledge') continue;
+    const dst = t.mantle === false ? handholdPts : ledgePts;
+    const x1 = t.ox, z1 = t.oz, x2 = t.ox + t.tx * t.width, z2 = t.oz + t.tz * t.width;
+    const mx = (x1 + x2) * 0.5, mz = (z1 + z2) * 0.5;
+    dst.push(x1, t.topY, z1, x2, t.topY, z2);
+    dst.push(mx, t.topY, mz, mx + t.nx * 0.45, t.topY, mz + t.nz * 0.45);
+  }
+  for (const b of climbBlockedSegments) {
+    const x1 = b.ox, z1 = b.oz, x2 = b.ox + b.tx * b.width, z2 = b.oz + b.tz * b.width;
+    blockedPts.push(x1, b.topY + 0.04, z1, x2, b.topY + 0.04, z2);
+  }
+  const addDebugSegs = (pts, color, opacity = 0.9) => {
+    if (!pts.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
+      color, transparent: true, opacity, depthTest: false, depthWrite: false,
+    }));
+    ls.renderOrder = 32;
+    debugGroup.add(ls);
+  };
+  addDebugSegs(ledgePts, 0x38f2ff, 0.95);
+  addDebugSegs(handholdPts, 0xffb838, 0.95);
+  addDebugSegs(blockedPts, 0xff4646, 0.9);
+}
 
 // Player horizontal move with vertical awareness: obstacles block you only if
 // their top is above a step-up allowance; stepping onto crates/fences and
 // walking up roof slopes just works, walls and houses still stop you cold.
-function collideMove3(pos, radius, dx, dz) {
+function collideMove3(pos, radius, dx, dz, height = 1.62) {
   const feet = pos.y;
-  const stepUp = 0.55;
+  const stepUp = stance === 'prone' ? 0.30 : (stance === 'crouch' ? 0.44 : 0.55);
   const g = ensureNavGrid();
   const step = (mx, mz) => {
     if (mx === 0 && mz === 0) return;
@@ -989,7 +1672,7 @@ function collideMove3(pos, radius, dx, dz) {
       if (!rects) continue;
       for (const c of rects) {
         if (pos.x < c.minX - radius || pos.x > c.maxX + radius || pos.z < c.minZ - radius || pos.z > c.maxZ + radius) continue;
-        if (feet + 1.62 <= (c.minY || 0)) continue;
+        if (feet + height <= (c.minY || 0)) continue;
         const barrier = Math.max(Number.isFinite(c.topY) ? c.topY : Infinity, candG);
         if (feet + stepUp >= barrier) continue;
         const push = colliderCirclePush(c, pos.x, pos.z, radius);
@@ -1040,24 +1723,98 @@ function segmentRectT(x1, z1, x2, z2, r) {
   return tmin;
 }
 
-function hasLOS(x1, z1, x2, z2) {
+// 3D line-of-sight trace against walls/crates (colliders), barrels/stalls/wells
+// (circles), and sloped roof ridges (buildingProfiles). Returns null when clear,
+// or `{ t, x, y, z }` at the earliest 3D cover intersection point.
+function losTrace(x1, z1, x2, z2, y1 = 0, y2 = y1, eyeH1 = 1.45, eyeH2 = 1.45) {
   const g = ensureNavGrid();
   const ix0 = Math.max(0, Math.floor((Math.min(x1, x2) - g.minX) / g.cell));
   const ix1 = Math.min(g.cols - 1, Math.floor((Math.max(x1, x2) - g.minX) / g.cell));
   const iz0 = Math.max(0, Math.floor((Math.min(z1, z2) - g.minZ) / g.cell));
   const iz1 = Math.min(g.rows - 1, Math.floor((Math.max(z1, z2) - g.minZ) / g.cell));
-  if (ix0 > ix1 || iz0 > iz1) return true;
+  if (ix0 > ix1 || iz0 > iz1) return null;
+  const eye1 = y1 + eyeH1, eye2 = y2 + eyeH2;
+  const minEye = Math.min(eye1, eye2), maxEye = Math.max(eye1, eye2);
+  const dx = x2 - x1, dz = z2 - z1, dy = eye2 - eye1;
+  const segLen2 = dx * dx + dz * dz;
+  let bestT = Infinity;
+
   for (let iz = iz0; iz <= iz1; iz++) {
     for (let ix = ix0; ix <= ix1; ix++) {
-      const rects = g.rectCells[iz * g.cols + ix];
-      if (!rects) continue;
-      for (const c of rects) {
-        if ((c.minY || 0) >= 2) continue; // overhead lintels don't block sight at eye level
-        if (segmentColliderT(x1, z1, x2, z2, c) !== null) return false;
+      const ci = iz * g.cols + ix;
+      const rects = g.rectCells[ci];
+      if (rects) {
+        for (const c of rects) {
+          if (c.navFloor || c.navCeil) continue;
+          const cmin = c.minY ?? 0;
+          const ctop = Number.isFinite(c.topY) ? c.topY : Infinity;
+          if (ctop <= minEye - 0.12) continue;
+          if (cmin >= maxEye + 0.12) continue;
+          const hit = segmentColliderRange(x1, z1, x2, z2, c);
+          if (!hit || hit.tmin >= bestT) continue;
+          const yA = eye1 + dy * hit.tmin;
+          const yB = eye1 + dy * hit.tmax;
+          if (Math.max(yA, yB) > cmin + 0.05 && Math.min(yA, yB) < ctop - 0.05) {
+            bestT = hit.tmin;
+          }
+        }
+      }
+      // Circular obstacles (barrels, hay bales, sacks, pillars, wells) break
+      // crouched & prone sightlines too.
+      const circs = g.circleCells[ci];
+      if (circs && segLen2 > 1e-6) {
+        for (const c of circs) {
+          const ctop = Number.isFinite(c.topY) ? c.topY : Infinity;
+          if (ctop <= minEye - 0.08) continue;
+          const fx = x1 - c.x, fz = z1 - c.z;
+          const b = fx * dx + fz * dz;
+          const cVal = fx * fx + fz * fz - c.r * c.r;
+          const disc = b * b - segLen2 * cVal;
+          if (disc < 0) continue;
+          const sq = Math.sqrt(disc);
+          const t0 = Math.max(0, (-b - sq) / segLen2);
+          const t1 = Math.min(1, (-b + sq) / segLen2);
+          if (t0 > t1 || t0 >= bestT) continue;
+          const yA = eye1 + dy * t0, yB = eye1 + dy * t1;
+          if (Math.min(yA, yB) < ctop - 0.04 && Math.max(yA, yB) > 0.05) {
+            bestT = t0;
+          }
+        }
+      }
+      // Sloped roof ridges above wallH block sightlines across pitched roofs.
+      const profs = g.profileCells[ci];
+      if (profs && maxEye > 2.2) {
+        for (const pr of profs) {
+          if (!(pr.roofH > 0.15)) continue;
+          const topPeak = pr.wallH + pr.roofH;
+          if (topPeak <= minEye - 0.05 || pr.wallH >= maxEye + 0.05) continue;
+          const rw = (pr.roofW ?? pr.w) / 2, rd = (pr.roofD ?? pr.d) / 2;
+          const ry = pr.ry || 0;
+          const box = { cx: pr.x, cz: pr.z, hw: rw, hd: rd, cos: Math.cos(ry), sin: Math.sin(ry) };
+          const hit = segmentColliderRange(x1, z1, x2, z2, box);
+          if (!hit || hit.tmin >= bestT) continue;
+          const steps = 4;
+          for (let s = 0; s <= steps; s++) {
+            const t = hit.tmin + (hit.tmax - hit.tmin) * (s / steps);
+            if (t >= bestT) break;
+            const px = x1 + dx * t, pz = z1 + dz * t, py = eye1 + dy * t;
+            const { lz } = roofLocalPoint(pr, px, pz);
+            const roofY = pr.wallH + pr.roofH * Math.max(0, 1 - Math.abs(lz) / rd);
+            if (py > pr.wallH - 0.05 && py < roofY - 0.04) {
+              bestT = t;
+              break;
+            }
+          }
+        }
       }
     }
   }
-  return true;
+  if (!Number.isFinite(bestT)) return null;
+  return { t: bestT, x: x1 + dx * bestT, y: eye1 + dy * bestT, z: z1 + dz * bestT };
+}
+
+function hasLOS(x1, z1, x2, z2, y1 = 0, y2 = y1, eyeH1 = 1.45, eyeH2 = 1.45) {
+  return losTrace(x1, z1, x2, z2, y1, y2, eyeH1, eyeH2) === null;
 }
 
 function rayWallDist(x, z, dirX, dirZ, maxDist) {
@@ -1229,7 +1986,7 @@ function updateGrappleVisual(dt) {
 // the grapple) -> scramble up onto the roof/wall.
 // Perimeter parameterization so you can hang and shimmy around corners.
 function perimeterPoint(rect, s) {
-  if (rect.kind === 'eave') {
+  if (rect.kind === 'eave' || rect.kind === 'ledge') {
     const ux = THREE.MathUtils.clamp(s, 0, rect.width);
     return {
       x: rect.ox + rect.tx * ux, z: rect.oz + rect.tz * ux,
@@ -1261,7 +2018,7 @@ function perimeterPoint(rect, s) {
   return { x: wp.x, z: wp.z, nx: wn.x, nz: wn.z, tx: wt.x, tz: wt.z };
 }
 function perimeterS(rect, px, pz) {
-  if (rect.kind === 'eave') {
+  if (rect.kind === 'eave' || rect.kind === 'ledge') {
     return THREE.MathUtils.clamp((px - rect.ox) * rect.tx + (pz - rect.oz) * rect.tz, 0, rect.width);
   }
   if (rect.kind === 'circle') {
@@ -1296,8 +2053,8 @@ function tryGrabLedge() {
     // Never permanently blacklist the last target — walls/poles must stay
     // climbable on later attempts after dropping or falling.
     let bx, bz, dist, ix, iz;
-    if (c.kind === 'eave') {
-      // Grab the overhanging eave lip from below/outside when it's within reach.
+    if (c.kind === 'eave' || c.kind === 'ledge') {
+      // Grab an overhanging eave lip, face segment, or custom handhold ledge.
       const u = THREE.MathUtils.clamp(
         (player.pos.x - c.ox) * c.tx + (player.pos.z - c.oz) * c.tz, 0, c.width);
       bx = c.ox + c.tx * u; bz = c.oz + c.tz * u;
@@ -1305,9 +2062,10 @@ function tryGrabLedge() {
       dist = Math.hypot(dx, dz);
       if (dist > (touchUI ? 0.9 : 0.68)) continue;
       const outward = dx * c.nx + dz * c.nz;
-      if (outward < -0.45) continue;               // don't grab from deep under/inside the roof
-      if (player.pos.y > c.topY - 0.2) continue;   // not from on top of the roof / at lip height
-      ix = -c.nx; iz = -c.nz; // inward toward the roof
+      if (outward < -0.45) continue;               // don't grab from deep behind/inside the wall
+      if (player.pos.y > c.topY - 0.15) continue;  // not from on top of the lip
+      if (c.kind === 'ledge' && c.custom && player.pos.y < c.topY - 2.4) continue; // within reach vertically
+      ix = -c.nx; iz = -c.nz; // inward toward the wall/roof
     } else if (c.kind === 'circle') {
       const ddx = player.pos.x - c.cx, ddz = player.pos.z - c.cz;
       const dc = Math.hypot(ddx, ddz);
@@ -1330,9 +2088,9 @@ function tryGrabLedge() {
       ix = wd.x; iz = wd.z;
     }
     if (player.pos.y > c.topY + 0.35) continue;
-    // Never grab a top edge that is embedded in another solid volume — there
-    // is nowhere to land and it would teleport onto/through the blocker.
-    if (topSurfaceEmbedded(bx, bz, c.topY)) continue;
+    // Never grab a top edge that is embedded in another solid volume — except
+    // mid-wall shimmy handholds (mantle === false), which sit flush on a wall.
+    if (c.mantle !== false && topSurfaceEmbedded(bx, bz, c.topY)) continue;
     // Elevated colliders (gate lintel, rooftop poles): only grabbable once
     // you're actually up at their level — no grabbing an overhead beam from below.
     if (c.kind === 'rect' && c.minY > 0.5 && player.pos.y < c.minY - 0.5) continue;
@@ -1371,8 +2129,8 @@ function startClimbFromHang(P) {
   const tgt = hang.rect;
   let tx = P.x - P.nx * 0.55, tz = P.z - P.nz * 0.55;
   if (tgt.kind === 'circle') { tx = tgt.cx; tz = tgt.cz; }
-  else if (tgt.kind === 'eave') {
-    // Mantle inward from the overhang lip onto the roof slope.
+  else if (tgt.kind === 'eave' || tgt.kind === 'ledge') {
+    // Mantle inward from the eave or custom ledge lip onto the surface behind it.
     const u = THREE.MathUtils.clamp(
       (P.x - tgt.ox) * tgt.tx + (P.z - tgt.oz) * tgt.tz, 0.05, tgt.width - 0.05);
     tx = tgt.ox + tgt.tx * u - tgt.nx * 0.55;
@@ -1418,8 +2176,23 @@ function leapFromHang(P) {
   burst(P.x, player.pos.y + 1.2, P.z, 5, [0x9a8a72], 0.9, 0.35, 3, 0.5);
 }
 
-// Hanging on a ledge: shimmy sideways, push in (fresh press, or held a
-// moment) to climb up, push away to drop, Space to leap to the next ledge.
+function findConnectedLedge(cur, ex, ez) {
+  let best = null, bestD = 0.85;
+  for (const c of climbTargets) {
+    if (c === cur || (c.kind !== 'ledge' && c.kind !== 'eave')) continue;
+    if (Math.abs(c.topY - cur.topY) > 0.55) continue;
+    const d0 = Math.hypot(c.ox - ex, c.oz - ez);
+    if (d0 < bestD) { bestD = d0; best = { target: c, s: Math.min(0.12, c.width * 0.25) }; }
+    const x2 = c.ox + c.tx * c.width, z2 = c.oz + c.tz * c.width;
+    const d1 = Math.hypot(x2 - ex, z2 - ez);
+    if (d1 < bestD) { bestD = d1; best = { target: c, s: Math.max(0, c.width - 0.12) }; }
+  }
+  return best;
+}
+
+// Hanging on a ledge: shimmy sideways (including seamless corner transfers
+// across chained custom ledges), push in to climb up (when mantle !== false),
+// push away to drop, Space to leap to the next ledge.
 function updateHang(dt) {
   jumpBufT -= dt; climbCooldown -= dt; grapple.cool -= dt; hangCooldownT -= dt;
   hang.age += dt;
@@ -1428,7 +2201,21 @@ function updateHang(dt) {
   const move = wx * P.tx + wz * P.tz;
   const inward = -(wx * P.nx + wz * P.nz);
   hang.s += move * 1.15 * dt;
-  if (hang.rect.kind === 'eave') hang.s = THREE.MathUtils.clamp(hang.s, 0, hang.rect.width);
+  if (hang.rect.kind === 'eave' || hang.rect.kind === 'ledge') {
+    if (hang.s < 0 || hang.s > hang.rect.width) {
+      const atEnd = hang.s > hang.rect.width;
+      const ex = atEnd ? (hang.rect.ox + hang.rect.tx * hang.rect.width) : hang.rect.ox;
+      const ez = atEnd ? (hang.rect.oz + hang.rect.tz * hang.rect.width) : hang.rect.oz;
+      const next = findConnectedLedge(hang.rect, ex, ez);
+      if (next) {
+        hang.rect = next.target;
+        hang.s = next.s;
+        hang.feetY = THREE.MathUtils.clamp(hang.feetY, 0.25, hang.rect.topY - 0.95);
+      } else {
+        hang.s = THREE.MathUtils.clamp(hang.s, 0, hang.rect.width);
+      }
+    }
+  }
   hang.shim = move;
   P = perimeterPoint(hang.rect, hang.s);
   player.pos.set(P.x + P.nx * 0.34, hang.feetY, P.z + P.nz * 0.34);
@@ -1441,19 +2228,19 @@ function updateHang(dt) {
   if (inward < -0.55) { dropFromHang(P); return; }
   const atTop = hang.feetY >= hang.rect.topY - 1.55;
   const climbFace = () => {
-    if (atTop) { startClimbFromHang(P); return true; }
+    if (atTop) {
+      if (hang.rect.mantle !== false) { startClimbFromHang(P); return true; }
+      return false; // mid-wall shimmy handhold: hang here, jump or shimmy off
+    }
     hang.feetY = Math.min(hang.rect.topY - 1.55, hang.feetY + 1.15 * dt);
     player.pos.y = hang.feetY;
     return false;
   };
   if (touchUI) {
-    // Mobile: shimmy with a sideways stick; anything else (neutral or
-    // pushing in) climbs the holds. Stick down (above) drops.
     if (Math.abs(move) <= 0.3) climbFace();
   } else if (inward > 0.55) {
     climbFace();
   }
-
 }
 
 // ---------------------------------------------------------------- tightropes + flags
@@ -1816,45 +2603,62 @@ function updatePickups(dt) {
 }
 
 // ---------------------------------------------------------------- zombies
-const zombieMats = await makeZombieMaterials();
+const z3dTrisParam = params.has('z3dtris') ? Math.max(60, Number(params.get('z3dtris')) || 420) : 0;
+const zombie3D = await createZombie3DSystem(scene, {
+  mobile: touchUI,
+  lodTris: z3dTrisParam ? [z3dTrisParam, Math.max(80, Math.round(z3dTrisParam * 0.4)), Math.max(60, Math.round(z3dTrisParam * 0.18))] : undefined,
+  lights: {
+    sunDir: new THREE.Vector3(-30, 24, -18),
+    sunCol: sun.color,
+    sunIntensity: sun.intensity,
+    fillDir: new THREE.Vector3(24, 20, 22),
+    fillCol: coolFill.color,
+    fillIntensity: coolFill.intensity,
+    hemiSky: hemi.color,
+    hemiGround: hemi.groundColor,
+    hemiIntensity: hemi.intensity,
+  },
+});
 // Bigger, broader silhouettes for an imposing horde. Collision + separation
 // radii are wider too so a packed swarm fans out instead of collapsing into a
 // single overlapping blob.
 const ZOMBIE_W = 1.56, ZOMBIE_H = 2.34;
 const ZOMBIE_CENTER_H = 0.98;
-const ZOMBIE_COLLIDE_R = 0.60;  // world wall/prop collision radius (diameter 1.20)
-const ZOMBIE_CORPSE_R = 0.46;
-const ZOMBIE_SEP_DIST = 1.60;   // preferred center-to-center spacing (wide bodies)
-const ZOMBIE_SEP_CELL = 2.0;    // spatial-hash cell for O(N) separation queries
-const ZOMBIE_SEP_MAX = 1.8;     // clamp summed separation displacement
-const ZOMBIE_SEP_FORCE = 1.9;
-const ZOMBIE_CLIMB_STEP = 1.15; // max prop height a zombie can climb/vault over
-// Horde ant-pyramid: a large horde piles up in tiers against a roof edge so
-// the rest can crawl over them onto the roof. Small hordes cannot do this.
-const HORDE_LADDER_MIN_ALIVE = 72; // 6 full packs' worth of zombies
-const HORDE_LADDER_MIN_PACKS = 6;
-const LADDER_STACK_STEP = 0.95;    // vertical tier spacing of the pile
-const LADDER_PYRAMID_SPACING = 0.85; // side-by-side spacing along the wall
-const LADDER_PYRAMID_RESERVE = 3.2; // keep the widest (8-tier) bottom row on the wall
-const LADDER_PILE_RADIUS = 5.5;    // base zombies must gather near the wall to pile up
-const LADDER_PYRAMID_MAX_LAYERS = 8;
-const LADDER_MAX_CLIMBERS = 2;     // concurrent climbers crawling over the pile
-const LADDER_LAUNCH_DIST = 2.8;    // climber must be this close to the ladder foot
+const ZOMBIE_COLLIDE_R = 0.46;     // world wall/prop collision radius (fits alleys & shoulders)
+const ZOMBIE_CORPSE_R = 0.42;
+const ZOMBIE_SHOULDER_DIST = 0.88; // physical shoulder-to-shoulder contact distance
+const ZOMBIE_SEP_DIST = 1.24;      // soft crowd personal-space drift radius
+const ZOMBIE_SEP_CELL = 1.5;       // spatial-hash cell for O(N) crowd neighbor queries
+const ZOMBIE_SEP_MAX = 0.75;       // clamp soft crowd drift (no spring-bouncing)
+const ZOMBIE_SEP_FORCE = 0.55;     // gentle viscous crowd pressure
+const ZOMBIE_CLIMB_STEP = 0.55;    // step up curbs & tunnel stairs, walk around crates/barrels
+// Horde rising mound: a large enough horde builds a slow, heavy 3D buttress
+// mound tier-by-tier against a roof edge, physically clambering over lower
+// bodies until the wave crests the eave. Minimum horde size scales with height.
+const HORDE_LADDER_MIN_ALIVE = 26; // floor for a low cottage roof (scales up for tall towers)
+const HORDE_LADDER_MIN_PACKS = 3;  // floor for a low roof (scales up to 6 for tall towers)
+const LADDER_STACK_STEP = 0.88;    // vertical tier spacing of the 3D mound
+const LADDER_PYRAMID_SPACING = 0.86; // side-by-side spacing along the wall
+const LADDER_DEPTH_SPACING = 0.78; // outward buttress row depth away from wall
+const LADDER_PYRAMID_RESERVE = 2.6; // keep the mound core anchored inside wall ends
+const LADDER_PILE_RADIUS = 6.2;    // base zombies must gather near the wall foot
+const LADDER_PYRAMID_MAX_LAYERS = 9;
+const LADDER_MAX_CLIMBERS = 3;     // concurrent climbers hauling slowly up the ramp
+const LADDER_LAUNCH_DIST = 4.4;    // climber must reach the mound's outer toe
 const LADDER_ROOF_CAP_MIN = 8;
 const LADDER_ROOF_CAP_MAX = 24;
-const LADDER_CLIMB_DUR = 1.35;
-// Aggro lock: once a swarm has engaged, it only gives up when the player has
-// genuinely escaped (far away or high out of vertical reach) for a sustained
-// period — never just because a stationary player is briefly out of sight.
-const ZOMBIE_GIVEUP_DIST = 42;
-const ZOMBIE_GIVEUP_HEIGHT = 6.5;
-const ZOMBIE_GIVEUP_TIME = 6.0;
-// Last-known-position search (no omniscience): zombies only know where the
-// player was last seen/heard and search around that spot; if nothing turns up
-// for this long they give up.
-const ZOMBIE_SEARCH_TIME = 16.0;
-const ZOMBIE_SEARCH_RADIUS = 7.5;
-const ZOMBIE_SEARCH_RETARGET = 2.2;
+const LADDER_CLIMB_DUR = 2.6;      // base climb time (+ height scaling) for heavy ascent
+const LADDER_HOLD_GRACE = 3.2;     // seconds mound holds before slumping when player leaves roof
+// Aggro & escape balance: regular zombies are duller and lose interest once
+// you break sight, gain distance, or climb onto a roof; full hordes hold on a
+// little longer so stampedes stay dangerous without clinging forever.
+const ZOMBIE_GIVEUP_DIST = 24;
+const ZOMBIE_GIVEUP_HEIGHT = 3.0;
+const ZOMBIE_GIVEUP_TIME = 3.2;
+const ZOMBIE_SEARCH_TIME = 8.5;
+const HORDE_SEARCH_TIME = 11.5;
+const ZOMBIE_SEARCH_RADIUS = 6.5;
+const ZOMBIE_SEARCH_RETARGET = 2.4;
 const MAX_CORPSES = 180;
 
 // Three-tier social hierarchy: Loner -> Pack -> Horde.
@@ -1866,186 +2670,615 @@ const MAX_CORPSES = 180;
 //   A swell naturally dies down over time unless prey is active & known.
 const PACK_MIN = 6;
 const PACK_CAP = 12;
-const PACK_FORM_LINK = 3.6;        // max gap between neighbouring loners forming a pack
-const PACK_RECRUIT_DIST = 4.8;     // pack (< cap) adopts a nearby loner
-const PACK_ROAM_SCENT = 56;        // max distance to drift toward a loner or neighbour pack
-const PACK_SHED_START = 9.0;       // idle pack seconds before outer members start breaking off
-const PACK_SHED_INTERVAL = 2.6;    // seconds between shedding one outer/trailing member
-const PACK_REJOIN_COOLDOWN = 14.0; // cannot rejoin the pack it shed from; other packs can adopt it
-const PACK_DISSOLVE_FORM_CD = 8.0; // brief anti-re-clump cooldown on full dissolve
+const PACK_FORM_LINK = 3.5;        // max gap between neighbouring loners forming a pack
+const PACK_RECRUIT_DIST = 4.5;     // pack (< cap) adopts a nearby loner
+const PACK_ROAM_SCENT = 28;        // local distance to drift toward a nearby loner
+const PACK_SHED_START = 16.0;      // idle pack seconds before outer members start breaking off
+const PACK_SHED_INTERVAL = 4.5;    // seconds between shedding one outer/trailing member
+const PACK_REJOIN_COOLDOWN = 18.0; // cannot rejoin the pack it shed from
+const PACK_DISSOLVE_FORM_CD = 14.0;// anti-re-clump cooldown on full dissolve
+const LONER_RECRUIT_COOLDOWN = 45.0;// weary/dispersed loners resist passive pack vacuuming
+const HORDE_SPLINTER_CHANCE = 0.50; // fraction of dissipating packs that shatter directly into loners
 
-const HORDE_MIN_PACKS = 3;         // packs required to form/sustain a horde
-const HORDE_TOUCH_DIST = 6.5;      // member-to-member contact distance linking packs into a horde
-const HORDE_LINK_DIST = 11.5;      // pack centroid proximity linking/absorbing packs into a horde
-const HORDE_MERGE_DIST = 12.5;     // two hordes within this combine
-const HORDE_REFORM_COOLDOWN = 18.0;// packs stay independent after a horde swell subsides
-const HORDE_SWELL_MIN = 30.0;      // natural virus swell duration (seconds without prey awareness)
-const HORDE_SWELL_MAX = 48.0;
-// Gradual horde breakup: when a swell expires (or attrition weakens it), outer
-// packs peel away one at a time while the remaining horde keeps sweeping.
-const HORDE_DISSIPATE_TARGET = 14.0;     // target seconds to peel all packs
+const HORDE_MIN_PACKS = 3;         // packs required to sustain a horde (or ignite during an active hunt)
+const HORDE_IDLE_MIN_PACKS = 3;    // packs required for a spontaneous unprovoked storm swell
+const HORDE_TOUCH_DIST = 5.0;      // member-to-member contact distance linking idle packs
+const HORDE_LINK_DIST = 9.0;       // pack centroid proximity linking idle packs into a horde
+const HORDE_AGGRO_LINK_DIST = 15.5;// wider proximity when excited/chasing packs coalesce
+const PACK_CONTAGION_DIST = 15.5;  // chasing pack pulls nearby packs straight into the hunt
+const HORDE_MERGE_DIST = 11.5;     // two hordes within this combine
+const HORDE_REFORM_COOLDOWN = 150.0;// former storm packs stay independent for 2.5 min while town recovers
+const HORDE_IGNITE_COOLDOWN = 135.0;// long calm between spontaneous storm swells (>2 min)
+const HORDE_POST_DISSIPATE_CD = 85.0;// long post-storm breather after a horde finishes blowing out
+const HORDE_MIN_SPREAD_DIST = 85.0;// minimum distance from any existing horde to spark an organic storm
+const HORDE_IGNITE_PRESSURE = 9.0; // sustained gathering before an organic storm breaks
+const HORDE_MAX_NATURAL = 1;       // one fearsome organic storm sweeping the town at a time
+const HORDE_SWELL_MIN = 50.0;      // long, relentless storm sweep across multiple districts
+const HORDE_SWELL_MAX = 75.0;
+// Gradual horde breakup: when a storm finally loses steam, outer packs peel
+// away slowly layer by layer while the dying core keeps pushing on.
+const HORDE_DISSIPATE_TARGET = 28.0;     // slow, heavy crumbling tail
 const HORDE_DISSIPATE_MIN_INTERVAL = 0.35;
 const HORDE_DISSIPATE_MAX_INTERVAL = 1.4;
 const HORDE_FLANK_OFFSET = 8.5;    // lateral spread of left/right packs during map sweeps
 const HORDE_HUNT_FLANK = 5.5;      // lateral flanking offset when surrounding known prey
-const HORDE_TICK = 0.45;           // seconds between pack/horde organisation passes
+const HORDE_TICK = 0.55;           // seconds between pack/horde organisation passes
 const HORDE_GRID_CELL = 7.0;       // spatial hash cell (>= HORDE_TOUCH_DIST)
 const HORDE_STATE_RANK = { idle: 0, intrigued: 1, aggressive: 2 };
 
 let hordeTickT = 0;
+let hordeIgniteCooldown = 0;
 let hordeCols = 0, hordeRows = 0, hordeHead = null, hordeNext = null;
 let zombies = [];
 let packs = [];
 let hordes = [];
 let packSeq = 1;
 let hordeSeq = 1;
+let zombieSeq = 1;
 
-// ---------------------------------------------------------------- instanced zombie rendering
-// Instead of one THREE.Sprite (one draw call + scene object) per zombie, all
-// live zombies render as one camera-facing InstancedMesh sampling cells from
-// the baked zombie atlas; corpses use a second instanced mesh over a packed
-// 3-variant corpse strip. Per-instance UV cell + tint are updated each frame.
-const useZombieBatches = !!zombieMats.atlasTexture && !!zombieMats.corpseAtlasTexture;
-const zombieTints = zombieMats.meta.variantTints.map((c) => new THREE.Color(c));
+// ---------------------------------------------------------------- instanced articulated humanoid zombie rig
+// Every zombie renders as an 11-part articulated humanoid (LOD0: 11 parts, LOD1: 6 parts,
+// LOD2: 2 parts) in 3 draw calls total, with unique green/black/yellow/brown palettes,
+// dynamic procedural animations (lean, stumble, climb, crawl, crouch, sit, fall, attack),
+// and 7-node physics ragdolls with analytic 2-bone bent elbows & knees.
 const zombieFlashColor = new THREE.Color(0xff5a4a);
-const zombieWhite = new THREE.Color(0xffffff);
-const _zDummy = new THREE.Object3D();
-const _zCamUp = new THREE.Vector3();
-const _zCamFwd = new THREE.Vector3();
-const _zVisible = [];
+const _zFlashCols = {
+  torso: new THREE.Color(),
+  head: new THREE.Color(),
+  arms: new THREE.Color(),
+  legs: new THREE.Color(),
+};
+let lastRendered3D = 0;
+const _zFrustum = new THREE.Frustum();
+const _zProjScreen = new THREE.Matrix4();
+const _zSphere = new THREE.Sphere(new THREE.Vector3(), 1.65);
 
-function createBillboardBatch(map, cols, rows, cellW, cellH, capacity, name) {
-  const geometry = new THREE.PlaneGeometry(1, 1);
-  const cellAttr = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 2), 2);
-  cellAttr.setUsage(THREE.DynamicDrawUsage);
-  geometry.setAttribute('aCell', cellAttr);
-  // Opaque alpha-tested cutout instead of blended transparency. Close hordes
-  // used to stack many full-screen alpha-blended quads and tank fill rate;
-  // writing depth in the opaque pass is much cheaper under heavy overdraw.
-  const material = new THREE.MeshBasicMaterial({
-    map, transparent: false, alphaTest: 0.35, depthWrite: true, depthTest: true,
-    // Strict depth: when several billboards sit on the same plane (crowded
-    // top-down or side-by-side sprites), the first stable instance wins
-    // instead of later equal-depth instances z-fighting/popping over it.
-    depthFunc: THREE.LessDepth,
-  });
-  material.onBeforeCompile = (shader) => {
-    shader.uniforms.uAtlasSize = { value: new THREE.Vector2(cols, rows) };
-    shader.uniforms.uCellInset = { value: new THREE.Vector2(0.5 / cellW, 0.5 / cellH) };
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 aCell;\nuniform vec2 uAtlasSize;\nuniform vec2 uCellInset;')
-      .replace('#include <uv_vertex>', `#include <uv_vertex>
-#ifdef USE_MAP
-  vec2 cellUv = mix(uCellInset, vec2(1.0) - uCellInset, uv);
-  vMapUv = vec2((aCell.x + cellUv.x) / uAtlasSize.x, 1.0 - (aCell.y + 1.0 - cellUv.y) / uAtlasSize.y);
-#endif`);
+const _zSkel = createHumanoidSkeleton();
+const _zPose = createPoseParams();
+const _ragSpineDir = new THREE.Vector3();
+const _ragHeadDir = new THREE.Vector3();
+const _ragRight = new THREE.Vector3();
+const _ragFwd = new THREE.Vector3();
+const _ragPole = new THREE.Vector3();
+const _ragUp = new THREE.Vector3(0, 1, 0);
+
+// 7-node articulated ragdoll: 0=pelvis, 1=chest, 2=head, 3=handL, 4=handR, 5=footL, 6=footR
+function makeRagNode(v, vx, vy, vz, r, invM) {
+  return { x: v.x, y: v.y, z: v.z, vx, vy, vz, r, invM };
+}
+
+function solveZombieLiveSkeleton(z, dt, outSkel) {
+  const rig = z._rig;
+  const sc = z.scale || 1.04;
+  const bw = z.buildW || 1.0;
+  const yaw = z.face || 0;
+  const vx = z.vx || 0, vz = z.vz || 0;
+  const kvx = z.kvx || 0, kvz = z.kvz || 0;
+  const moveSpd = Math.hypot(vx, vz);
+  const knockSpd = Math.hypot(kvx, kvz);
+  const fallVy = z.fallVy || 0;
+  const isClimb = (z.ladderRole === 'climb' || z.ladderRole === 'base') && !!z.ladderH;
+  const isAirborne = !isClimb && fallVy < -0.75;
+
+  // Detect landing from a fall -> landing knee-absorb + stumble recovery.
+  if (rig.wasAirborne && !isAirborne && !isClimb) {
+    rig.landSquash = -0.20;
+    rig.stumblePitch += 0.30;
+    rig.stumbleRoll += (Math.sin((z.id || 1) * 1.7 + elapsed * 3) >= 0 ? 1 : -1) * 0.34;
+    rig.stumbleT = Math.max(rig.stumbleT, 0.36);
+  }
+  rig.wasAirborne = !isClimb && fallVy < -1.8;
+
+  // Pose target weights
+  const pk = z.pack;
+  const targetClimb = isClimb ? 1 : 0;
+  const targetFall = isAirborne ? 1 : 0;
+  const targetCrawl = (!isClimb && !isAirborne && z.isCrawler) ? 1 : 0;
+  const canRestPose = !isClimb && !isAirborne && !z.isCrawler && z.state === 'idle'
+    && z.painT <= 0 && z.attackTimer <= 0 && moveSpd < 0.16 && knockSpd < 0.3;
+  const targetSit = canRestPose && (
+    (pk && pk.roamKind === 'rest' && z.sitPref) ||
+    (!pk && (z.loiterT || 0) > 1.2 && z.sitPref)
+  ) ? 1 : 0;
+  const targetCrouch = (!isClimb && !isAirborne && !z.isCrawler && !targetSit && z.painT <= 0 && z.attackTimer <= 0 && (
+    z.state === 'intrigued' ||
+    (canRestPose && !pk && z.crouchPref)
+  )) ? 1 : 0;
+
+  if (dt > 0) {
+    const kSit = 1 - Math.exp(-(targetSit > rig.sitW ? 4.2 : 9.5) * dt);
+    const kPose = 1 - Math.exp(-8.5 * dt);
+    const kFast = 1 - Math.exp(-12.5 * dt);
+    rig.sitW += (targetSit - rig.sitW) * kSit;
+    rig.crouchW += (targetCrouch - rig.crouchW) * kPose;
+    rig.crawlW += (targetCrawl - rig.crawlW) * kPose;
+    rig.climbW += (targetClimb - rig.climbW) * kFast;
+    rig.fallW += (targetFall - rig.fallW) * kFast;
+  }
+
+  const sumSpecial = rig.crouchW + rig.crawlW + rig.sitW + rig.climbW + rig.fallW;
+  const norm = sumSpecial > 1 ? 1 / sumSpecial : 1;
+  const nCrouch = rig.crouchW * norm;
+  const nCrawl = rig.crawlW * norm;
+  const nSit = rig.sitW * norm;
+  const nClimb = rig.climbW * norm;
+  const nFall = rig.fallW * norm;
+  const nStand = Math.max(0, 1 - (nCrouch + nCrawl + nSit + nClimb + nFall));
+
+  // Local velocity & turn banking
+  const fx = Math.sin(yaw), fz = Math.cos(yaw);
+  const lx = Math.cos(yaw), lz = -Math.sin(yaw);
+  const fwdSpd = (vx + kvx * 0.6) * fx + (vz + kvz * 0.6) * fz;
+  const sideSpd = (vx + kvx * 0.6) * lx + (vz + kvz * 0.6) * lz;
+  const yawRate = dt > 0 ? THREE.MathUtils.clamp(angleDiff(yaw, rig.prevYaw) / Math.max(0.008, dt), -5.0, 5.0) : 0;
+  rig.prevYaw = yaw;
+
+  // Spontaneous off-balance zombie lurch while walking/running
+  if (dt > 0 && moveSpd > 0.55 && !z.isCrawler && !isClimb && !isAirborne) {
+    z.lurchTimer = (z.lurchTimer ?? 2.5) - dt;
+    if (z.lurchTimer <= 0) {
+      z.lurchTimer = 2.4 + rand() * 4.4;
+      const sign = rand() < 0.5 ? 1 : -1;
+      rig.stumbleRoll += sign * (0.16 + rand() * 0.16);
+      rig.stumblePitch += 0.08 + rand() * 0.12;
+      rig.stumbleT = Math.max(rig.stumbleT, 0.24);
+    }
+  }
+
+  const uprightF = Math.max(0.12, 1 - nCrawl * 0.88 - nSit * 0.72);
+  let targetPitch = THREE.MathUtils.clamp(fwdSpd * 0.088, -0.22, 0.34) * uprightF;
+  if (z.state === 'aggressive' && nStand > 0.3) targetPitch += 0.12 * nStand;
+  let targetRoll = THREE.MathUtils.clamp(-sideSpd * 0.072 - yawRate * 0.068, -0.34, 0.34) * uprightF;
+  let targetTwist = THREE.MathUtils.clamp(yawRate * 0.09, -0.28, 0.28);
+  let targetSquash = rig.landSquash;
+
+  // Attack windup -> twin-arm lunge swipe
+  let atkWind = 0, atkStrike = 0;
+  if (z.attackTimer > 0) {
+    const ap = 1 - Math.min(1, z.attackTimer / 0.5);
+    if (ap < 0.38) {
+      atkWind = Math.sin((ap / 0.38) * Math.PI * 0.5);
+      targetPitch -= 0.24 * atkWind;
+      targetTwist -= 0.34 * atkWind;
+      targetSquash -= 0.10 * atkWind;
+    } else if (ap < 0.76) {
+      atkStrike = Math.sin(((ap - 0.38) / 0.38) * Math.PI);
+      targetPitch += 0.44 * atkStrike;
+      targetTwist += 0.42 * atkStrike;
+      targetSquash += 0.10 * atkStrike;
+    }
+  }
+
+  if (dt > 0) {
+    if (rig.stumbleT > 0) rig.stumbleT = Math.max(0, rig.stumbleT - dt);
+    const stDecay = Math.exp(-5.4 * dt);
+    rig.stumblePitch *= stDecay;
+    rig.stumbleRoll *= stDecay;
+    rig.landSquash *= Math.exp(-9.5 * dt);
+    const kLean = 1 - Math.exp(-10.5 * dt);
+    rig.leanPitch += (targetPitch - rig.leanPitch) * kLean;
+    rig.leanRoll += (targetRoll - rig.leanRoll) * kLean;
+    rig.twistYaw += (targetTwist - rig.twistYaw) * (1 - Math.exp(-15 * dt));
+    rig.squash += (targetSquash - rig.squash) * (1 - Math.exp(-13 * dt));
+  }
+
+  const stumbleW = Math.min(1, (rig.stumbleT * 2.2) + (z.painT > 0 ? 0.9 : 0));
+  const wobble = rig.stumbleT > 0 ? Math.sin(rig.stumbleT * 19 + (z.gaitPhase || 0)) * 0.14 * Math.min(1, rig.stumbleT * 2.2) : 0;
+
+  const phase = (z.animT || 0) * 1.25 + (z.gaitPhase || 0);
+  const sWalk = Math.sin(phase);
+  const cWalk = Math.cos(phase);
+  const moveBlend = Math.min(1, moveSpd / 1.15);
+  const runBlend = Math.min(1, Math.max(0, (moveSpd - 1.35) / 1.4));
+  const aggroReach = (z.state === 'aggressive' ? 1 : 0) * (1 - nSit - nCrawl - nClimb);
+  const asym = z.armAsym || 0;
+  const breath = Math.sin(elapsed * 1.85 + (z.gaitPhase || 0)) * 0.02 * (1 - moveBlend * 0.6);
+
+  // Climb cycle
+  const climbCycle = (z.ladderT || 0) * 5.8 + (z.ladderPhase || 0);
+  const isBaseRow0 = z.ladderRole === 'base' && z.ladderH && z.ladderH.baseSlots[z.ladderSlot]?.locked && z.ladderH.baseSlots[z.ladderSlot]?.row === 0;
+  const climbPitch = isBaseRow0 ? 0.34 : 0.62;
+  const climbS = Math.sin(climbCycle);
+
+  // Crawl cycle
+  const crawlS = Math.sin(phase * 1.25) * (0.25 + 0.75 * moveBlend);
+  // Fall flail
+  const flailS = Math.sin(elapsed * 11 + (z.gaitPhase || 0));
+
+  const bounce = Math.abs(sWalk) * 0.045 * moveBlend * (nStand + nCrouch * 0.55);
+  const p = _zPose;
+
+  p.pelvisX = sWalk * 0.032 * moveBlend * (nStand + nCrouch * 0.6) + crawlS * 0.05 * nCrawl;
+  p.pelvisY = nStand * (0.85 + bounce)
+    + nCrouch * (0.58 + bounce * 0.45)
+    + nCrawl * 0.19
+    + nSit * 0.23
+    + nClimb * (0.76 + Math.abs(climbS) * 0.06)
+    + nFall * 0.88;
+  p.pelvisZ = nCrouch * -0.07 + nCrawl * -0.18 + nSit * -0.04 + nClimb * -0.14;
+  p.pelvisPitch = nCrawl * 1.44 + nClimb * climbPitch + nFall * THREE.MathUtils.clamp(-fallVy * 0.055, -0.35, 0.55) + (rig.leanPitch + rig.stumblePitch) * 0.35;
+  p.pelvisRoll = (rig.leanRoll + rig.stumbleRoll + wobble) * 0.65 + nClimb * climbS * 0.18 + nFall * flailS * 0.32;
+  p.pelvisYaw = -sWalk * 0.14 * moveBlend * (nStand + nCrouch * 0.6) + rig.twistYaw * 0.35;
+  p.legFramePitch = nCrawl * 1.44 + nClimb * (climbPitch * 0.82) + nFall * 0.28;
+
+  // Spine hunched slightly like a zombie, deeper in crouch/sit/aggro
+  p.spinePitch = (0.14 + asym * 0.06) * nStand
+    + (rig.leanPitch + rig.stumblePitch) * 0.65
+    + nCrouch * 0.44
+    + nSit * (0.24 + breath * 1.5)
+    + nCrawl * -0.14
+    + nClimb * 0.16;
+  p.spineRoll = (rig.leanRoll + rig.stumbleRoll + wobble) * 0.45 + asym * 0.10 * nStand + nSit * Math.sin(elapsed * 0.75 + (z.gaitPhase || 0)) * 0.12 + sWalk * 0.07 * moveBlend;
+  p.spineYaw = sWalk * 0.16 * moveBlend * (nStand + nCrouch * 0.5) + rig.twistYaw * 0.65 + nClimb * Math.cos(climbCycle) * 0.18;
+
+  // Head drooping/craning/snapping back in pain
+  p.headPitch = nStand * (0.10 + Math.sin(elapsed * 1.1 + (z.gaitPhase || 0)) * 0.06)
+    + nSit * (0.34 + Math.sin(elapsed * 1.0 + (z.gaitPhase || 0)) * 0.10)
+    + nCrouch * -0.22
+    + nCrawl * -1.05
+    + nClimb * -0.52
+    + (z.painT > 0 ? -0.45 : 0)
+    + rig.stumblePitch * 0.45;
+  p.headRoll = asym * 0.16 + Math.sin(elapsed * 0.9 + (z.gaitPhase || 0)) * 0.09 + rig.stumbleRoll * 0.4;
+  p.headYaw = -p.spineYaw * 0.45 + Math.sin(elapsed * 0.65 + (z.gaitPhase || 0)) * 0.14 * (1 - moveBlend * 0.6);
+  p.squash = rig.squash;
+
+  // Legs: shamble/run stride, bent crouch, splayed sit, dragging crawl, scrambling climb, flailing fall
+  const legAmp = (0.44 + runBlend * 0.42) * moveBlend;
+  const legLWalk = sWalk * legAmp + (z.painT > 0 ? 0.25 : 0);
+  const legRWalk = -sWalk * legAmp - (z.painT > 0 ? 0.18 : 0);
+  const kneeLWalk = Math.max(0.08, -cWalk * (0.50 + runBlend * 0.48) * moveBlend + 0.16 * moveBlend);
+  const kneeRWalk = Math.max(0.08,  cWalk * (0.50 + runBlend * 0.48) * moveBlend + 0.16 * moveBlend);
+
+  p.legLPitch = nStand * legLWalk
+    + nCrouch * (0.90 + legLWalk * 0.45)
+    + nSit * 1.42
+    + nCrawl * (0.12 + crawlS * 0.28)
+    + nClimb * (0.52 + climbS * 0.55)
+    + nFall * (0.32 + flailS * 0.45);
+  p.legRPitch = nStand * legRWalk
+    + nCrouch * (0.90 + legRWalk * 0.45)
+    + nSit * 1.36
+    + nCrawl * (0.12 - crawlS * 0.28)
+    + nClimb * (0.52 - climbS * 0.55)
+    + nFall * (0.28 - flailS * 0.45);
+  p.legLRoll = 0.05 + nCrouch * 0.12 + nSit * 0.22 + nCrawl * 0.14 + nClimb * 0.16 + stumbleW * 0.16;
+  p.legRRoll = 0.05 + nCrouch * 0.12 + nSit * 0.20 + nCrawl * 0.14 + nClimb * 0.16 + stumbleW * 0.16;
+  p.legLKnee = nStand * kneeLWalk
+    + nCrouch * (1.56 + Math.max(0, -sWalk) * 0.25 * moveBlend)
+    + nSit * 1.18
+    + nCrawl * (0.25 + Math.max(0, crawlS) * 0.38)
+    + nClimb * (0.92 + Math.max(0, climbS) * 0.52)
+    + nFall * (0.65 + Math.max(0, flailS) * 0.45);
+  p.legRKnee = nStand * kneeRWalk
+    + nCrouch * (1.56 + Math.max(0,  sWalk) * 0.25 * moveBlend)
+    + nSit * 1.24
+    + nCrawl * (0.25 + Math.max(0, -crawlS) * 0.38)
+    + nClimb * (0.92 + Math.max(0, -climbS) * 0.52)
+    + nFall * (0.65 + Math.max(0, -flailS) * 0.45);
+
+  // Arms: slack zombie dangle when idle, outstretched reaching when chasing,
+  // flailing on stumble/fall, reaching overhead on climb, pulling on crawl, resting on sit!
+  const armSwing = (0.38 + runBlend * 0.35) * moveBlend;
+  const reachPitchL = 1.28 + asym * 0.18 + sWalk * 0.18 * moveBlend;
+  const reachPitchR = 1.22 - asym * 0.18 - sWalk * 0.18 * moveBlend;
+  const idlePitchL = 0.22 + asym * 0.14 - sWalk * armSwing;
+  const idlePitchR = 0.16 - asym * 0.14 + sWalk * armSwing;
+
+  const standArmL = THREE.MathUtils.lerp(idlePitchL, reachPitchL, aggroReach);
+  const standArmR = THREE.MathUtils.lerp(idlePitchR, reachPitchR, aggroReach);
+
+  p.armLPitch = nStand * standArmL
+    + nCrouch * (0.65 - sWalk * 0.28 * moveBlend)
+    + nSit * 0.72
+    + nCrawl * (1.42 + crawlS * 0.58)
+    + nClimb * (isBaseRow0 ? 1.55 : (2.38 - climbS * 0.58))
+    + nFall * (1.85 + flailS * 0.65);
+  p.armRPitch = nStand * standArmR
+    + nCrouch * (0.58 + sWalk * 0.28 * moveBlend)
+    + nSit * 0.68
+    + nCrawl * (1.42 - crawlS * 0.58)
+    + nClimb * (isBaseRow0 ? 1.55 : (2.38 + climbS * 0.58))
+    + nFall * (1.85 - flailS * 0.65);
+
+  p.armLRoll = 0.14 + nCrouch * 0.18 + nSit * 0.18 + nCrawl * 0.32 + nClimb * 0.26 + nFall * 0.78 + stumbleW * 0.62;
+  p.armRRoll = 0.14 + nCrouch * 0.18 + nSit * 0.18 + nCrawl * 0.32 + nClimb * 0.26 + nFall * 0.78 + stumbleW * 0.62;
+
+  const standElL = THREE.MathUtils.lerp(0.38 + Math.max(0, -sWalk) * 0.35 * moveBlend, 0.34, aggroReach);
+  const standElR = THREE.MathUtils.lerp(0.34 + Math.max(0,  sWalk) * 0.35 * moveBlend, 0.38, aggroReach);
+  p.armLElbow = nStand * standElL
+    + nCrouch * 0.75
+    + nSit * 0.62
+    + nCrawl * (0.68 - crawlS * 0.35)
+    + nClimb * (0.62 + Math.max(0, climbS) * 0.48)
+    + nFall * 0.45;
+  p.armRElbow = nStand * standElR
+    + nCrouch * 0.75
+    + nSit * 0.58
+    + nCrawl * (0.68 + crawlS * 0.35)
+    + nClimb * (0.62 + Math.max(0, -climbS) * 0.48)
+    + nFall * 0.45;
+
+  // Attack twin-arm clawing lunge overlay
+  if (atkWind > 0.01) {
+    p.armLPitch = THREE.MathUtils.lerp(p.armLPitch, 1.95, atkWind);
+    p.armRPitch = THREE.MathUtils.lerp(p.armRPitch, 1.85, atkWind);
+    p.armLRoll  = THREE.MathUtils.lerp(p.armLRoll,  0.58, atkWind);
+    p.armRRoll  = THREE.MathUtils.lerp(p.armRRoll,  0.58, atkWind);
+    p.armLElbow = THREE.MathUtils.lerp(p.armLElbow, 1.05, atkWind);
+    p.armRElbow = THREE.MathUtils.lerp(p.armRElbow, 1.05, atkWind);
+  } else if (atkStrike > 0.01) {
+    p.armLPitch = THREE.MathUtils.lerp(p.armLPitch, 1.48, atkStrike);
+    p.armRPitch = THREE.MathUtils.lerp(p.armRPitch, 1.56, atkStrike);
+    p.armLRoll  = THREE.MathUtils.lerp(p.armLRoll,  0.08, atkStrike);
+    p.armRRoll  = THREE.MathUtils.lerp(p.armRRoll,  0.08, atkStrike);
+    p.armLElbow = THREE.MathUtils.lerp(p.armLElbow, 0.16, atkStrike);
+    p.armRElbow = THREE.MathUtils.lerp(p.armRElbow, 0.14, atkStrike);
+  }
+
+  // Record dominant active pose label for debugging / inspection
+  if (nClimb > 0.45) rig.pose = 'climb';
+  else if (nFall > 0.45) rig.pose = 'fall';
+  else if (rig.stumbleT > 0.05 || z.painT > 0) rig.pose = 'stumble';
+  else if (z.attackTimer > 0) rig.pose = 'attack';
+  else if (nCrawl > 0.45) rig.pose = 'crawl';
+  else if (nSit > 0.45) rig.pose = 'sit';
+  else if (nCrouch > 0.45) rig.pose = 'crouch';
+  else if (moveSpd > 2.0) rig.pose = 'run';
+  else if (moveSpd > 0.25) rig.pose = 'walk';
+  else rig.pose = 'stand';
+
+  return solveHumanoidFK(outSkel, z.x, z.y || 0, z.z, yaw, sc, bw, p);
+}
+
+function initZombieRagdoll(z, dirX = 0, dirZ = 0, knock = 3.6) {
+  const sc = z.scale || 1.04;
+  const bw = z.buildW || 1.0;
+  // Evaluate the zombie's exact live skeleton so the ragdoll spawns with ZERO pop!
+  solveZombieLiveSkeleton(z, 0, _zSkel);
+
+  const dLen = Math.hypot(dirX, dirZ);
+  const nx = dLen > 0.01 ? dirX / dLen : -Math.sin(z.face || 0);
+  const nz = dLen > 0.01 ? dirZ / dLen : -Math.cos(z.face || 0);
+  const sideSign = rand() < 0.5 ? 1 : -1;
+  const tx = -nz * sideSign, tz = nx * sideSign;
+  const kImp = Math.max(1.8, knock || 3.6);
+  const bVx = (z.vx || 0) * 0.7 + (z.kvx || 0) * 0.42;
+  const bVz = (z.vz || 0) * 0.7 + (z.kvz || 0) * 0.42;
+  const bVy = z.fallVy || 0;
+
+  // 7 articulated ragdoll nodes: pelvis, chest, head, handL, handR, footL, footR
+  const nodes = [
+    makeRagNode(_zSkel.pelvis, bVx + nx * kImp * 0.55 + tx * 0.4, Math.max(bVy, 0.7 + kImp * 0.14), bVz + nz * kImp * 0.55 + tz * 0.4, 0.15 * sc, 0.75),
+    makeRagNode(_zSkel.chest,  bVx + nx * kImp * 0.80 - tx * 0.3, Math.max(bVy, 1.0 + kImp * 0.18), bVz + nz * kImp * 0.80 - tz * 0.3, 0.16 * sc, 0.70),
+    makeRagNode(_zSkel.head,   bVx + nx * kImp * 1.05 - tx * 0.7, Math.max(bVy, 1.4 + kImp * 0.24), bVz + nz * kImp * 1.05 - tz * 0.7, 0.15 * sc, 1.00),
+    makeRagNode(_zSkel.handL,  bVx + nx * kImp * 0.85 + tx * 1.2, Math.max(bVy, 1.2 + kImp * 0.20), bVz + nz * kImp * 0.85 + tz * 1.2, 0.08 * sc, 1.35),
+    makeRagNode(_zSkel.handR,  bVx + nx * kImp * 0.85 - tx * 1.2, Math.max(bVy, 1.1 + kImp * 0.18), bVz + nz * kImp * 0.85 - tz * 1.2, 0.08 * sc, 1.35),
+    makeRagNode(_zSkel.footL,  bVx + nx * kImp * 0.35 + tx * 0.6, Math.max(bVy, 0.4 + kImp * 0.08), bVz + nz * kImp * 0.35 + tz * 0.6, 0.09 * sc, 1.15),
+    makeRagNode(_zSkel.footR,  bVx + nx * kImp * 0.35 - tx * 0.6, Math.max(bVy, 0.3 + kImp * 0.08), bVz + nz * kImp * 0.35 - tz * 0.6, 0.09 * sc, 1.15),
+  ];
+
+  // Anatomical constraints: [nodeA, nodeB, minDist, maxDist]
+  const links = [
+    [0, 1, 0.30 * sc, 0.36 * sc], // pelvis <-> chest
+    [1, 2, 0.30 * sc, 0.38 * sc], // chest  <-> head
+    [0, 2, 0.52 * sc, 0.78 * sc], // pelvis <-> head (anti-fold spine brace)
+    [1, 3, 0.26 * sc, 0.60 * sc], // chest  <-> handL
+    [1, 4, 0.26 * sc, 0.60 * sc], // chest  <-> handR
+    [0, 5, 0.36 * sc, 0.84 * sc], // pelvis <-> footL
+    [0, 6, 0.36 * sc, 0.84 * sc], // pelvis <-> footR
+    [5, 6, 0.20 * sc, 1.25 * sc], // footL  <-> footR (anti-tangle)
+    [3, 4, 0.26 * sc, 1.35 * sc], // handL  <-> handR (anti-tangle)
+  ];
+
+  z._ragdoll = {
+    nodes, links, sc, bw,
+    yawHint: z.face || 0,
+    age: 0, sleepT: 0, asleep: false,
   };
-  material.customProgramCacheKey = () => `zpf-billboard-${cols}x${rows}-${cellW}x${cellH}`;
-  const mesh = new THREE.InstancedMesh(geometry, material, capacity);
-  mesh.name = name;
-  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3).fill(1), 3);
-  mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
-  mesh.count = 0;
-  mesh.visible = false;
-  mesh.frustumCulled = false; // one draw call anyway; no giant-map bounds to update
-  mesh.castShadow = false;
-  mesh.receiveShadow = false;
-  scene.add(mesh);
-  return { mesh, cellAttr, capacity, cols, rows, cellW, cellH, map };
+  if (z._rig) z._rig.pose = 'ragdoll';
 }
 
-function growBillboardBatch(batch, needed) {
-  if (needed <= batch.capacity) return batch;
-  let cap = batch.capacity;
-  while (cap < needed) cap *= 2;
-  const next = createBillboardBatch(batch.map, batch.cols, batch.rows, batch.cellW, batch.cellH, cap, batch.mesh.name);
-  if (batch.mesh.parent) batch.mesh.parent.remove(batch.mesh);
-  batch.mesh.geometry.dispose();
-  batch.mesh.material.dispose();
-  return next;
+function stepZombieRagdoll(z, dt) {
+  const rg = z._ragdoll;
+  if (!rg || rg.asleep) return;
+  const stepDt = Math.min(0.036, dt);
+  rg.age += stepDt;
+  const nodes = rg.nodes;
+  const G = 18.5;
+
+  // 1) Gravity & horizontal move (wall collision on torso/pelvis/head)
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    n.vy = Math.max(-20, n.vy - G * stepDt);
+    const dx = n.vx * stepDt, dz = n.vz * stepDt;
+    if (i <= 2) {
+      const h = { x: n.x, z: n.z };
+      collideMove(h, n.r, dx, 0, Math.max(0, n.y - n.r), 0.24);
+      collideMove(h, n.r, 0, dz, Math.max(0, n.y - n.r), 0.24);
+      if (Math.abs(h.x - (n.x + dx)) > 0.002) n.vx *= -0.32;
+      if (Math.abs(h.z - (n.z + dz)) > 0.002) n.vz *= -0.32;
+      n.x = h.x; n.z = h.z;
+    } else {
+      n.x += dx; n.z += dz;
+    }
+    n.y += n.vy * stepDt;
+  }
+
+  // 2) Distance constraints (2 PBD iterations)
+  const links = rg.links;
+  for (let it = 0; it < 2; it++) {
+    for (let li = 0; li < links.length; li++) {
+      const [ia, ib, minD, maxD] = links[li];
+      const a = nodes[ia], b = nodes[ib];
+      const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+      const d = Math.hypot(dx, dy, dz) || 0.001;
+      let err = 0;
+      if (d > maxD) err = d - maxD;
+      else if (d < minD) err = d - minD;
+      if (err === 0) continue;
+      const wSum = a.invM + b.invM;
+      const wa = a.invM / wSum, wb = b.invM / wSum;
+      const nx = dx / d, ny = dy / d, nz = dz / d;
+      a.x += nx * err * wa; a.y += ny * err * wa; a.z += nz * err * wa;
+      b.x -= nx * err * wb; b.y -= ny * err * wb; b.z -= nz * err * wb;
+      const relV = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny + (b.vz - a.vz) * nz;
+      const corr = relV * 0.45;
+      a.vx += nx * corr * wa; a.vy += ny * corr * wa; a.vz += nz * corr * wa;
+      b.vx -= nx * corr * wb; b.vy -= ny * corr * wb; b.vz -= nz * corr * wb;
+    }
+  }
+
+  // 3) Ground / roof contact + bounce + friction
+  let allSlow = true;
+  let coreGrounded = 0;
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const gy = groundHeightAt(n.x, n.z, n.y + 0.35);
+    const floorY = (Number.isFinite(gy) ? gy : 0) + n.r * 0.85;
+    if (n.y <= floorY) {
+      n.y = floorY;
+      if (n.vy < -1.2) {
+        n.vy = -n.vy * 0.24;
+        n.vx *= 0.72; n.vz *= 0.72;
+      } else {
+        n.vy = 0;
+        if (i <= 2) coreGrounded++;
+        const fr = Math.exp(-7.8 * stepDt);
+        n.vx *= fr; n.vz *= fr;
+      }
+    } else {
+      const airDamp = Math.exp(-0.7 * stepDt);
+      n.vx *= airDamp; n.vz *= airDamp;
+    }
+    if (Math.hypot(n.vx, n.vy, n.vz) > 0.09) allSlow = false;
+  }
+
+  // Keep zombie anchor synced with ragdoll pelvis for culling & minimap.
+  const pel = nodes[0];
+  z.x = pel.x; z.z = pel.z;
+  z.y = Math.max(0, pel.y - pel.r * 0.85);
+
+  // Auto-sleep once settled so corpses cost 0 CPU.
+  if (coreGrounded >= 2 && allSlow) {
+    rg.sleepT += stepDt;
+    if (rg.sleepT > 0.32) {
+      rg.asleep = true;
+      for (const n of nodes) { n.vx = n.vy = n.vz = 0; }
+    }
+  } else {
+    rg.sleepT = 0;
+  }
+  if (rg.age > 3.6) {
+    rg.asleep = true;
+    for (const n of nodes) { n.vx = n.vy = n.vz = 0; }
+  }
 }
 
-let zombieBatches = useZombieBatches ? {
-  live: createBillboardBatch(zombieMats.atlasTexture, 24, 12, zombieMats.meta.cellW, zombieMats.meta.cellH, 512, 'ZombieLiveBatch'),
-  corpse: createBillboardBatch(zombieMats.corpseAtlasTexture, 3, 1, zombieMats.corpseCellW, zombieMats.corpseCellH, 256, 'ZombieCorpseBatch'),
-} : null;
+// Reconstructs a full 11-part articulated skeleton from the 7 ragdoll nodes
+// using analytic 2-bone IK for naturally bent elbows and knees.
+function ragdollToSkeleton(rg, out) {
+  const [nPel, nCh, nHd, nHL, nHR, nFL, nFR] = rg.nodes;
+  const sc = rg.sc, bw = rg.bw;
+  out.scale = sc;
+  out.buildW = bw;
+  out.pelvis.set(nPel.x, nPel.y, nPel.z);
+  out.chest.set(nCh.x, nCh.y, nCh.z);
+  out.head.set(nHd.x, nHd.y, nHd.z);
+  out.handL.set(nHL.x, nHL.y, nHL.z);
+  out.handR.set(nHR.x, nHR.y, nHR.z);
+  out.footL.set(nFL.x, nFL.y, nFL.z);
+  out.footR.set(nFR.x, nFR.y, nFR.z);
 
-function finalizeBillboardBatch(batch, count) {
-  const mesh = batch.mesh;
-  mesh.count = count;
-  mesh.visible = count > 0;
-  if (count <= 0) return;
-  mesh.instanceMatrix.needsUpdate = true;
-  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-  batch.cellAttr.needsUpdate = true;
+  _ragSpineDir.subVectors(out.chest, out.pelvis);
+  if (_ragSpineDir.lengthSq() < 1e-5) _ragSpineDir.set(0, 1, 0);
+  else _ragSpineDir.normalize();
+
+  // Derive consistent lateral (left) and forward axes for shoulders/hips & bend poles
+  _ragRight.subVectors(out.handL, out.handR);
+  _ragRight.addScaledVector(_ragSpineDir, -_ragRight.dot(_ragSpineDir));
+  if (_ragRight.lengthSq() < 1e-4) {
+    _ragRight.set(Math.cos(rg.yawHint), 0, -Math.sin(rg.yawHint));
+    _ragRight.addScaledVector(_ragSpineDir, -_ragRight.dot(_ragSpineDir));
+  }
+  if (_ragRight.lengthSq() < 1e-4) _ragRight.set(1, 0, 0);
+  else _ragRight.normalize(); // points toward Left (+X local)
+  _ragFwd.crossVectors(_ragSpineDir, _ragRight).normalize();
+
+  orientFromDir(_ragSpineDir, out.spineQ);
+  out.pelvisQ.copy(out.spineQ);
+  _ragHeadDir.subVectors(out.head, out.chest);
+  if (_ragHeadDir.lengthSq() < 1e-5) _ragHeadDir.copy(_ragSpineDir);
+  orientFromDir(_ragHeadDir, out.headQ);
+
+  out.spineBase.copy(out.pelvis).addScaledVector(_ragSpineDir, 0.08 * sc);
+  out.neck.copy(out.chest).addScaledVector(_ragSpineDir, 0.18 * sc);
+
+  const shOff = RIG_DIMS.shoulderX * bw * sc;
+  out.shL.copy(out.chest).addScaledVector(_ragSpineDir, 0.11 * sc).addScaledVector(_ragRight, shOff);
+  out.shR.copy(out.chest).addScaledVector(_ragSpineDir, 0.11 * sc).addScaledVector(_ragRight, -shOff);
+
+  const hipOff = RIG_DIMS.hipX * bw * sc;
+  out.hipL.copy(out.pelvis).addScaledVector(_ragRight, hipOff);
+  out.hipR.copy(out.pelvis).addScaledVector(_ragRight, -hipOff);
+
+  // Elbows bend outward + slightly upward/backward; knees bend outward + slightly upward/forward
+  _ragPole.copy(_ragRight).multiplyScalar(0.6).addScaledVector(_ragUp, 0.5).addScaledVector(_ragFwd, -0.4).normalize();
+  solveTwoBoneMid(out.shL, out.handL, RIG_DIMS.upperArm * sc, RIG_DIMS.foreArm * sc, _ragPole, out.elL);
+  _ragPole.copy(_ragRight).multiplyScalar(-0.6).addScaledVector(_ragUp, 0.5).addScaledVector(_ragFwd, -0.4).normalize();
+  solveTwoBoneMid(out.shR, out.handR, RIG_DIMS.upperArm * sc, RIG_DIMS.foreArm * sc, _ragPole, out.elR);
+
+  _ragPole.copy(_ragRight).multiplyScalar(0.45).addScaledVector(_ragUp, 0.65).addScaledVector(_ragFwd, 0.55).normalize();
+  solveTwoBoneMid(out.hipL, out.footL, RIG_DIMS.thigh * sc, RIG_DIMS.shin * sc, _ragPole, out.kneeL);
+  _ragPole.copy(_ragRight).multiplyScalar(-0.45).addScaledVector(_ragUp, 0.65).addScaledVector(_ragFwd, 0.55).normalize();
+  solveTwoBoneMid(out.hipR, out.footR, RIG_DIMS.thigh * sc, RIG_DIMS.shin * sc, _ragPole, out.kneeR);
+
+  return out;
 }
 
-function syncZombieBatches() {
-  if (!useZombieBatches || !zombieBatches) return;
+function pushZombie3DInstance(z, distSq = 0, dt = 0.016) {
+  const flashMix = z.flashT > 0 ? Math.min(1, z.flashT / 0.14) : 0;
+  let cols = z.colorPalette;
+  if (flashMix > 0) {
+    _zFlashCols.torso.copy(cols.torso).lerp(zombieFlashColor, flashMix * 0.82);
+    _zFlashCols.head.copy(cols.head).lerp(zombieFlashColor, flashMix * 0.88);
+    _zFlashCols.arms.copy(cols.arms).lerp(zombieFlashColor, flashMix * 0.82);
+    _zFlashCols.legs.copy(cols.legs).lerp(zombieFlashColor, flashMix * 0.72);
+    cols = _zFlashCols;
+  }
+
+  if (z.dead) {
+    if (!z._ragdoll) initZombieRagdoll(z, z._lastHitX || 0, z._lastHitZ || 0, z._lastHitKnock || 2.5);
+    ragdollToSkeleton(z._ragdoll, _zSkel);
+    zombie3D.pushHumanoid(_zSkel, cols, distSq);
+    return;
+  }
+
+  solveZombieLiveSkeleton(z, dt, _zSkel);
+  zombie3D.pushHumanoid(_zSkel, cols, distSq);
+}
+
+function syncZombieBatches(dt = 0.016) {
+  if (!zombie3D) return;
   camera.updateMatrixWorld();
   const cam = camera.position;
-  _zCamFwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
-  const steepTopDown = _zCamFwd.y < -0.75;
+  _zProjScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  _zFrustum.setFromProjectionMatrix(_zProjScreen);
   const cullR2 = ((scene.fog?.far ?? 120) + 4) ** 2;
-  const vis = _zVisible;
-  vis.length = 0;
-  let liveN = 0, corpseN = 0;
+  zombie3D.beginFrame(zombies.length);
+  let count3D = 0;
   for (const z of zombies) {
-    // Skip zombies fully past the fog far plane or well behind the camera:
-    // they wouldn't contribute pixels, but still cost instance upload/vertices.
-    const dx = z.x - cam.x, dy = (z.renderY || 0) - cam.y, dz = z.z - cam.z;
-    if (dx * dx + dz * dz > cullR2) continue;
-    if (dx * _zCamFwd.x + dy * _zCamFwd.y + dz * _zCamFwd.z < -3.5) continue;
-    // Stable array-order instance indices: equal-depth overlaps resolve to the
-    // same winner every frame instead of swapping sort order and flickering.
-    vis.push(z);
-    if (z.renderKind === 'corpse') corpseN++; else liveN++;
+    const ry = z.y || 0;
+    const dx = z.x - cam.x, dz = z.z - cam.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 > cullR2) continue;
+    _zSphere.center.set(z.x, ry + 0.95, z.z);
+    if (!_zFrustum.intersectsSphere(_zSphere)) continue;
+    pushZombie3DInstance(z, d2, dt);
+    count3D++;
   }
-  zombieBatches.live = growBillboardBatch(zombieBatches.live, liveN);
-  zombieBatches.corpse = growBillboardBatch(zombieBatches.corpse, corpseN);
-  const live = zombieBatches.live, corpse = zombieBatches.corpse;
-  _zCamUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
-  const meta = zombieMats.meta;
-  const liveCells = live.cellAttr.array, corpseCells = corpse.cellAttr.array;
-  let li = 0, ci = 0;
-  for (const z of vis) {
-    let batch, idx, cells, sx, sy, centerY, col, row, color;
-    if (z.renderKind === 'corpse') {
-      batch = corpse; idx = ci++; cells = corpseCells;
-      sx = z.renderScaleX; sy = z.renderScaleY; centerY = z.renderCenterY;
-      col = ((z.variant | 0) % 3 + 3) % 3; row = 0;
-      color = zombieWhite;
-    } else {
-      batch = live; idx = li++; cells = liveCells;
-      const animDef = meta.anims[z.renderAnim] || meta.anims.idle;
-      const f = (((z.renderFrame | 0) % animDef.count) + animDef.count) % animDef.count;
-      col = (meta.bands[z.renderBand] ?? 0) + (((z.renderDir | 0) & 7));
-      row = animDef.start + f;
-      sx = z.renderScaleX; sy = z.renderScaleY; centerY = z.renderCenterY;
-      const vi = ((z.variant | 0) % zombieTints.length + zombieTints.length) % zombieTints.length;
-      color = z.renderFlash ? zombieFlashColor : zombieTints[vi];
-    }
-    const shift = (0.5 - centerY) * sy;
-    // Overhead/top-down billboards lie flat in the XZ plane; lift them a few
-    // centimetres to avoid z-fighting with the ground plane.
-    const flatTopDown = steepTopDown || (z.renderKind !== 'corpse' && z.renderBand === 'overhead');
-    const lift = flatTopDown ? 0.14 : 0;
-    _zDummy.position.set(
-      z.x + _zCamUp.x * shift,
-      z.renderY + lift + _zCamUp.y * shift,
-      z.z + _zCamUp.z * shift,
-    );
-    _zDummy.quaternion.copy(camera.quaternion);
-    _zDummy.scale.set(sx, sy, 1);
-    _zDummy.updateMatrix();
-    batch.mesh.setMatrixAt(idx, _zDummy.matrix);
-    batch.mesh.setColorAt(idx, color);
-    cells[idx * 2] = col;
-    cells[idx * 2 + 1] = row;
-  }
-  finalizeBillboardBatch(live, li);
-  finalizeBillboardBatch(corpse, ci);
+  zombie3D.endFrame();
+  lastRendered3D = count3D;
 }
 
 const FLOW_CELL = 1.0;
@@ -2127,60 +3360,223 @@ function zombieSpotFree(x, z, minDist) {
   return true;
 }
 
-function pointFree(x, z, r = 0.4) {
-  for (const c of colliders) if (pointInCollider(c, x, z, r)) return false;
-  for (const c of circles) { const dx = x - c.x, dz = z - c.z; if (dx * dx + dz * dz < (r + c.r) ** 2) return false; }
+function pointFree(x, z, r = 0.4, feetY = 0) {
+  const pad = r + 0.5;
+  const cols = world.queryColliders ? world.queryColliders(x - pad, z - pad, x + pad, z + pad, _gColQ) : colliders;
+  for (let i = 0; i < cols.length; i++) {
+    const c = cols[i];
+    if (c.navFloor || c.navCeil) continue;
+    const cmin = c.minY ?? 0;
+    const ctop = Number.isFinite(c.topY) ? c.topY : Infinity;
+    if (feetY + 1.62 <= cmin + 0.02) continue;
+    if (ctop <= feetY + 0.45) continue;
+    if (pointInCollider(c, x, z, r)) return false;
+  }
+  const cirs = world.queryCircles ? world.queryCircles(x - pad, z - pad, x + pad, z + pad, _gCirQ) : circles;
+  for (let i = 0; i < cirs.length; i++) {
+    const c = cirs[i];
+    if (Number.isFinite(c.topY) && c.topY <= feetY + 0.45) continue;
+    const dx = x - c.x, dz = z - c.z;
+    if (dx * dx + dz * dz < (r + c.r) ** 2) return false;
+  }
   return true;
 }
 
+// Coarse 8x8 sector density grid: lets freshly dispersed zombies & packs
+// migrate back into the quiet districts that passing hordes emptied, creating
+// a natural tidal cycle (clean wake right after a horde, gradual re-scatter).
+const DENSITY_N = 8;
+const DENSITY_CELLS = DENSITY_N * DENSITY_N;
+const densityCounts = new Uint16Array(DENSITY_CELLS);
+const densityAnchors = Array.from({ length: DENSITY_CELLS }, () => []);
+let densityBuilt = false;
+let densityTimer = 0;
+
+function ensureDensityAnchors() {
+  if (densityBuilt) return;
+  densityBuilt = true;
+  const minX = bounds.minX + 3.0, maxX = bounds.maxX - 3.0;
+  const minZ = bounds.minZ + 3.0, maxZ = bounds.maxZ - 3.0;
+  const cellW = Math.max(1, (maxX - minX) / DENSITY_N);
+  const cellD = Math.max(1, (maxZ - minZ) / DENSITY_N);
+  for (let cz = 0; cz < DENSITY_N; cz++) {
+    for (let cx = 0; cx < DENSITY_N; cx++) {
+      const list = densityAnchors[cz * DENSITY_N + cx];
+      const bx = minX + cx * cellW, bz = minZ + cz * cellD;
+      // Probe a 3x3 sub-grid inside the sector and keep up to 4 verified walkable spots.
+      for (let sz = 0; sz < 3 && list.length < 4; sz++) {
+        for (let sx = 0; sx < 3 && list.length < 4; sx++) {
+          const px = bx + (sx + 0.5) * (cellW / 3);
+          const pz = bz + (sz + 0.5) * (cellD / 3);
+          if (pointFree(px, pz, ZOMBIE_COLLIDE_R + 0.15, 0)) list.push({ x: px, z: pz });
+        }
+      }
+    }
+  }
+}
+
+function updateDensityGrid(dt, force = false) {
+  ensureDensityAnchors();
+  densityTimer -= dt;
+  if (!force && densityTimer > 0) return;
+  densityTimer = 2.0;
+  densityCounts.fill(0);
+  const minX = bounds.minX + 3.0, maxX = bounds.maxX - 3.0;
+  const minZ = bounds.minZ + 3.0, maxZ = bounds.maxZ - 3.0;
+  const invW = DENSITY_N / Math.max(1, maxX - minX);
+  const invD = DENSITY_N / Math.max(1, maxZ - minZ);
+  for (let i = 0; i < zombies.length; i++) {
+    const z = zombies[i];
+    if (z.dead) continue;
+    let cx = Math.floor((z.x - minX) * invW);
+    let cz = Math.floor((z.z - minZ) * invD);
+    if (cx < 0) cx = 0; else if (cx >= DENSITY_N) cx = DENSITY_N - 1;
+    if (cz < 0) cz = 0; else if (cz >= DENSITY_N) cz = DENSITY_N - 1;
+    densityCounts[cz * DENSITY_N + cx]++;
+  }
+  if (debugGrid && debugGridTiles) updateDebugGridColors();
+}
+
+const _gridColEmpty = new THREE.Color(0x28c8ff);
+const _gridColLow = new THREE.Color(0x52c878);
+const _gridColMed = new THREE.Color(0xf5aa32);
+const _gridColHot = new THREE.Color(0xff3e34);
+const _gridColTmp = new THREE.Color();
+function updateDebugGridColors() {
+  if (!debugGridTiles) return;
+  let total = 0;
+  for (let i = 0; i < DENSITY_CELLS; i++) total += densityCounts[i];
+  const avg = Math.max(1.5, total / DENSITY_CELLS);
+  for (let i = 0; i < DENSITY_CELLS; i++) {
+    const c = densityCounts[i];
+    if (c === 0) _gridColTmp.copy(_gridColEmpty);
+    else if (c <= avg) _gridColTmp.copy(_gridColEmpty).lerp(_gridColLow, c / avg);
+    else if (c <= avg * 2.2) _gridColTmp.copy(_gridColLow).lerp(_gridColMed, (c - avg) / (avg * 1.2));
+    else _gridColTmp.copy(_gridColMed).lerp(_gridColHot, Math.min(1, (c - avg * 2.2) / (avg * 1.8)));
+    debugGridTiles.setColorAt(i, _gridColTmp);
+  }
+  if (debugGridTiles.instanceColor) debugGridTiles.instanceColor.needsUpdate = true;
+}
+
+// Pick a walkable point in one of the sparsest sectors within [minDist, maxDist].
+function pickSparseWorldPoint(fromX, fromZ, opts = {}) {
+  ensureDensityAnchors();
+  const minD = opts.minDist ?? 26;
+  const maxD = opts.maxDist ?? 115;
+  const minD2 = minD * minD, maxD2 = maxD * maxD;
+  const avoidPlayer = !!opts.avoidPlayer;
+  const cands = [];
+  for (let ci = 0; ci < DENSITY_CELLS; ci++) {
+    const anchors = densityAnchors[ci];
+    if (!anchors.length) continue;
+    const a = anchors[(rand() * anchors.length) | 0];
+    const dx = a.x - fromX, dz = a.z - fromZ;
+    const d2 = dx * dx + dz * dz;
+    if (d2 < minD2 || d2 > maxD2) continue;
+    if (avoidPlayer) {
+      const pdx = a.x - player.pos.x, pdz = a.z - player.pos.z;
+      if (pdx * pdx + pdz * pdz < 18 * 18) continue;
+    }
+    cands.push({ a, count: densityCounts[ci] });
+  }
+  if (!cands.length) {
+    const ang = rand() * Math.PI * 2;
+    const r = Math.min(maxD, Math.max(14, minD)) + rand() * 14;
+    return clampToMap(fromX + Math.cos(ang) * r, fromZ + Math.sin(ang) * r, 2.5);
+  }
+  cands.sort((u, v) => u.count - v.count);
+  const pool = Math.min(cands.length, Math.max(5, Math.ceil(cands.length * 0.25)));
+  const pick = cands[(rand() * pool) | 0].a;
+  const jx = pick.x + (rand() - 0.5) * 6.0;
+  const jz = pick.z + (rand() - 0.5) * 6.0;
+  const cl = clampToMap(jx, jz, 2.2);
+  return pointFree(cl.x, cl.z, ZOMBIE_COLLIDE_R + 0.1, 0) ? cl : { x: pick.x, z: pick.z };
+}
+
+function startZombieMigration(z, opts = {}) {
+  const cd = opts.recruitCd ?? (LONER_RECRUIT_COOLDOWN * (0.75 + rand() * 0.5));
+  z.recruitCooldown = Math.max(z.recruitCooldown || 0, cd);
+  z.formCooldown = Math.max(z.formCooldown || 0, cd);
+  const pt = pickSparseWorldPoint(z.x, z.z, {
+    minDist: opts.minDist ?? 28,
+    maxDist: opts.maxDist ?? 110,
+    avoidPlayer: !!opts.avoidPlayer,
+  });
+  z.migrateX = pt.x;
+  z.migrateZ = pt.z;
+  z.migrateT = opts.duration ?? (26.0 + rand() * 24.0);
+  z.migrateDetourT = 0;
+  z.migrateDetourSign = rand() < 0.5 ? 1 : -1;
+  z.loiterT = 0;
+}
+
 function createZombie(x, z, hpVal = 100, pack = null) {
-  const variants = zombieMats.meta.variantTints.length;
-  const variant = (rand() * variants) | 0;
+  const id = zombieSeq++;
+  const palette = makeZombieColors(id);
   const gy = groundHeightAt(x, z, 1000);
   const startY = Number.isFinite(gy) ? gy : 0;
-  let sprite = null;
-  if (!useZombieBatches) {
-    sprite = new THREE.Sprite(zombieMats.material('idle', 0, 'low', 0, variant, false));
-    sprite.center.set(0.5, zombieMats.meta.bandGroundCenter.low);
-    sprite.position.set(x, startY, z);
-    sprite.scale.set(ZOMBIE_W, ZOMBIE_H, 1);
-    scene.add(sprite);
-  }
+  const face = rand() * Math.PI * 2;
+  const scale = 0.96 + rand() * 0.20;
+  const buildW = 0.92 + rand() * 0.18;
+  const isCrawler = rand() < 0.06;
   const zb = {
-    sprite, variant,
+    id, sprite: null, variant: id & 3,
+    colorFamily: palette.family, colorPalette: palette,
+    colorBody: palette.body, colorHead: palette.head,
+    scale, buildW, isCrawler,
+    armAsym: (rand() - 0.5) * 1.4,
+    sitPref: rand() < 0.62,
+    crouchPref: rand() < 0.35,
+    gaitPhase: rand() * Math.PI * 2,
+    lurchTimer: 1.8 + rand() * 4.6,
     x, z, y: startY, homeX: x, homeZ: z,
     vx: 0, vz: 0, kvx: 0, kvz: 0,
     hp: hpVal, maxHp: hpVal,
-    face: rand() * Math.PI * 2,
+    face,
     lookTarget: rand() * Math.PI * 2, lookT: 1 + rand() * 3.5,
     state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
     senseTimer: rand() * 0.16, sawPlayer: false, nearestDist: Infinity, nearestY: startY,
     lastSeenX: x, lastSeenY: startY, lastSeenZ: z,
+    lastVelX: 0, lastVelZ: 0, searchAng: rand() * Math.PI * 2,
     searchT: 0, searchGoalX: x, searchGoalY: startY, searchGoalZ: z,
-    _flow: null,
+    _flow: null, _3dClip: 'idle',
+    _rig: {
+      crouchW: 0, crawlW: isCrawler ? 1 : 0, sitW: 0, climbW: 0, fallW: 0,
+      leanPitch: 0, leanRoll: 0, twistYaw: 0, squash: 0,
+      stumblePitch: 0, stumbleRoll: 0, stumbleT: 0,
+      landSquash: 0, wasAirborne: false,
+      prevYaw: face,
+      bx: x, by: startY + 0.44 * scale, bz: z,
+      hx: x, hy: startY + 1.20 * scale, hz: z,
+      pose: isCrawler ? 'crawl' : 'stand',
+    },
+    _ragdoll: null, _lastHitX: 0, _lastHitZ: 0, _lastHitKnock: 0,
     shedPackId: 0,
     shedCooldown: 0,
     formCooldown: 0,
-    steerX: 0, steerZ: 0,
+    recruitCooldown: 0,
+    migrateX: NaN, migrateZ: NaN, migrateT: 0,
+    migrateDetourT: 0, migrateDetourSign: 1,
+    steerX: 0, steerZ: 0, curSpeed: 0,
     aggressiveSpeed: 2.50 + rand() * 0.58,
     intriguedSpeed: 1.08 + rand() * 0.35,
-    viewBand: 'low', viewDir: 0,
+    accelRate: 1.7 + rand() * 1.1,
+    commotionX: NaN, commotionZ: NaN, commotionY: startY, commotionT: 0, commotionPull: 0,
     animT: rand() * 10,
     // Per-zombie steering personality: herd slot around a shared goal, weave
     // phase, and response rate keep pack members from moving in lockstep.
     slotA: rand() * Math.PI * 2, slotR: 0.55 + rand() * 1.15,
-    weavePhase: rand() * Math.PI * 2, steerRate: 4.8 + rand() * 2.4,
-    wanderT: rand() * 2.0, wanderX: 0, wanderZ: 0,
-    renderKind: 'live', renderAnim: 'idle', renderFrame: 0, renderBand: 'low', renderDir: 0,
-    renderFlash: false, renderY: startY, renderScaleX: ZOMBIE_W, renderScaleY: ZOMBIE_H,
-    renderCenterY: zombieMats.meta.bandGroundCenter.low,
+    weavePhase: rand() * Math.PI * 2, steerRate: 2.4 + rand() * 1.2,
+    wanderT: 2.5 + rand() * 5.0, loiterT: rand() < 0.6 ? (3.0 + rand() * 8.0) : 0, wanderX: 0, wanderZ: 0,
+    renderY: startY, renderFlash: false,
     attackTimer: 0, attackCd: 0.7 + rand() * 1.0, attackHitDone: true,
     painT: 0, flashT: 0, groanT: 2 + rand() * 6,
-    dead: false, deathT: 0, matKey: '',
+    dead: false, deathT: 0,
     // Ant-ladder roles: 'base' (stacked against the wall) or 'climb' (crawling
     // over the stack onto the roof).
     ladderRole: null, ladderSlot: -1, ladderH: null, ladderT: 0, ladderDur: 1.2,
-    ladderSX: 0, ladderSY: 0, ladderSZ: 0, climbCd: 0,
+    ladderSX: 0, ladderSY: 0, ladderSZ: 0, ladderPhase: rand() * Math.PI * 2,
+    climbCd: 0, fallVy: 0,
     pack,
   };
   const wa = rand() * Math.PI * 2;
@@ -2210,15 +3606,17 @@ function createPack(opts = {}) {
     horde: null,
     lane: 0, // -1 left flank, 0 center vanguard, +1 right flank when in a horde
     cx: player.pos.x, cy: 0, cz: player.pos.z, radius: 1.5,
+    vx: 0, vz: 0, avgSpeed: 0, commotion: 0, commotionCheckT: rand() * 0.4,
     state: 'idle', stateT: 0, interest: 0, alertT: 0, loseT: 0,
     sawPlayer: false, nearestDist: Infinity, nearestY: 0, senseTimer: rand() * 0.12,
     lastSeenX: player.pos.x, lastSeenY: player.pos.y, lastSeenZ: player.pos.z,
+    lastVelX: 0, lastVelZ: 0, searchAng: rand() * Math.PI * 2,
     // Independent packs share one roam goal, never one rigid vector.
     roamGoalX: player.pos.x, roamGoalY: 0, roamGoalZ: player.pos.z,
-    roamTarget: null, roamKind: 'point', roamT: rand() * 1.4,
+    roamTarget: null, roamKind: 'point', roamT: rand() * 1.4, commotionPull: 0,
     aimX: NaN, aimZ: NaN,
     searchGoalX: player.pos.x, searchGoalY: 0, searchGoalZ: player.pos.z, searchT: 0,
-    quietT: 0, shedT: 0, hordeCooldown: 0,
+    quietT: 0, shedT: 0, hordeCooldown: 0, hordePressure: 0,
     flowDist: null, flowDirX: null, flowDirZ: null,
     flowCols: 0, flowRows: 0,
     flowGoalLayer: -1, flowGoalIx: -1, flowGoalIz: -1,
@@ -2242,12 +3640,14 @@ function createHorde(opts = {}) {
     swellT: 0,
     swellDuration: opts.swellDuration ?? (HORDE_SWELL_MIN + rand() * (HORDE_SWELL_MAX - HORDE_SWELL_MIN)),
     cx: player.pos.x, cy: 0, cz: player.pos.z,
+    vx: 0, vz: 0, avgSpeed: 0, commotion: 0,
     sawPlayer: false,
     nearestDist: Infinity,
     nearestY: 0,
     alertT: 0,
     loseT: 0,
     lastSeenX: player.pos.x, lastSeenY: player.pos.y, lastSeenZ: player.pos.z,
+    lastVelX: 0, lastVelZ: 0, searchAng: rand() * Math.PI * 2,
     // Sweeping route across the map
     waypoints: [],
     wpIdx: 0,
@@ -2361,26 +3761,70 @@ function pickLadderSpot(pr, hx, hz) {
   return best;
 }
 
-function releaseLadderRole(z, dropToGround = false) {
+function releaseLadderRole(z, dropToGround = false, tumbleOut = false) {
   const wasBase = z.ladderRole === 'base';
   const ly = z.ladderH;
   z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
-  z.climbCd = Math.max(z.climbCd || 0, 0.8);
-  if (dropToGround && wasBase && !z.dead && ly) {
-    const g = groundHeightAt(z.x, z.z, ly.baseY + 0.55);
-    if (Number.isFinite(g)) z.y = g;
+  z.climbCd = Math.max(z.climbCd || 0, 1.1);
+  if (wasBase && !z.dead && ly) {
+    if (tumbleOut) {
+      // Spill outward away from the wall and let gravity drop them smoothly.
+      const out = 1.4 + rand() * 1.4;
+      z.kvx -= ly.inwardX * out;
+      z.kvz -= ly.inwardZ * out;
+      z.fallVy = Math.min(z.fallVy || 0, -0.8);
+    } else if (dropToGround) {
+      const g = groundHeightAt(z.x, z.z, ly.baseY + 0.55);
+      if (Number.isFinite(g)) z.y = g;
+      z.fallVy = 0;
+    }
   }
 }
 
-function clearHordeLadder(h) {
+function clearHordeLadder(h, instant = false) {
   const ly = h && h.ladder;
   if (!ly) return;
   for (const z of zombies) {
     if (!z || z.ladderH !== ly) continue;
-    releaseLadderRole(z, true);
+    releaseLadderRole(z, instant, !instant);
   }
   h.ladder = null;
-  h.ladderCheckT = 0.35;
+  h.ladderCheckT = 0.45;
+}
+
+// Build a deep, imposing 3D buttress mound layout against the chosen wall:
+// bottom tiers brace 2-3 rows deep away from the wall and taper upward in both
+// width and depth with subtle organic jitter so it reads like a surging heap.
+function buildMoundSlots(spot, pr, layers) {
+  const wallSpan = spot.eaveSide ? pr.w : pr.d;
+  const maxBaseCols = Math.max(4, Math.min(6, Math.ceil(wallSpan / 1.35) + 1));
+  const tanX = -spot.inwardZ, tanZ = spot.inwardX;
+  const face = Math.atan2(spot.inwardX, spot.inwardZ);
+  const slotPositions = [];
+  const rowTotals = new Int32Array(layers);
+  for (let r = 0; r < layers; r++) {
+    const depthRows = r === 0 ? (layers >= 5 ? 3 : 2) : (r < layers - 2 ? 2 : 1);
+    const tierBaseW = Math.min(maxBaseCols, Math.max(1, Math.ceil((layers - r) * 0.85)));
+    for (let d = 0; d < depthRows; d++) {
+      const rowWidth = Math.max(1, tierBaseW - d);
+      for (let k = 0; k < rowWidth; k++) {
+        const hash = Math.sin((r + 1) * 12.9898 + (d + 1) * 78.233 + (k + 1) * 37.719) * 43758.5453;
+        const frac = hash - Math.floor(hash);
+        const frac2 = ((hash * 1.37) - Math.floor(hash * 1.37));
+        const lateral = (k - (rowWidth - 1) / 2) * LADDER_PYRAMID_SPACING + (frac - 0.5) * 0.22;
+        const outDist = d * LADDER_DEPTH_SPACING - r * 0.045 + (frac2 - 0.5) * 0.16;
+        const yOff = (frac - 0.5) * 0.10;
+        slotPositions.push({
+          x: spot.anchorX + tanX * lateral - spot.inwardX * outDist,
+          y: spot.baseY + r * LADDER_STACK_STEP + yOff,
+          z: spot.anchorZ + tanZ * lateral - spot.inwardZ * outDist,
+          face, row: r, depth: d, lat: lateral, out: outDist,
+        });
+        rowTotals[r]++;
+      }
+    }
+  }
+  return { slotPositions, rowTotals };
 }
 
 function updateHordeLadders(dt) {
@@ -2398,37 +3842,101 @@ function updateHordeLadders(dt) {
         && Number.isFinite(roofY)
         && ty > ly.baseY + pr.wallH - 0.85
         && ty <= Math.max(roofY, pr.wallH) + 2.5;
-      if (!targetValid) {
-        clearHordeLadder(h);
+
+      // Hard cleanup only if horde is completely empty.
+      if (alive <= 0 || h.packs.length === 0) {
+        clearHordeLadder(h, true);
         ly = null;
       } else {
-        updateFlowCarrier(ly.flow, ly.anchorX, ly.anchorZ, ly.baseY, dt);
+        if (targetValid && !ly.collapsing) {
+          ly.invalidT = 0;
+        } else {
+          // Hold the mound briefly so climbers already on the slope finish
+          // cresting, then slowly slump tier-by-tier from the top down.
+          ly.invalidT = (ly.invalidT || 0) + dt;
+          if (h.dissipating || ly.invalidT >= LADDER_HOLD_GRACE) {
+            ly.collapsing = true;
+          }
+        }
+
+        if (ly.collapsing) {
+          ly.collapseT = (ly.collapseT || 0) - dt;
+          if (ly.collapseT <= 0) {
+            ly.collapseT = 0.24;
+            // Peel 2-3 zombies at a time from the highest occupied tier downward.
+            let topRow = -1;
+            for (let i = ly.baseSlots.length - 1; i >= 0; i--) {
+              const s = ly.baseSlots[i];
+              if (s && s.zombie && !s.zombie.dead) { topRow = s.row; break; }
+            }
+            let peeled = 0;
+            if (topRow >= 0) {
+              for (let i = ly.baseSlots.length - 1; i >= 0 && peeled < 3; i--) {
+                const s = ly.baseSlots[i];
+                if (!s || s.row !== topRow) continue;
+                const bz = s.zombie;
+                ly.baseSlots[i] = null;
+                if (bz && bz.ladderH === ly) {
+                  releaseLadderRole(bz, false, true);
+                  if (peeled === 0) {
+                    burst(bz.x, bz.y + 0.3, bz.z, 5, [0x9a8a72, 0x7d6c56], 1.4, 0.5, 4, 0.4);
+                  }
+                }
+                peeled++;
+              }
+            }
+            // Also check if any climbers remain on the mound face.
+            let rem = 0;
+            for (const s of ly.baseSlots) if (s) rem++;
+            for (const pk of h.packs) for (const z of pk.zombies) {
+              if (z && !z.dead && z.ladderH === ly && z.ladderRole === 'climb') rem++;
+            }
+            if (rem === 0) {
+              h.ladder = null;
+              h.ladderCheckT = 0.55;
+              ly = null;
+            }
+          }
+        }
+      }
+
+      if (ly && !ly.collapsing) {
+        updateFlowCarrier(ly.flow, ly.footX, ly.footZ, ly.baseY, dt);
         ly.launchT = Math.max(0, (ly.launchT || 0) - dt);
+        ly.claimT = Math.max(0, (ly.claimT || 0) - dt);
         ly.tickT = (ly.tickT || 0) - dt;
         if (ly.tickT <= 0) {
-          ly.tickT = 0.2;
-          // Drop dead/detached base zombies out of the stack.
+          ly.tickT = 0.16;
+          // Drop dead/detached base zombies out of the stack (they leave a gap
+          // that waiting horde zombies immediately surge to refill!).
           for (let i = 0; i < ly.baseSlots.length; i++) {
             const slot = ly.baseSlots[i];
             if (!slot) continue;
             const bz = slot.zombie;
             if (!bz || bz.dead || !bz.pack || bz.pack.horde !== h
               || bz.ladderRole !== 'base' || bz.ladderSlot !== i || bz.ladderH !== ly) {
-              if (bz && bz.ladderH === ly) releaseLadderRole(bz, true);
+              if (bz && bz.ladderH === ly) releaseLadderRole(bz, false, true);
               ly.baseSlots[i] = null;
             }
+          }
+          // Count locked slots per tier for strict bottom-up tier gating.
+          const rowLocked = new Int32Array(ly.layers);
+          let totalLocked = 0;
+          for (let i = 0; i < ly.baseSlots.length; i++) {
+            const s = ly.baseSlots[i];
+            if (s && s.locked) { rowLocked[s.row]++; totalLocked++; }
           }
           let activeClimbers = 0, onRoofCount = 0;
           for (const pk of h.packs) {
             for (const z of pk.zombies) {
               if (!z || z.dead) continue;
               if (z.ladderRole === 'climb') {
-                if (z.ladderH !== ly) releaseLadderRole(z, false);
+                if (z.ladderH !== ly) releaseLadderRole(z, false, false);
                 else activeClimbers++;
                 continue;
               }
               if (z.ladderRole === 'base') {
-                if (z.ladderH !== ly) releaseLadderRole(z, false);
+                if (z.ladderH !== ly) releaseLadderRole(z, false, false);
                 continue;
               }
               if (z.y > ly.baseY + pr.wallH - 0.62) onRoofCount++;
@@ -2436,33 +3944,68 @@ function updateHordeLadders(dt) {
           }
           ly.activeClimbers = activeClimbers;
           ly.onRoofCount = onRoofCount;
-          // Fill any missing pyramid positions with ground members that have
-          // actually gathered near the wall; the pile grows bottom row first.
-          for (let si = 0; si < ly.baseSlots.length; si++) {
-            if (ly.baseSlots[si]) continue;
-            const pileR = ly.pileRadius || LADDER_PILE_RADIUS;
-            let bestZ = null;
-            let bestD2 = pileR * pileR;
-            for (const pk of h.packs) {
-              for (const z of pk.zombies) {
-                if (!z || z.dead || z.ladderRole) continue;
-                if (z.y > ly.baseY + 1.35) continue;
-                const dx = z.x - ly.anchorX, dz = z.z - ly.anchorZ;
-                const d2 = dx * dx + dz * dz;
-                if (d2 < bestD2) { bestD2 = d2; bestZ = z; }
+          ly.lockedCount = totalLocked;
+
+          // Slow, deliberate tier-by-tier construction: claim at most ONE slot
+          // per claimT cadence, and only unlock row r once >= 72% of row r-1 is
+          // braced in place. If the player left the roof (grace hold), don't
+          // claim fresh slots.
+          if (targetValid && ly.claimT <= 0) {
+            let pickSi = -1;
+            for (let si = 0; si < ly.baseSlots.length; si++) {
+              if (ly.baseSlots[si]) continue;
+              const pos = ly.slotPositions[si];
+              if (pos.row > 0) {
+                const prevReq = Math.ceil(ly.rowTotals[pos.row - 1] * 0.72);
+                if (rowLocked[pos.row - 1] < prevReq) continue;
+              }
+              pickSi = si;
+              break;
+            }
+            if (pickSi >= 0) {
+              const pileR = ly.pileRadius || LADDER_PILE_RADIUS;
+              let bestZ = null;
+              let bestD2 = pileR * pileR;
+              for (const pk of h.packs) {
+                for (const z of pk.zombies) {
+                  if (!z || z.dead || z.ladderRole) continue;
+                  if (z.y > ly.baseY + 1.35) continue;
+                  const dx = z.x - ly.footX, dz = z.z - ly.footZ;
+                  const d2 = dx * dx + dz * dz;
+                  if (d2 < bestD2) { bestD2 = d2; bestZ = z; }
+                }
+              }
+              if (bestZ) {
+                const pos = ly.slotPositions[pickSi];
+                bestZ.ladderRole = 'base'; bestZ.ladderSlot = pickSi; bestZ.ladderH = ly;
+                bestZ.ladderT = 0;
+                bestZ.ladderDur = pos.row === 0
+                  ? (1.0 + rand() * 0.35)
+                  : (1.55 + pos.row * 0.36 + rand() * 0.35);
+                bestZ.ladderSX = bestZ.x; bestZ.ladderSY = bestZ.y; bestZ.ladderSZ = bestZ.z;
+                bestZ.vx = 0; bestZ.vz = 0; bestZ.kvx = 0; bestZ.kvz = 0;
+                bestZ.steerX = 0; bestZ.steerZ = 0; bestZ.curSpeed = 0;
+                bestZ.attackTimer = 0; bestZ.attackHitDone = true; bestZ.painT = 0;
+                ly.baseSlots[pickSi] = {
+                  zombie: bestZ,
+                  x: pos.x, y: pos.y, z: pos.z, face: pos.face,
+                  row: pos.row, depth: pos.depth, lat: pos.lat, out: pos.out,
+                  locked: false,
+                };
+                // Staggered pace: tall towers tick slightly brisker so the giant
+                // mound still builds steadily, low cottages rise with slow dread.
+                ly.claimT = ly.layers >= 7
+                  ? (0.28 + rand() * 0.16)
+                  : (0.44 + rand() * 0.24);
               }
             }
-            if (!bestZ) break;
-            const pos = ly.slotPositions[si];
-            bestZ.ladderRole = 'base'; bestZ.ladderSlot = si; bestZ.ladderH = ly;
-            bestZ.vx = 0; bestZ.vz = 0; bestZ.kvx = 0; bestZ.kvz = 0;
-            bestZ.steerX = 0; bestZ.steerZ = 0;
-            bestZ.attackTimer = 0; bestZ.attackHitDone = true; bestZ.painT = 0;
-            ly.baseSlots[si] = { zombie: bestZ, x: pos.x, y: pos.y, z: pos.z, face: pos.face };
           }
-          // Only once the whole pyramid is assembled may climbers crawl over it.
-          const baseFilled = ly.baseSlots.reduce((n, s) => n + (s ? 1 : 0), 0);
-          if (baseFilled >= ly.baseCount
+
+          // Once the mound has crested (top tier braced and >= 90% of mound
+          // locked), launch slow, heavy climbers crawling up the mound face.
+          const topLocked = rowLocked[ly.layers - 1] > 0;
+          const moundReady = topLocked && totalLocked >= Math.ceil(ly.baseCount * 0.90);
+          if (targetValid && moundReady
             && activeClimbers < LADDER_MAX_CLIMBERS
             && onRoofCount < ly.roofCap
             && ly.launchT <= 0) {
@@ -2471,19 +4014,20 @@ function updateHordeLadders(dt) {
               for (const z of pk.zombies) {
                 if (!z || z.dead || z.ladderRole || (z.climbCd || 0) > 0) continue;
                 if (z.y > ly.baseY + 1.35) continue;
-                const dx = z.x - ly.anchorX, dz = z.z - ly.anchorZ;
+                const dx = z.x - ly.footX, dz = z.z - ly.footZ;
                 const d2 = dx * dx + dz * dz;
                 if (d2 < bestD2) { bestD2 = d2; cand = z; }
               }
             }
             if (cand) {
               cand.ladderRole = 'climb'; cand.ladderSlot = -1; cand.ladderH = ly;
-              cand.ladderT = 0; cand.ladderDur = LADDER_CLIMB_DUR * (0.86 + rand() * 0.28);
+              cand.ladderT = 0;
+              cand.ladderDur = (LADDER_CLIMB_DUR + ly.layers * 0.26) * (0.9 + rand() * 0.22);
               cand.ladderSX = cand.x; cand.ladderSY = cand.y; cand.ladderSZ = cand.z;
               cand.vx = 0; cand.vz = 0; cand.kvx = 0; cand.kvz = 0;
-              cand.steerX = 0; cand.steerZ = 0;
+              cand.steerX = 0; cand.steerZ = 0; cand.curSpeed = 0;
               cand.attackTimer = 0; cand.attackHitDone = true; cand.painT = 0;
-              ly.launchT = 0.46 + rand() * 0.24;
+              ly.launchT = 0.88 + rand() * 0.42;
               ly.totalClimbs = (ly.totalClimbs || 0) + 1;
             }
           }
@@ -2493,7 +4037,7 @@ function updateHordeLadders(dt) {
     if (!h.ladder) {
       h.ladderCheckT = Math.max(0, (h.ladderCheckT || 0) - dt);
       if (h.ladderCheckT > 0) continue;
-      h.ladderCheckT = 0.25;
+      h.ladderCheckT = 0.28;
       const alive = hordeAliveCount(h);
       if (h.dissipating
         || (h.mode !== 'hunting' && h.mode !== 'searching')
@@ -2508,37 +4052,30 @@ function updateHordeLadders(dt) {
       const spot = pickLadderSpot(pr, h.cx, h.cz);
       if (!spot) continue;
       const span = Math.max(2.0, spot.landY - spot.baseY);
-      // A triangular pile scaled to the roof height: e.g. a low house needs
-      // 4 layers (4+3+2+1 = 10 zombies), while the 9.2 m church tower needs
-      // the maximum 8 layers (8+7+...+1 = 36 zombies) for an extreme pile.
-      const layers = Math.max(3, Math.min(LADDER_PYRAMID_MAX_LAYERS, Math.ceil(span / 1.15)));
-      const baseCount = layers * (layers + 1) / 2;
-      const pileRadius = Math.max(LADDER_PILE_RADIUS, 2.2 + layers * 0.55);
-      const tanX = -spot.inwardZ, tanZ = spot.inwardX;
-      const face = Math.atan2(spot.inwardX, spot.inwardZ);
-      const slotPositions = [];
-      for (let r = 0; r < layers; r++) {
-        const rowCount = layers - r;
-        for (let k = 0; k < rowCount; k++) {
-          const lateral = (k - (rowCount - 1) / 2) * LADDER_PYRAMID_SPACING;
-          const lean = 0.12 * r;
-          slotPositions.push({
-            x: spot.anchorX + tanX * lateral + spot.inwardX * lean,
-            y: spot.baseY + r * LADDER_STACK_STEP,
-            z: spot.anchorZ + tanZ * lateral + spot.inwardZ * lean,
-            face, row: r,
-          });
-        }
-      }
+      const layers = Math.max(3, Math.min(LADDER_PYRAMID_MAX_LAYERS, Math.ceil(span / 0.92)));
+      const { slotPositions, rowTotals } = buildMoundSlots(spot, pr, layers);
+      const baseCount = slotPositions.length;
+      // Scale required horde strength to building height: a 3-pack snowballed
+      // horde (~26+) can slowly siege a cottage, while a 9 m church tower needs 6+ packs.
+      const reqPacks = layers <= 4 ? 3 : layers <= 6 ? 4 : 6;
+      const reqAlive = Math.max(HORDE_LADDER_MIN_ALIVE, Math.round(baseCount * 1.4));
+      if (h.packs.length < reqPacks || alive < reqAlive) continue;
+
+      const footOut = Math.min(2.2, 1.0 + (layers >= 5 ? 0.9 : 0.45));
+      const footX = spot.anchorX - spot.inwardX * footOut;
+      const footZ = spot.anchorZ - spot.inwardZ * footOut;
+      const pileRadius = Math.max(LADDER_PILE_RADIUS, 2.8 + layers * 0.55);
       const roofArea = Math.max(1, pr.w * pr.d);
       const roofCap = Math.max(LADDER_ROOF_CAP_MIN, Math.min(LADDER_ROOF_CAP_MAX, Math.floor(roofArea / 3)));
       h.ladder = {
-        profile: pr, ...spot, layers, baseCount, pileRadius, slotPositions,
+        profile: pr, ...spot, footX, footZ, footOut,
+        layers, baseCount, pileRadius, slotPositions, rowTotals,
         baseSlots: new Array(baseCount).fill(null),
-        flow: createFlowCarrier(), launchT: 0, tickT: 0, totalClimbs: 0, roofCap,
-        activeClimbers: 0, onRoofCount: 0,
+        flow: createFlowCarrier(), launchT: 0, claimT: 0.35, tickT: 0,
+        totalClimbs: 0, roofCap, activeClimbers: 0, onRoofCount: 0, lockedCount: 0,
+        highestTier: -1, invalidT: 0, collapsing: false, collapseT: 0,
       };
-      updateFlowCarrier(h.ladder.flow, h.ladder.anchorX, h.ladder.anchorZ, h.ladder.baseY, 0);
+      updateFlowCarrier(h.ladder.flow, h.ladder.footX, h.ladder.footZ, h.ladder.baseY, 0);
     }
   }
 }
@@ -2640,7 +4177,9 @@ function alertPack(pk, x, z, opts = {}) {
 
 function buildFlowGrid() {
   if (flowGrid) return flowGrid;
-  const cell = FLOW_CELL;
+  const span = Math.max(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ);
+  const windowed = span > 360;
+  const cell = windowed ? 1.5 : FLOW_CELL;
   const minX = bounds.minX, minZ = bounds.minZ;
   const cols = Math.max(2, Math.ceil((bounds.maxX - bounds.minX) / cell));
   const rows = Math.max(2, Math.ceil((bounds.maxZ - bounds.minZ) / cell));
@@ -2696,18 +4235,39 @@ function buildFlowGrid() {
   // ---- surface layer (y ~ 0, interiors included)
   for (const c of colliders) {
     if (c.navFloor || c.navCeil) continue;
-    if (Number.isFinite(c.topY) && c.topY < -0.35) continue; // underground-only geometry
-    if ((c.minY ?? 0) > 1.7) continue; // overhead lintels/beams above head height
-    // Low props (barrels, crates, carts, fences, tables...) are vaulted by
-    // zombies instead of being treated as impassable walls in the flow grid.
     const cmin = c.minY ?? 0;
-    if (Number.isFinite(c.topY) && cmin >= -0.35 && c.topY - Math.max(0, cmin) <= ZOMBIE_CLIMB_STEP + 0.04) continue;
+    const ctop = Number.isFinite(c.topY) ? c.topY : Infinity;
+    // Anything at or below walkable step/vault height (buried tunnel berms,
+    // tunnel caps/walls/floors with topY <= 0, and low vaultable props) is
+    // passable above ground and must not block the surface flow layer.
+    if (ctop <= ZOMBIE_CLIMB_STEP + 0.04) continue;
+    if (cmin > 1.62) continue; // overhead lintels/beams above head height
     markCollider(c, 0);
   }
   for (const c of circles) {
-    if (Number.isFinite(c.topY) && c.topY < -0.35) continue;
-    if (Number.isFinite(c.topY) && c.topY <= ZOMBIE_CLIMB_STEP + 0.04) continue; // low vaultable prop
+    if (Number.isFinite(c.topY) && c.topY <= ZOMBIE_CLIMB_STEP + 0.04) continue;
     markCircle(c, 0);
+  }
+  // Block deep coastal/river water cells on the surface layer unless covered
+  // by a walkable bridge or pier deck collider.
+  if (world.water && world.rawTerrainHeightAt) {
+    const wy = world.water.y - 0.35;
+    const decks = colliders.filter((c) => c.bridgeDeck);
+    for (let iz = 0; iz < rows; iz++) {
+      const cz = minZ + (iz + 0.5) * cell;
+      for (let ix = 0; ix < cols; ix++) {
+        const idx = iz * cols + ix;
+        if (blocked[idx]) continue;
+        const cx = minX + (ix + 0.5) * cell;
+        if (world.rawTerrainHeightAt(cx, cz) < wy) {
+          let onDeck = false;
+          for (const d of decks) {
+            if (pointInCollider(d, cx, cz, 0.1)) { onDeck = true; break; }
+          }
+          if (!onDeck) blocked[idx] = 1;
+        }
+      }
+    }
   }
   // ---- underground layer: only inside tunnel terrain openings
   blocked.fill(1, n0, n0 * 2);
@@ -2760,7 +4320,7 @@ function buildFlowGrid() {
       }
     }
   }
-  flowGrid = { cell, minX, minZ, cols, rows, n0, blocked, ramp };
+  flowGrid = { cell, minX, minZ, cols, rows, n0, blocked, ramp, windowed };
   return flowGrid;
 }
 
@@ -2792,8 +4352,7 @@ function findNearestOpenCell(g, layer, ix, iz) {
 
 function computeFlowField(sw, tx, tz, targetY = 0) {
   const g = buildFlowGrid();
-  const { cols, rows, blocked, ramp, cell, minX, minZ, n0 } = g;
-  const N = n0 * 2;
+  const { cols, rows, blocked, ramp, cell, minX, minZ, n0, windowed } = g;
   const targetLayer = targetY < -0.9 ? 1 : 0;
   const base = targetLayer * n0;
   const rawIx = Math.max(0, Math.min(cols - 1, Math.floor((tx - minX) / cell)));
@@ -2825,16 +4384,33 @@ function computeFlowField(sw, tx, tz, targetY = 0) {
   }
   sw.flowGoalLayer = targetLayer;
   sw.flowGoalIx = gix; sw.flowGoalIz = giz;
-  const ti = base + giz * cols + gix;
+  // Local window for large kilometre maps (constant O(1) RAM & CPU).
+  const winR = windowed ? Math.ceil(140 / cell) : Math.max(cols, rows);
+  const wx0 = windowed ? Math.max(0, gix - winR) : 0;
+  const wx1 = windowed ? Math.min(cols - 1, gix + winR) : cols - 1;
+  const wz0 = windowed ? Math.max(0, giz - winR) : 0;
+  const wz1 = windowed ? Math.min(rows - 1, giz + winR) : rows - 1;
+  const wcols = wx1 - wx0 + 1, wrows = wz1 - wz0 + 1;
+  const wn0 = wcols * wrows;
+  const wN = wn0 * 2;
+  const wBase = targetLayer * wn0;
+  const ti = wBase + (giz - wz0) * wcols + (gix - wx0);
+  // When targeting an elevated rooftop, seed Dijkstra along the whole walkable
+  // perimeter of that building (gently biased toward the player's XZ) so packs
+  // converge from every side instead of detouring around neighboring houses.
+  const roofProfile = (targetLayer === 0 && rawBlocked && targetY > 1.5)
+    ? findRoofProfileAt(tx, tz, targetY) : null;
+  const roofIdx = roofProfile ? world.buildingProfiles.indexOf(roofProfile) : -1;
   // Share one Dijkstra field between swarms chasing the same goal cell/layer.
-  const cacheKey = `${targetLayer}:${gix}:${giz}`;
+  const cacheKey = roofIdx >= 0 ? `R${roofIdx}:${gix}:${giz}` : `${targetLayer}:${gix}:${giz}`;
   let field = flowFieldCache.get(cacheKey);
-  if (field && (field.cols !== cols || field.rows !== rows || field.cells !== n0)) field = null;
+  if (field && (field.wx0 !== wx0 || field.wz0 !== wz0 || field.wcols !== wcols || field.wrows !== wrows)) field = null;
   if (field) {
     flowFieldCache.delete(cacheKey);
     flowFieldCache.set(cacheKey, field);
+    sw.flowField = field;
     sw.flowDist = field.dist; sw.flowDirX = field.dirX; sw.flowDirZ = field.dirZ;
-    sw.flowCols = cols; sw.flowRows = rows;
+    sw.flowCols = wcols; sw.flowRows = wrows;
     return true;
   }
   if (flowComputesLeft <= 0) return false;
@@ -2843,12 +4419,13 @@ function computeFlowField(sw, tx, tz, targetY = 0) {
     flowFieldCache.delete(flowFieldCache.keys().next().value);
   }
   field = {
-    cols, rows, cells: n0,
-    dist: new Float32Array(N), dirX: new Float32Array(N), dirZ: new Float32Array(N),
+    wx0, wz0, wcols, wrows, wn0,
+    dist: new Float32Array(wN), dirX: new Float32Array(wN), dirZ: new Float32Array(wN),
   };
   flowFieldCache.set(cacheKey, field);
+  sw.flowField = field;
   sw.flowDist = field.dist; sw.flowDirX = field.dirX; sw.flowDirZ = field.dirZ;
-  sw.flowCols = cols; sw.flowRows = rows;
+  sw.flowCols = wcols; sw.flowRows = wrows;
   const dist = field.dist;
   const dirX = field.dirX, dirZ = field.dirZ;
   dist.fill(Infinity);
@@ -2856,9 +4433,9 @@ function computeFlowField(sw, tx, tz, targetY = 0) {
 
   // Dijkstra integration field over both layers (8-way horizontal, connected
   // across layers only at ramp cells).
-  if (!flowHeapI || flowHeapI.length < N * 9 + 32) {
-    flowHeapI = new Int32Array(N * 9 + 32);
-    flowHeapC = new Float32Array(N * 9 + 32);
+  if (!flowHeapI || flowHeapI.length < wN * 9 + 32) {
+    flowHeapI = new Int32Array(wN * 9 + 32);
+    flowHeapC = new Float32Array(wN * 9 + 32);
   }
   const heapI = flowHeapI, heapC = flowHeapC;
   let hsize = 0;
@@ -2872,8 +4449,49 @@ function computeFlowField(sw, tx, tz, targetY = 0) {
     }
     heapI[k] = idx; heapC[k] = cost;
   };
-  dist[ti] = 0;
-  hpush(ti, 0);
+  if (roofProfile) {
+    const hw = roofProfile.w / 2, hd = roofProfile.d / 2;
+    const ry = roofProfile.ry || 0;
+    const co = Math.abs(Math.cos(ry)), si = Math.abs(Math.sin(ry));
+    const ex = co * hw + si * hd + 1.8;
+    const ez = si * hw + co * hd + 1.8;
+    const sx0 = Math.max(wx0, Math.floor((roofProfile.x - ex - minX) / cell));
+    const sx1 = Math.min(wx1, Math.floor((roofProfile.x + ex - minX) / cell));
+    const sz0 = Math.max(wz0, Math.floor((roofProfile.z - ez - minZ) / cell));
+    const sz1 = Math.min(wz1, Math.floor((roofProfile.z + ez - minZ) / cell));
+    let seeded = 0;
+    for (let iz = sz0; iz <= sz1; iz++) {
+      const cz = minZ + (iz + 0.5) * cell;
+      for (let ix = sx0; ix <= sx1; ix++) {
+        const gci = iz * cols + ix;
+        if (blocked[gci]) continue;
+        const cx = minX + (ix + 0.5) * cell;
+        const { lx, lz } = roofLocalPoint(roofProfile, cx, cz);
+        // Open cells within one step of the building's walls form its siege perimeter.
+        if (Math.abs(lx) > hw + 1.55 || Math.abs(lz) > hd + 1.55) continue;
+        let touchesWall = false;
+        if ((ix > 0 && blocked[gci - 1]) || (ix + 1 < cols && blocked[gci + 1])
+          || (iz > 0 && blocked[gci - cols]) || (iz + 1 < rows && blocked[gci + cols])) {
+          touchesWall = true;
+        }
+        if (!touchesWall) continue;
+        const wci = (iz - wz0) * wcols + (ix - wx0);
+        const seedCost = Math.hypot(cx - tx, cz - tz) * 0.16;
+        if (seedCost < dist[wci]) {
+          dist[wci] = seedCost;
+          hpush(wci, seedCost);
+          seeded++;
+        }
+      }
+    }
+    if (!seeded) {
+      dist[ti] = 0;
+      hpush(ti, 0);
+    }
+  } else {
+    dist[ti] = 0;
+    hpush(ti, 0);
+  }
   const D = 1.41421356;
   while (hsize > 0) {
     const idx = heapI[1];
@@ -2891,54 +4509,66 @@ function computeFlowField(sw, tx, tz, targetY = 0) {
     }
     heapI[k] = li; heapC[k] = lc;
     if (cost > dist[idx] + 1e-5) continue;
-    const layer = idx >= n0 ? 1 : 0;
-    const baseL = layer * n0;
-    const cellIdx = idx - baseL;
-    const ix = cellIdx % cols, iz = (cellIdx / cols) | 0;
-    if (ramp[cellIdx]) {
-      const other = (1 - layer) * n0 + cellIdx;
-      if (!blocked[other] && cost < dist[other]) {
-        dist[other] = cost;
-        hpush(other, cost);
+    const layer = idx >= wn0 ? 1 : 0;
+    const baseW = layer * wn0;
+    const baseG = layer * n0;
+    const wCell = idx - baseW;
+    const lix = wCell % wcols, liz = (wCell / wcols) | 0;
+    const gixC = wx0 + lix, gizC = wz0 + liz;
+    const gCell = gizC * cols + gixC;
+    if (ramp[gCell]) {
+      const otherW = (1 - layer) * wn0 + wCell;
+      const otherG = (1 - layer) * n0 + gCell;
+      if (!blocked[otherG] && cost < dist[otherW]) {
+        dist[otherW] = cost;
+        hpush(otherW, cost);
       }
     }
     for (let dz = -1; dz <= 1; dz++) {
-      const jz = iz + dz;
-      if (jz < 0 || jz >= rows) continue;
+      const ljz = liz + dz;
+      if (ljz < 0 || ljz >= wrows) continue;
+      const gjz = wz0 + ljz;
       for (let dx = -1; dx <= 1; dx++) {
         if (!dx && !dz) continue;
-        const jx = ix + dx;
-        if (jx < 0 || jx >= cols) continue;
-        const ni = baseL + jz * cols + jx;
-        if (blocked[ni]) continue;
-        if (dx && dz && (blocked[baseL + iz * cols + jx] || blocked[baseL + jz * cols + ix])) continue;
+        const ljx = lix + dx;
+        if (ljx < 0 || ljx >= wcols) continue;
+        const gjx = wx0 + ljx;
+        const gni = baseG + gjz * cols + gjx;
+        if (blocked[gni]) continue;
+        if (dx && dz && (blocked[baseG + gizC * cols + gjx] || blocked[baseG + gjz * cols + gixC])) continue;
+        const wni = baseW + ljz * wcols + ljx;
         const nc = cost + (dx && dz ? D : 1);
-        if (nc < dist[ni]) {
-          dist[ni] = nc;
-          hpush(ni, nc);
+        if (nc < dist[wni]) {
+          dist[wni] = nc;
+          hpush(wni, nc);
         }
       }
     }
   }
   // Direction vectors: point toward the lowest-cost horizontal neighbour.
-  for (let idx = 0; idx < N; idx++) {
-    if (blocked[idx] || !Number.isFinite(dist[idx])) continue;
-    const layer = idx >= n0 ? 1 : 0;
-    const baseL = layer * n0;
-    const cellIdx = idx - baseL;
-    const ix = cellIdx % cols, iz = (cellIdx / cols) | 0;
+  for (let idx = 0; idx < wN; idx++) {
+    if (!Number.isFinite(dist[idx])) continue;
+    const layer = idx >= wn0 ? 1 : 0;
+    const baseW = layer * wn0;
+    const baseG = layer * n0;
+    const wCell = idx - baseW;
+    const lix = wCell % wcols, liz = (wCell / wcols) | 0;
+    const gixC = wx0 + lix, gizC = wz0 + liz;
+    if (blocked[baseG + gizC * cols + gixC]) continue;
     let best = dist[idx], bx = 0, bz = 0;
     for (let dz = -1; dz <= 1; dz++) {
-      const jz = iz + dz;
-      if (jz < 0 || jz >= rows) continue;
+      const ljz = liz + dz;
+      if (ljz < 0 || ljz >= wrows) continue;
+      const gjz = wz0 + ljz;
       for (let dx = -1; dx <= 1; dx++) {
         if (!dx && !dz) continue;
-        const jx = ix + dx;
-        if (jx < 0 || jx >= cols) continue;
-        const ni = baseL + jz * cols + jx;
-        if (blocked[ni]) continue;
-        if (dx && dz && (blocked[baseL + iz * cols + jx] || blocked[baseL + jz * cols + ix])) continue;
-        if (dist[ni] < best) { best = dist[ni]; bx = dx; bz = dz; }
+        const ljx = lix + dx;
+        if (ljx < 0 || ljx >= wcols) continue;
+        const gjx = wx0 + ljx;
+        if (blocked[baseG + gjz * cols + gjx]) continue;
+        if (dx && dz && (blocked[baseG + gizC * cols + gjx] || blocked[baseG + gjz * cols + gixC])) continue;
+        const wni = baseW + ljz * wcols + ljx;
+        if (dist[wni] < best) { best = dist[wni]; bx = dx; bz = dz; }
       }
     }
     if (bx || bz) {
@@ -2949,20 +4579,19 @@ function computeFlowField(sw, tx, tz, targetY = 0) {
   return true;
 }
 
-function flowDistBilinear(dist, fx, fz, cols, rows, blocked, base) {
-  const ix0 = Math.floor(fx), iz0 = Math.floor(fz);
-  const tx = fx - ix0, tz = fz - iz0;
+function flowDistBilinearWin(dist, lfx, lfz, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG) {
+  const ix0 = Math.floor(lfx), iz0 = Math.floor(lfz);
+  const tx = lfx - ix0, tz = lfz - iz0;
   let sum = 0, wsum = 0;
   for (let dz = 0; dz < 2; dz++) {
     const jz = iz0 + dz;
-    if (jz < 0 || jz >= rows) continue;
+    if (jz < 0 || jz >= wrows) continue;
     const wz = dz ? tz : 1 - tz;
     for (let dx = 0; dx < 2; dx++) {
       const jx = ix0 + dx;
-      if (jx < 0 || jx >= cols) continue;
-      const j = base + jz * cols + jx;
-      if (blocked[j]) continue;
-      const d = dist[j];
+      if (jx < 0 || jx >= wcols) continue;
+      if (blocked[baseG + (wz0 + jz) * cols + (wx0 + jx)]) continue;
+      const d = dist[baseW + jz * wcols + jx];
       if (!Number.isFinite(d)) continue;
       const w = (dx ? tx : 1 - tx) * wz;
       sum += d * w; wsum += w;
@@ -2972,26 +4601,36 @@ function flowDistBilinear(dist, fx, fz, cols, rows, blocked, base) {
 }
 
 function sampleFlowDir(sw, x, z, y = 0) {
-  if (!sw || !sw.flowDirX || !sw.flowDist || !flowGrid) return null;
+  if (!sw || !sw.flowField || !flowGrid) return null;
   const g = flowGrid;
-  const { cell, minX, minZ, cols, rows, blocked, n0 } = g;
+  const f = sw.flowField;
+  const { cell, minX, minZ, cols, blocked, n0 } = g;
+  const { wx0, wz0, wcols, wrows, wn0, dist, dirX: arrX, dirZ: arrZ } = f;
   const layer = y < -0.9 ? 1 : 0;
-  const base = layer * n0;
-  const arrX = sw.flowDirX, arrZ = sw.flowDirZ;
-  const fx = (x - minX) / cell - 0.5;
-  const fz = (z - minZ) / cell - 0.5;
+  const baseW = layer * wn0;
+  const baseG = layer * n0;
+  const lfx = (x - minX) / cell - 0.5 - wx0;
+  const lfz = (z - minZ) / cell - 0.5 - wz0;
+
+  // Outside the local Dijkstra window on huge maps: steer smoothly toward the goal
+  // until the pack enters the 140 m exact obstacle-avoidance window.
+  if (lfx < 0 || lfz < 0 || lfx > wcols - 1 || lfz > wrows - 1) {
+    if (Number.isFinite(sw.flowTargetX) && Number.isFinite(sw.flowTargetZ)) {
+      const dx = sw.flowTargetX - x, dz = sw.flowTargetZ - z;
+      const l = Math.hypot(dx, dz);
+      if (l > 0.5) return { x: dx / l, z: dz / l };
+    }
+    return null;
+  }
 
   // Smooth steering: sample the gradient of the Dijkstra distance field.
-  // Discrete 8-way direction vectors can cancel near an obstacle (e.g. a
-  // barrel) and make zombies jitter/backtrack; the continuous gradient gives
-  // a clean curve around blockers.
-  const dC = flowDistBilinear(sw.flowDist, fx, fz, cols, rows, blocked, base);
+  const dC = flowDistBilinearWin(dist, lfx, lfz, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
   if (Number.isFinite(dC)) {
     const e = 0.45;
-    const dL = flowDistBilinear(sw.flowDist, fx - e, fz, cols, rows, blocked, base);
-    const dR = flowDistBilinear(sw.flowDist, fx + e, fz, cols, rows, blocked, base);
-    const dD = flowDistBilinear(sw.flowDist, fx, fz - e, cols, rows, blocked, base);
-    const dU = flowDistBilinear(sw.flowDist, fx, fz + e, cols, rows, blocked, base);
+    const dL = flowDistBilinearWin(dist, lfx - e, lfz, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
+    const dR = flowDistBilinearWin(dist, lfx + e, lfz, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
+    const dD = flowDistBilinearWin(dist, lfx, lfz - e, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
+    const dU = flowDistBilinearWin(dist, lfx, lfz + e, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
     let gx = 0, gz = 0;
     if (Number.isFinite(dL) && Number.isFinite(dR)) gx = dL - dR;
     else if (Number.isFinite(dR)) gx = dC - dR;
@@ -3003,20 +4642,19 @@ function sampleFlowDir(sw, x, z, y = 0) {
     if (gl > 0.015) return { x: gx / gl, z: gz / gl };
   }
 
-  // Fallback: bilinear 8-way direction directions near the goal/edge.
-  const ix0 = Math.floor(fx), iz0 = Math.floor(fz);
-  const tx = fx - ix0, tz = fz - iz0;
+  // Fallback: bilinear 8-way direction near the goal/edge.
+  const ix0 = Math.floor(lfx), iz0 = Math.floor(lfz);
+  const tx = lfx - ix0, tz = lfz - iz0;
   let vx = 0, vz = 0, wsum = 0;
   for (let dz = 0; dz < 2; dz++) {
     const jz = iz0 + dz;
-    if (jz < 0 || jz >= rows) continue;
+    if (jz < 0 || jz >= wrows) continue;
     const wz = dz ? tz : 1 - tz;
     for (let dx = 0; dx < 2; dx++) {
       const jx = ix0 + dx;
-      if (jx < 0 || jx >= cols) continue;
-      const ci = jz * cols + jx;
-      const j = base + ci;
-      if (blocked[j]) continue;
+      if (jx < 0 || jx >= wcols) continue;
+      if (blocked[baseG + (wz0 + jz) * cols + (wx0 + jx)]) continue;
+      const j = baseW + jz * wcols + jx;
       const w = (dx ? tx : 1 - tx) * wz;
       vx += arrX[j] * w; vz += arrZ[j] * w; wsum += w;
     }
@@ -3025,16 +4663,16 @@ function sampleFlowDir(sw, x, z, y = 0) {
     const l = Math.hypot(vx, vz);
     if (l > 0.05) return { x: vx / l, z: vz / l };
   }
-  // Fallback: nearest cell (or 3x3 neighbour) with a valid direction.
-  const ix = Math.floor((x - minX) / cell), iz = Math.floor((z - minZ) / cell);
-  if (ix < 0 || iz < 0 || ix >= cols || iz >= rows) return null;
-  const ci = iz * cols + ix;
-  if (!blocked[base + ci] && (arrX[base + ci] || arrZ[base + ci])) return { x: arrX[base + ci], z: arrZ[base + ci] };
+  const lix = Math.floor((x - minX) / cell) - wx0, liz = Math.floor((z - minZ) / cell) - wz0;
+  if (lix < 0 || liz < 0 || lix >= wcols || liz >= wrows) return null;
+  const wi = baseW + liz * wcols + lix;
+  if (!blocked[baseG + (wz0 + liz) * cols + (wx0 + lix)] && (arrX[wi] || arrZ[wi])) return { x: arrX[wi], z: arrZ[wi] };
   for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
-    const jx = ix + dx, jz = iz + dz;
-    if (jx < 0 || jz < 0 || jx >= cols || jz >= rows) continue;
-    const j = base + jz * cols + jx;
-    if (!blocked[j] && (arrX[j] || arrZ[j])) return { x: arrX[j], z: arrZ[j] };
+    const jx = lix + dx, jz = liz + dz;
+    if (jx < 0 || jz < 0 || jx >= wcols || jz >= wrows) continue;
+    if (blocked[baseG + (wz0 + jz) * cols + (wx0 + jx)]) continue;
+    const j = baseW + jz * wcols + jx;
+    if (arrX[j] || arrZ[j]) return { x: arrX[j], z: arrZ[j] };
   }
   return null;
 }
@@ -3059,13 +4697,17 @@ function hordeAliveCount(h) {
 }
 
 function updatePackCentroid(pk) {
-  let sx = 0, sy = 0, sz = 0, n = 0;
+  let sx = 0, sy = 0, sz = 0, vx = 0, vz = 0, spd = 0, n = 0;
   for (const z of pk.zombies) {
     if (z.dead) continue;
-    sx += z.x; sy += z.y || 0; sz += z.z; n++;
+    sx += z.x; sy += z.y || 0; sz += z.z;
+    vx += z.vx || 0; vz += z.vz || 0;
+    spd += Math.hypot(z.vx || 0, z.vz || 0);
+    n++;
   }
   if (!n) return 0;
   pk.cx = sx / n; pk.cy = sy / n; pk.cz = sz / n;
+  pk.vx = vx / n; pk.vz = vz / n; pk.avgSpeed = spd / n;
   let maxD2 = 0;
   for (const z of pk.zombies) {
     if (z.dead) continue;
@@ -3078,15 +4720,99 @@ function updatePackCentroid(pk) {
 }
 
 function updateHordeCentroid(h) {
-  let sx = 0, sy = 0, sz = 0, w = 0;
+  let sx = 0, sy = 0, sz = 0, vx = 0, vz = 0, spd = 0, w = 0;
   for (const pk of h.packs) {
     const n = updatePackCentroid(pk);
     if (!n) continue;
-    sx += pk.cx * n; sy += pk.cy * n; sz += pk.cz * n; w += n;
+    sx += pk.cx * n; sy += pk.cy * n; sz += pk.cz * n;
+    vx += (pk.vx || 0) * n; vz += (pk.vz || 0) * n;
+    spd += (pk.avgSpeed || 0) * n;
+    w += n;
   }
   if (!w) return 0;
   h.cx = sx / w; h.cy = sy / w; h.cz = sz / w;
+  h.vx = vx / w; h.vz = vz / w; h.avgSpeed = spd / w;
   return w;
+}
+
+// Sheep-like commotion field: every excited/moving pack or stampeding horde
+// radiates an attraction pull proportional to its size, speed, and aggression.
+// Idle packs and loners naturally turn toward and merge into large excited
+// movement, so a single chasing pack snowballs nearby packs into a horde.
+const commotionSources = [];
+function rebuildCommotionSources() {
+  commotionSources.length = 0;
+  for (const h of hordes) {
+    if (h.dissipating) continue;
+    const alive = hordeAliveCount(h);
+    if (alive <= 0) continue;
+    const hunting = h.mode === 'hunting' || h.mode === 'searching';
+    // A rare sweeping storm radiates a heavy gravitational pull that swells as it
+    // rolls through town, sweeping up packs & loners in its path and leaving an
+    // eerie empty wake behind it.
+    const excite = h.mode === 'hunting' ? 1.45 : h.mode === 'searching' ? 1.1 : 0.85;
+    const speedF = Math.max(0.45, Math.min(1.4, (h.avgSpeed || 0) / 1.75));
+    const strength = alive * excite * speedF;
+    const radius = hunting
+      ? Math.min(54, 24 + Math.sqrt(alive) * 3.6)
+      : Math.min(46, 20 + Math.sqrt(alive) * 3.0);
+    const vl = Math.hypot(h.vx || 0, h.vz || 0);
+    const dirX = vl > 0.35 ? h.vx / vl : (h.sweepDirX || 0);
+    const dirZ = vl > 0.35 ? h.vz / vl : (h.sweepDirZ || 0);
+    h.commotion = strength;
+    commotionSources.push({
+      kind: 'horde', source: h, hunting,
+      x: h.cx, y: h.cy, z: h.cz, dirX, dirZ,
+      strength, radius, alive,
+      lastSeenX: h.lastSeenX, lastSeenY: h.lastSeenY, lastSeenZ: h.lastSeenZ,
+      lastVelX: h.lastVelX || 0, lastVelZ: h.lastVelZ || 0,
+    });
+  }
+  for (const pk of packs) {
+    if (pk.horde) continue;
+    const alive = packAliveCount(pk);
+    if (alive < 3) { pk.commotion = 0; continue; }
+    const aggro = pk.state === 'aggressive';
+    const excited = aggro || (pk.state === 'intrigued' && (pk.avgSpeed || 0) > 0.65);
+    if (!excited) { pk.commotion = 0; continue; }
+    const excite = aggro ? 1.25 : 0.45;
+    const speedF = Math.max(0.5, Math.min(1.45, (pk.avgSpeed || 0) / 1.65));
+    const strength = alive * excite * speedF;
+    const radius = aggro ? Math.min(38, 20 + Math.sqrt(alive) * 4.2) : 17;
+    const vl = Math.hypot(pk.vx || 0, pk.vz || 0);
+    let dirX = 0, dirZ = 0;
+    if (vl > 0.35) { dirX = pk.vx / vl; dirZ = pk.vz / vl; }
+    else {
+      const lx = pk.lastSeenX - pk.cx, lz = pk.lastSeenZ - pk.cz;
+      const ll = Math.hypot(lx, lz);
+      if (ll > 0.2) { dirX = lx / ll; dirZ = lz / ll; }
+    }
+    pk.commotion = strength;
+    commotionSources.push({
+      kind: 'pack', source: pk, hunting: aggro,
+      x: pk.cx, y: pk.cy, z: pk.cz, dirX, dirZ,
+      strength, radius, alive,
+      lastSeenX: pk.lastSeenX, lastSeenY: pk.lastSeenY, lastSeenZ: pk.lastSeenZ,
+      lastVelX: pk.lastVelX || 0, lastVelZ: pk.lastVelZ || 0,
+    });
+  }
+}
+
+function findStrongestCommotion(x, y, z, ignoreSource = null, allowSweepingHorde = true) {
+  let best = null, bestScore = 0, bestDist = Infinity;
+  const under = y < -0.9;
+  for (const src of commotionSources) {
+    if (src.source === ignoreSource) continue;
+    if (!allowSweepingHorde && src.kind === 'horde' && !src.hunting) continue;
+    if ((src.y < -0.9) !== under) continue;
+    const d = Math.hypot(src.x - x, src.z - z);
+    if (d > src.radius) continue;
+    const falloff = 1 - d / src.radius;
+    const score = (src.strength * falloff) / (d + 5.5);
+    if (score > bestScore) { bestScore = score; best = src; bestDist = d; }
+  }
+  if (!best) return null;
+  return { src: best, dist: bestDist, pull: Math.min(1, bestScore * 0.7) };
 }
 
 function assignPackSlots(pk) {
@@ -3104,11 +4830,11 @@ function assignHordeLanes(h) {
   if (!living.length) return;
   const fx = h.sweepDirX || 1, fz = h.sweepDirZ || 0;
   const lx = -fz, lz = fx;
-  // Sort packs by their current lateral coordinate so left packs take left flank,
-  // center packs take vanguard, and right packs take right flank without crossing.
+  // Sort packs by their current lateral coordinate with mild hysteresis toward
+  // their existing lane so packs don't flip-flop flow fields mid-stride.
   living.sort((a, b) => {
-    const la = (a.cx - h.cx) * lx + (a.cz - h.cz) * lz;
-    const lb = (b.cx - h.cx) * lx + (b.cz - h.cz) * lz;
+    const la = (a.cx - h.cx) * lx + (a.cz - h.cz) * lz + (a.lane || 0) * 2.4;
+    const lb = (b.cx - h.cx) * lx + (b.cz - h.cz) * lz + (b.lane || 0) * 2.4;
     return la - lb;
   });
   const m = living.length;
@@ -3163,41 +4889,63 @@ function pickHordeSweepRoute(h, biasPlayer = false) {
   const dl = Math.hypot(dx, dz) || 1;
   h.sweepDirX = dx / dl; h.sweepDirZ = dz / dl;
   assignHordeLanes(h);
-  for (const lane of h.lanes) { lane.flowReady = false; lane.flowTimer = 0; lane.aimX = NaN; lane.aimZ = NaN; }
+  // Keep existing smoothed aimX/aimZ so the horde arcs smoothly into the new route.
+  for (const lane of h.lanes) { lane.flowReady = false; lane.flowTimer = 0; }
 }
 
 // Pick one shared roam goal for an independent idle pack:
-// - If under cap, gravitate toward a nearby adoptable loner (snowballing up to 12)
-// - Or drift toward a neighbouring independent pack to organically build Hordes
-// - Otherwise pick a smooth roaming point across the map
+// - Post-horde fatigued packs disperse into distant sparse sectors so the map re-scatters
+// - Otherwise frequently rest in place, or drift calmly down the street.
 function choosePackRoamGoal(pk) {
   const n = updatePackCentroid(pk);
   if (!n) return;
+  // Post-horde fatigue: march away into an emptier district instead of piling up.
+  if (pk.hordeCooldown > 0 && rand() < 0.78) {
+    const pt = pickSparseWorldPoint(pk.cx, pk.cz, { minDist: 32, maxDist: 85 });
+    pk.roamTarget = null; pk.roamKind = 'disperse';
+    pk.roamGoalX = pt.x; pk.roamGoalZ = pt.z;
+    pk.roamGoalY = pk.cy < -0.9 ? pk.cy : 0;
+    pk.roamT = 14.0 + rand() * 10.0;
+    pk.flowReady = false; pk.flowTimer = 0;
+    return;
+  }
+  // ~35% of cycles: pause briefly to mill in place; otherwise roam actively.
+  if (pk.roamKind !== 'rest' && rand() < 0.35) {
+    pk.roamTarget = null; pk.roamKind = 'rest';
+    pk.roamGoalX = pk.cx; pk.roamGoalZ = pk.cz;
+    pk.roamGoalY = pk.cy < -0.9 ? pk.cy : 0;
+    pk.roamT = 5.0 + rand() * 6.0;
+    pk.flowReady = false; pk.flowTimer = 0;
+    return;
+  }
   const hasRoom = n < PACK_CAP;
   let bestLoner = null, bestLonerD2 = PACK_ROAM_SCENT * PACK_ROAM_SCENT;
-  if (hasRoom) {
+  if (hasRoom && rand() < 0.55) {
     for (const z of zombies) {
       if (z.dead || z.pack) continue;
+      if (z.recruitCooldown > 0) continue;
       if (z.shedCooldown > 0 && z.shedPackId === pk.id) continue;
       const dx = z.x - pk.cx, dz = z.z - pk.cz;
       const d2 = dx * dx + dz * dz;
+      // Torpid loitering loners don't attract calm packs from across the street.
+      if ((z.loiterT || 0) > 0 && d2 > 11 * 11) continue;
       if (d2 < bestLonerD2 && d2 > PACK_RECRUIT_DIST * PACK_RECRUIT_DIST) {
         bestLonerD2 = d2; bestLoner = z;
       }
     }
   }
-  // Occasionally gravitate toward another independent pack so packs meet and spark Hordes.
-  let bestPack = null, bestPackD2 = 48 * 48;
-  if (pk.hordeCooldown <= 0 && (!bestLoner || rand() < 0.35)) {
+  // Drift toward a nearby independent pack often enough that swells spark organically.
+  let bestPack = null, bestPackD2 = 36 * 36;
+  if (pk.hordeCooldown <= 0 && rand() < 0.38) {
     for (const o of packs) {
       if (o === pk || o.horde || o.hordeCooldown > 0) continue;
       if (packAliveCount(o) < PACK_MIN) continue;
       const dx = o.cx - pk.cx, dz = o.cz - pk.cz;
       const d2 = dx * dx + dz * dz;
-      if (d2 < bestPackD2 && d2 > 36) { bestPackD2 = d2; bestPack = o; }
+      if (d2 < bestPackD2 && d2 > 42) { bestPackD2 = d2; bestPack = o; }
     }
   }
-  if (bestPack && (!bestLoner || bestPackD2 < bestLonerD2 * 1.4)) {
+  if (bestPack && (!bestLoner || bestPackD2 < bestLonerD2 * 1.25)) {
     pk.roamTarget = bestPack; pk.roamKind = 'pack';
     pk.roamGoalX = bestPack.cx; pk.roamGoalZ = bestPack.cz; pk.roamGoalY = bestPack.cy < -0.9 ? bestPack.cy : 0;
   } else if (bestLoner) {
@@ -3206,12 +4954,12 @@ function choosePackRoamGoal(pk) {
   } else {
     pk.roamTarget = null; pk.roamKind = 'point';
     const a = rand() * Math.PI * 2;
-    const r = 12 + rand() * 20;
+    const r = 10 + rand() * 14;
     const pt = clampToMap(pk.cx + Math.cos(a) * r, pk.cz + Math.sin(a) * r, 2.0);
     pk.roamGoalX = pt.x; pk.roamGoalZ = pt.z;
     pk.roamGoalY = pk.cy < -0.9 ? pk.cy : 0;
   }
-  pk.roamT = 5.0 + rand() * 4.5;
+  pk.roamT = 7.5 + rand() * 6.5;
   pk.flowReady = false; pk.flowTimer = 0;
 }
 
@@ -3243,8 +4991,10 @@ function getHordeLaneGoal(h, laneIdx) {
   const lx = -fz, lz = fx;
   const side = laneIdx === 1 ? -1 : laneIdx === 2 ? 1 : 0;
   if (h.mode === 'hunting') {
-    if (side === 0) return { x: h.lastSeenX, y: h.lastSeenY, z: h.lastSeenZ };
-    // Flanking packs offset around the prey's last seen position to cut off escape lanes.
+    if (side === 0 || h.lastSeenY > 1.6 || h.lastSeenY < -0.9) {
+      return { x: h.lastSeenX, y: h.lastSeenY, z: h.lastSeenZ };
+    }
+    // Flanking packs offset around the prey's last seen position on open streets.
     const ax = h.lastSeenX - h.cx, az = h.lastSeenZ - h.cz;
     const al = Math.hypot(ax, az) || 1;
     const flx = -az / al, flz = ax / al;
@@ -3295,7 +5045,155 @@ function steerTowardGoal(z, carrier, goalX, goalZ, isPackMember = false) {
   return { x: dx, z: dz, ptx, ptz };
 }
 
-function sensePack(pk, visIdle = 15, visAlert = 24) {
+// Directional, short-sighted zombie vision: zombies look forward in a cone
+// (~130 deg idle, ~160 deg alert) instead of having 360-degree radar, struggle
+// to spot players perched up on rooftops, and only notice movement behind them
+// if you practically brush past them.
+function zombieCanSeePlayer(z, visRange, isAlert = false) {
+  const dx = player.pos.x - z.x, dz = player.pos.z - z.z;
+  const dist = Math.hypot(dx, dz);
+  const zy = z.y || 0;
+  const dy = player.pos.y - zy;
+  const pUnder = player.pos.y < -0.9, zUnder = zy < -0.9;
+  if (pUnder !== zUnder || dy > 6.5 || dy < -4.0) return { saw: false, dist };
+
+  const spec = STANCE_SPECS[stance] || STANCE_SPECS.stand;
+  const pSpeed = Math.hypot(player.vel.x, player.vel.z);
+  const moving = pSpeed > 0.25;
+  const stanceVis = moving ? spec.visMove : spec.visStill;
+  const pEyeH = spec.visEyeY;
+
+  // Rooftop vertical blindness + crouch/prone stealth silhouette reduction:
+  // lying still behind low cover lets a patient player hide from passing hordes.
+  let effRange = visRange * stanceVis;
+  if (dy > 2.4) effRange *= 0.62;
+  if (dist < effRange) {
+    const inv = dist > 1e-4 ? 1 / dist : 0;
+    const dot = dist > 1e-4 ? (dx * Math.sin(z.face) + dz * Math.cos(z.face)) * inv : 1;
+    const minCos = isAlert ? 0.15 : (stance === 'prone' ? 0.55 : stance === 'crouch' ? 0.48 : 0.40);
+    if (dot >= minCos && hasLOS(z.x, z.z, player.pos.x, player.pos.z, zy, player.pos.y, 1.45, pEyeH)) {
+      z._sightSeenAt = elapsed;
+      return { saw: true, dist };
+    }
+  }
+  // Very close bump/motion awareness behind or beside a zombie (shrunk when crouched/prone).
+  if (Math.abs(dy) < 2.2) {
+    const bumpD = spec.bumpStill;
+    const slowD = stance === 'prone' ? 1.55 : (stance === 'crouch' ? 2.1 : 2.8);
+    if (dist < bumpD || (pSpeed > 4.6 && dist < 5.2) || (pSpeed > 1.1 && dist < slowD)) {
+      if (hasLOS(z.x, z.z, player.pos.x, player.pos.z, zy, player.pos.y, 1.45, pEyeH)) {
+        z._sightSeenAt = elapsed;
+        return { saw: true, dist };
+      }
+    }
+  }
+  return { saw: false, dist };
+}
+
+function updateSightDebug() {
+  if (!debugSight && !debugInfoOn) return;
+  if (TEST_MODE && !testBaitActive) {
+    sightStats.watching = 0; sightStats.broken = 0; sightStats.chasing = 0;
+    if (debugSight) {
+      sightActiveBuf.count = 0; sightBrokenBuf.count = 0; sightCoverBuf.count = 0;
+      flushSightBuf(sightActiveBuf); flushSightBuf(sightBrokenBuf); flushSightBuf(sightCoverBuf);
+    }
+    return;
+  }
+  sightActiveBuf.count = 0;
+  sightBrokenBuf.count = 0;
+  sightCoverBuf.count = 0;
+
+  const px = player.pos.x, py = player.pos.y, pz = player.pos.z;
+  const spec = STANCE_SPECS[stance] || STANCE_SPECS.stand;
+  const pEyeH = spec.visEyeY;
+  const pEyeY = py + pEyeH;
+  const pSpeed = Math.hypot(player.vel.x, player.vel.z);
+  const stanceVis = pSpeed > 0.25 ? spec.visMove : spec.visStill;
+
+  let watching = 0, broken = 0, chasing = 0;
+  const maxCheckD2 = 28 * 28;
+  for (let i = 0; i < zombies.length; i++) {
+    const z = zombies[i];
+    if (z.dead) continue;
+    const pk = z.pack;
+    const h = pk ? pk.horde : null;
+    const st = h ? 'aggressive' : (pk ? pk.state : z.state);
+    const isHunting = h ? (h.mode === 'hunting' || h.mode === 'searching') : (st === 'aggressive' || st === 'intrigued');
+    if (isHunting) chasing++;
+    const dx = px - z.x, dz = pz - z.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 > maxCheckD2) continue;
+
+    const zy = z.y || 0;
+    const dy = py - zy;
+    if ((py < -0.9) !== (zy < -0.9) || dy > 6.5 || dy < -4.0) continue;
+    const dist = Math.sqrt(d2);
+    const isAlert = isHunting;
+    const baseRange = pk ? (isAlert ? 15.5 : 10.5) : (isAlert ? 15.0 : 10.0);
+    let effRange = baseRange * stanceVis;
+    if (dy > 2.4) effRange *= 0.62;
+    const inv = dist > 1e-4 ? 1 / dist : 0;
+    const dot = dist > 1e-4 ? (dx * Math.sin(z.face) + dz * Math.cos(z.face)) * inv : 1;
+    const minCos = isAlert ? 0.15 : (stance === 'prone' ? 0.55 : stance === 'crouch' ? 0.48 : 0.40);
+    const inCone = dist < effRange && dot >= minCos;
+    const bumpD = spec.bumpStill;
+    const slowD = stance === 'prone' ? 1.55 : (stance === 'crouch' ? 2.1 : 2.8);
+    const inClose = Math.abs(dy) < 2.2 && (dist < bumpD || (pSpeed > 4.6 && dist < 5.2) || (pSpeed > 1.1 && dist < slowD));
+    const recentlySaw = (elapsed - (z._sightSeenAt ?? -99)) <= 3.5;
+
+    if (!inCone && !inClose && !recentlySaw && !(isHunting && dist < 22)) continue;
+    const hit = losTrace(z.x, z.z, px, pz, zy, py, 1.45, pEyeH);
+    const zEyeY = zy + 1.45;
+    if (!hit && (inCone || inClose)) {
+      watching++;
+      z._sightSeenAt = elapsed;
+      if (debugSight) {
+        pushSightSeg(sightActiveBuf, z.x, zEyeY, z.z, px, pEyeY, pz);
+        // Red head diamond so you can immediately spot who has eyes on you.
+        const hy = zy + 2.18, s = 0.22;
+        pushSightSeg(sightActiveBuf, z.x - s, hy, z.z, z.x + s, hy, z.z);
+        pushSightSeg(sightActiveBuf, z.x, hy, z.z - s, z.x, hy, z.z + s);
+        pushSightSeg(sightActiveBuf, z.x, hy - s, z.z, z.x, hy + s, z.z);
+      }
+    } else if (hit && (inCone || inClose || recentlySaw || isHunting)) {
+      broken++;
+      if (debugSight) {
+        pushSightSeg(sightBrokenBuf, z.x, zEyeY, z.z, hit.x, hit.y, hit.z);
+        pushSightSeg(sightCoverBuf, hit.x, hit.y, hit.z, px, pEyeY, pz);
+        // Small amber cross right at the wall/crate/roof point that broke LOS.
+        const s = 0.16;
+        pushSightSeg(sightBrokenBuf, hit.x - s, hit.y, hit.z, hit.x + s, hit.y, hit.z);
+        pushSightSeg(sightBrokenBuf, hit.x, hit.y - s, hit.z, hit.x, hit.y + s, hit.z);
+        pushSightSeg(sightBrokenBuf, hit.x, hit.y, hit.z - s, hit.x, hit.y, hit.z + s);
+      }
+    }
+  }
+
+  // Draw amber vertical beacons at searching packs/hordes' lastSeen spots when LOS is broken.
+  if (debugSight) {
+    for (const h of hordes) {
+      if (h.mode !== 'searching' && !(h.mode === 'hunting' && !h.sawPlayer)) continue;
+      if (!Number.isFinite(h.lastSeenX)) continue;
+      const ly = h.lastSeenY || 0;
+      pushSightSeg(sightBrokenBuf, h.lastSeenX, ly, h.lastSeenZ, h.lastSeenX, ly + 2.6, h.lastSeenZ);
+    }
+    for (const pk of packs) {
+      if (pk.horde || pk.state !== 'aggressive' || pk.sawPlayer) continue;
+      if (!Number.isFinite(pk.lastSeenX)) continue;
+      const ly = pk.lastSeenY || 0;
+      pushSightSeg(sightBrokenBuf, pk.lastSeenX, ly, pk.lastSeenZ, pk.lastSeenX, ly + 2.0, pk.lastSeenZ);
+    }
+    flushSightBuf(sightActiveBuf);
+    flushSightBuf(sightBrokenBuf);
+    flushSightBuf(sightCoverBuf);
+  }
+  sightStats.watching = watching;
+  sightStats.broken = broken;
+  sightStats.chasing = chasing;
+}
+
+function sensePack(pk, visIdle = 10.5, visAlert = 15.5) {
   let nearest = Infinity, nearestZ = null;
   for (const z of pk.zombies) {
     if (z.dead) continue;
@@ -3304,27 +5202,19 @@ function sensePack(pk, visIdle = 15, visAlert = 24) {
   }
   let canSee = false;
   if (nearestZ) {
-    const dy = player.pos.y - nearestZ.y;
-    const pUnder = player.pos.y < -0.9, zUnder = (nearestZ.y || 0) < -0.9;
-    const vertical = dy < 7.5 && dy > -4 && pUnder === zUnder;
-    const visRange = pk.state === 'idle' ? visIdle : visAlert;
-    if (vertical && nearest < visRange && hasLOS(nearestZ.x, nearestZ.z, player.pos.x, player.pos.z)) canSee = true;
-    if (!canSee && vertical && nearest < visRange + 6) {
-      const stride = Math.max(1, Math.floor(pk.zombies.length / 6));
+    const isAlert = pk.state !== 'idle';
+    const visRange = isAlert ? visAlert : visIdle;
+    if (zombieCanSeePlayer(nearestZ, visRange, isAlert).saw) canSee = true;
+    if (!canSee && nearest < visRange + 5) {
+      const stride = Math.max(1, Math.floor(pk.zombies.length / 5));
       let checked = 0;
-      for (let i = 0; i < pk.zombies.length && checked < 6; i += stride) {
+      for (let i = 0; i < pk.zombies.length && checked < 5; i += stride) {
         const z = pk.zombies[i];
-        if (z.dead) continue;
+        if (z.dead || z === nearestZ) continue;
         checked++;
-        const zy = z.y || 0;
-        if ((player.pos.y < -0.9) !== (zy < -0.9)) continue;
-        const d = Math.hypot(player.pos.x - z.x, player.pos.z - z.z);
-        if (d < visRange && hasLOS(z.x, z.z, player.pos.x, player.pos.z)) { canSee = true; nearest = Math.min(nearest, d); break; }
+        const r = zombieCanSeePlayer(z, visRange, isAlert);
+        if (r.saw) { canSee = true; nearest = Math.min(nearest, r.dist); break; }
       }
-    }
-    const pSpeed = Math.hypot(player.vel.x, player.vel.z);
-    if (vertical && Math.abs(dy) < 2.8) {
-      if ((pSpeed > 4.3 && nearest < 10.5) || (pSpeed > 0.8 && nearest < 6.2)) canSee = true;
     }
   }
   if (TEST_MODE && testBaitActive) {
@@ -3346,21 +5236,70 @@ function updateFlowCarrier(carrier, tx, tz, targetY, dt) {
   if (!Number.isFinite(carrier.aimX)) {
     carrier.aimX = tx; carrier.aimZ = tz;
   } else {
-    const ak = 1 - Math.exp(-4.2 * dt);
+    const ak = 1 - Math.exp(-2.6 * dt);
     carrier.aimX += (tx - carrier.aimX) * ak;
     carrier.aimZ += (tz - carrier.aimZ) * ak;
   }
   carrier.flowTimer -= dt;
-  const moved = !carrier.flowReady || Math.hypot(carrier.aimX - carrier.flowTargetX, carrier.aimZ - carrier.flowTargetZ) > 0.8;
+  const moved = !carrier.flowReady || Math.hypot(carrier.aimX - carrier.flowTargetX, carrier.aimZ - carrier.flowTargetZ) > 0.85;
   if (!carrier.flowReady || (carrier.flowTimer <= 0 && moved)) {
     if (computeFlowField(carrier, carrier.aimX, carrier.aimZ, targetY)) {
       carrier.flowTargetX = carrier.aimX; carrier.flowTargetZ = carrier.aimZ;
-      carrier.flowTimer = 0.38; carrier.flowReady = true;
+      carrier.flowTimer = 0.40; carrier.flowReady = true;
     }
   }
 }
 
+// Project a chase/search target with escape momentum: right after losing sight,
+// push forward past lastSeen along the player's last velocity (crucial in
+// tunnels and alleys so hordes keep barreling after you instead of U-turning).
+// After the momentum window, drift gradually forward/outward instead of
+// snapping 180 degrees to random points.
+function computeSearchGoal(originX, originZ, originY, velX, velZ, fallbackX, fallbackZ, loseT, prevAng, radius, laneBias = 0) {
+  const spd = Math.hypot(velX || 0, velZ || 0);
+  let hx = fallbackX || 0, hz = fallbackZ || 0;
+  if (spd > 0.55) { hx = velX / spd; hz = velZ / spd; }
+  else {
+    const fl = Math.hypot(hx, hz);
+    if (fl > 0.1) { hx /= fl; hz /= fl; }
+    else { hx = Math.cos(prevAng || 0); hz = Math.sin(prevAng || 0); }
+  }
+  const underground = originY < -0.9;
+  const momentumDur = underground ? 5.2 : 2.8;
+  if (loseT < momentumDur) {
+    const lead = underground
+      ? Math.min(22, Math.max(8.5, spd * 3.0))
+      : Math.min(13, Math.max(3.8, spd * 2.1));
+    // Slight lateral fan for multi-lane hordes on the surface; straight down tunnels.
+    const lat = underground ? 0 : laneBias * 3.2;
+    const lx = -hz, lz = hx;
+    const pt = clampToMap(originX + hx * lead + lx * lat, originZ + hz * lead + lz * lat, 1.0);
+    return { x: pt.x, z: pt.z, y: originY, ang: Math.atan2(hz, hx), retarget: 1.6 };
+  }
+  const baseAng = Math.atan2(hz, hx);
+  let ang;
+  if (underground) {
+    // Keep probing forward down the tunnel corridor rather than doubling back.
+    ang = baseAng + (rand() - 0.5) * 0.55;
+  } else {
+    const cur = Number.isFinite(prevAng) ? prevAng : baseAng;
+    ang = cur + (rand() - 0.5) * 1.55 + laneBias * 0.35;
+  }
+  const r = underground
+    ? (10 + rand() * 12)
+    : (3.0 + Math.sqrt(rand()) * radius);
+  const pt = clampToMap(originX + Math.cos(ang) * r, originZ + Math.sin(ang) * r, 1.0);
+  return { x: pt.x, z: pt.z, y: originY, ang, retarget: 3.6 + rand() * 1.4 };
+}
+
 function updatePacksAndHordes(dt) {
+  updateDensityGrid(dt);
+  // Refresh centroids/velocities and build the commotion attraction field first
+  // so idle packs and loners react smoothly to stampeding hordes & hunting packs.
+  for (const pk of packs) if (!pk.horde) updatePackCentroid(pk);
+  for (const h of hordes) updateHordeCentroid(h);
+  rebuildCommotionSources();
+
   // 1) Update Hordes first (multi-pack virus swells)
   for (const h of hordes) {
     if (!updateHordeCentroid(h)) continue;
@@ -3382,8 +5321,8 @@ function updatePacksAndHordes(dt) {
       if (pk.state !== 'aggressive') setPackState(pk, 'aggressive');
       pk.senseTimer -= dt;
       if (pk.senseTimer <= 0) {
-        pk.senseTimer = 0.18 + rand() * 0.06;
-        sensePack(pk, 22, 26);
+        pk.senseTimer = 0.20 + rand() * 0.08;
+        sensePack(pk, 14, 18);
       }
       if (pk.sawPlayer) anySaw = true;
       if (pk.nearestDist < nearest) { nearest = pk.nearestDist; nearestY = pk.nearestY; }
@@ -3397,18 +5336,26 @@ function updatePacksAndHordes(dt) {
       h.mode = 'hunting';
       h.loseT = 0;
       h.lastSeenX = player.pos.x; h.lastSeenY = player.pos.y; h.lastSeenZ = player.pos.z;
+      const vk = 1 - Math.exp(-5 * dt);
+      h.lastVelX += (player.vel.x - h.lastVelX) * vk;
+      h.lastVelZ += (player.vel.z - h.lastVelZ) * vk;
       h.swellT = Math.max(0, h.swellT - dt * 0.6);
       for (const g of h.laneSearchGoals) g.t = 0;
       const dx = h.lastSeenX - h.cx, dz = h.lastSeenZ - h.cz;
       const dl = Math.hypot(dx, dz);
-      if (dl > 0.5) { h.sweepDirX = dx / dl; h.sweepDirZ = dz / dl; }
+      if (dl > 0.5) {
+        h.sweepDirX = dx / dl; h.sweepDirZ = dz / dl;
+        h.searchAng = Math.atan2(h.sweepDirZ, h.sweepDirX);
+      }
     } else if (!h.dissipating && (h.mode === 'hunting' || h.mode === 'searching')) {
-      // Prey out of sight — search around last-known position (packs fan out per lane).
+      // Prey out of sight — push along escape momentum first, then smoothly fan out.
       h.mode = 'searching';
       h.loseT += dt;
-      const gone = h.nearestDist > ZOMBIE_GIVEUP_DIST
-        || (player.pos.y - h.nearestY) > ZOMBIE_GIVEUP_HEIGHT;
-      const limit = gone ? ZOMBIE_GIVEUP_TIME : ZOMBIE_SEARCH_TIME;
+      const underground = h.lastSeenY < -0.9;
+      const distToLast = Math.hypot(h.lastSeenX - h.cx, h.lastSeenZ - h.cz);
+      const gone = (h.nearestDist > ZOMBIE_GIVEUP_DIST && (!underground || distToLast < 6))
+        || (player.pos.y - h.nearestY) > (h.ladder ? 8.5 : ZOMBIE_GIVEUP_HEIGHT + 1.5);
+      const limit = gone ? (underground ? ZOMBIE_GIVEUP_TIME + 2.5 : ZOMBIE_GIVEUP_TIME) : HORDE_SEARCH_TIME;
       if (h.loseT > limit) {
         // Prey snuck away and confused the horde! Resume sweeping so normal
         // virus swell deactivation can occur over time.
@@ -3421,11 +5368,16 @@ function updatePacksAndHordes(dt) {
           const g = h.laneSearchGoals[li];
           g.t -= dt;
           if (g.t <= 0) {
-            g.t = ZOMBIE_SEARCH_RETARGET * (0.75 + rand() * 0.55);
-            const a = rand() * Math.PI * 2;
-            const r = Math.sqrt(rand()) * (ZOMBIE_SEARCH_RADIUS + 2.0);
-            const pt = clampToMap(h.lastSeenX + Math.cos(a) * r, h.lastSeenZ + Math.sin(a) * r, 1.0);
-            g.x = pt.x; g.z = pt.z; g.y = h.lastSeenY;
+            const side = li === 1 ? -1 : li === 2 ? 1 : 0;
+            const res = computeSearchGoal(
+              h.lastSeenX, h.lastSeenZ, h.lastSeenY,
+              h.lastVelX, h.lastVelZ,
+              h.sweepDirX, h.sweepDirZ,
+              h.loseT, g.ang ?? h.searchAng,
+              ZOMBIE_SEARCH_RADIUS + 2.0, side,
+            );
+            g.x = res.x; g.z = res.z; g.y = res.y; g.ang = res.ang;
+            g.t = res.retarget;
           }
         }
       }
@@ -3468,12 +5420,54 @@ function updatePacksAndHordes(dt) {
     pk.alertT = Math.max(0, pk.alertT - dt);
     if (pk.hordeCooldown > 0) pk.hordeCooldown = Math.max(0, pk.hordeCooldown - dt);
 
+    if (pk.state === 'idle' || pk.state === 'intrigued') {
+      // Sheep-like attraction to large/excited nearby movement: idle & intrigued
+      // packs naturally converge on stampeding hordes or chasing packs, and catch
+      // the chase fever once they close in on a hunting pack!
+      pk.commotionCheckT = (pk.commotionCheckT || 0) - dt;
+      if (pk.commotionCheckT <= 0) {
+        pk.commotionCheckT = 0.42 + rand() * 0.14;
+        const hit = findStrongestCommotion(pk.cx, pk.cy, pk.cz, pk, pk.hordeCooldown <= 0);
+        if (hit) {
+          const { src, dist, pull } = hit;
+          const lead = Math.min(9.5, Math.max(2.5, dist * 0.34));
+          const pt = clampToMap(src.x + src.dirX * lead, src.z + src.dirZ * lead, 1.5);
+          pk.roamKind = 'commotion';
+          pk.roamTarget = src.source;
+          pk.roamGoalX = pt.x; pk.roamGoalZ = pt.z;
+          pk.roamGoalY = src.y < -0.9 ? src.y : 0;
+          pk.roamT = 2.2;
+          pk.commotionPull = Math.max(0.35, pull);
+          pk.quietT = 0; pk.shedT = 0;
+          // Contagious hunt: a chasing pack or hunting horde pulls nearby packs
+          // directly into the chase so a single pursuit snowballs across town.
+          if (src.hunting && dist <= PACK_CONTAGION_DIST && (pk.hordeCooldown <= 0 || dist < 9.5)) {
+            pk.lastSeenX = src.lastSeenX; pk.lastSeenY = src.lastSeenY; pk.lastSeenZ = src.lastSeenZ;
+            pk.lastVelX = src.lastVelX; pk.lastVelZ = src.lastVelZ;
+            pk.alertT = Math.max(pk.alertT, 6.0);
+            pk.loseT = 0; pk.searchT = 0;
+            setPackState(pk, 'aggressive');
+            if (dist < 28) playZombieGroan(Math.max(5, dist * 0.5), 0.45);
+          }
+        } else if (pk.roamKind === 'commotion') {
+          pk.roamKind = 'point'; pk.roamTarget = null;
+          pk.commotionPull = 0; pk.roamT = 0.5;
+        } else {
+          pk.commotionPull = 0;
+        }
+      }
+    } else {
+      pk.commotionPull = 0;
+    }
+
     if (pk.state === 'idle') {
       pk.roamT -= dt;
       if (pk.roamKind === 'zombie' && pk.roamTarget && (pk.roamTarget.dead || pk.roamTarget.pack)) {
         pk.roamTarget = null; pk.roamT = 0;
       } else if (pk.roamKind === 'pack' && pk.roamTarget && (pk.roamTarget.horde || packAliveCount(pk.roamTarget) < PACK_MIN)) {
         pk.roamTarget = null; pk.roamT = 0;
+      } else if (pk.roamKind === 'commotion' && !pk.roamTarget) {
+        pk.roamT = 0;
       }
       if (pk.roamT <= 0 || (pk.roamKind === 'point' && !Number.isFinite(pk.roamGoalX))) {
         choosePackRoamGoal(pk);
@@ -3487,8 +5481,8 @@ function updatePacksAndHordes(dt) {
 
     pk.senseTimer -= dt;
     if (pk.senseTimer <= 0) {
-      pk.senseTimer = 0.16 + rand() * 0.05;
-      sensePack(pk, 15, 24);
+      pk.senseTimer = 0.20 + rand() * 0.07;
+      sensePack(pk, 10.5, 15.5);
     }
 
     if (pk.state === 'idle') {
@@ -3498,24 +5492,28 @@ function updatePacksAndHordes(dt) {
       }
     } else if (pk.state === 'intrigued') {
       if (pk.sawPlayer) {
-        pk.interest += dt * 0.55;
+        pk.interest += dt * 0.36;
         pk.lastSeenX = player.pos.x; pk.lastSeenY = player.pos.y; pk.lastSeenZ = player.pos.z;
-      } else if (pk.alertT > 0) pk.interest += dt * 0.15;
-      else pk.interest = Math.max(0, pk.interest - dt * 0.22);
-      if (pk.stateT > 0.65 && pk.sawPlayer && (pk.nearestDist < 7.5 || pk.interest >= 0.65)) {
+      } else if (pk.alertT > 0) pk.interest += dt * 0.08;
+      else pk.interest = Math.max(0, pk.interest - dt * 0.30);
+      if (pk.stateT > 0.85 && pk.sawPlayer && (pk.nearestDist < 5.0 || pk.interest >= 0.72)) {
         setPackState(pk, 'aggressive');
         pk.searchT = 0;
-        if (pk.nearestDist < 26) playZombieGroan(Math.max(4, pk.nearestDist * 0.4), 0.35);
-      } else if (!pk.sawPlayer && pk.alertT <= 0 && pk.stateT > 5.5) {
+        if (pk.nearestDist < 22) playZombieGroan(Math.max(4, pk.nearestDist * 0.4), 0.35);
+      } else if (!pk.sawPlayer && pk.alertT <= 0 && pk.stateT > 3.2) {
         setPackState(pk, 'idle');
       }
     } else if (pk.state === 'aggressive') {
       if (pk.sawPlayer) {
         pk.loseT = 0; pk.interest = 1; pk.searchT = 0;
         pk.lastSeenX = player.pos.x; pk.lastSeenY = player.pos.y; pk.lastSeenZ = player.pos.z;
+        const vk = 1 - Math.exp(-5 * dt);
+        pk.lastVelX += (player.vel.x - pk.lastVelX) * vk;
+        pk.lastVelZ += (player.vel.z - pk.lastVelZ) * vk;
       } else {
         pk.loseT += dt;
-        const gone = pk.nearestDist > ZOMBIE_GIVEUP_DIST
+        const underground = pk.lastSeenY < -0.9;
+        const gone = (pk.nearestDist > ZOMBIE_GIVEUP_DIST && !underground)
           || (player.pos.y - pk.nearestY) > ZOMBIE_GIVEUP_HEIGHT;
         const limit = gone ? ZOMBIE_GIVEUP_TIME : ZOMBIE_SEARCH_TIME;
         if (pk.loseT > limit) {
@@ -3524,11 +5522,14 @@ function updatePacksAndHordes(dt) {
         } else {
           pk.searchT -= dt;
           if (pk.searchT <= 0) {
-            pk.searchT = ZOMBIE_SEARCH_RETARGET * (0.7 + rand() * 0.6);
-            const a = rand() * Math.PI * 2;
-            const r = Math.sqrt(rand()) * ZOMBIE_SEARCH_RADIUS;
-            const pt = clampToMap(pk.lastSeenX + Math.cos(a) * r, pk.lastSeenZ + Math.sin(a) * r, 0.8);
-            pk.searchGoalX = pt.x; pk.searchGoalZ = pt.z; pk.searchGoalY = pk.lastSeenY;
+            const res = computeSearchGoal(
+              pk.lastSeenX, pk.lastSeenZ, pk.lastSeenY,
+              pk.lastVelX, pk.lastVelZ,
+              pk.lastSeenX - pk.cx, pk.lastSeenZ - pk.cz,
+              pk.loseT, pk.searchAng, ZOMBIE_SEARCH_RADIUS, 0,
+            );
+            pk.searchGoalX = res.x; pk.searchGoalZ = res.z; pk.searchGoalY = res.y;
+            pk.searchAng = res.ang; pk.searchT = res.retarget;
           }
         }
       }
@@ -3536,10 +5537,12 @@ function updatePacksAndHordes(dt) {
 
     // Inactivity edge-shedding: idle packs slowly lose their outermost / trailing
     // members one by one ("like sheep caught in the middle moving without thought").
+    // Fatigued post-horde packs shed faster so they leave a sparse trail as they disperse.
     if (pk.state === 'idle' && !pk.debug && pk.natural) {
-      pk.quietT += dt;
+      const shedRate = pk.hordeCooldown > 0 ? 1.7 : 1.0;
+      pk.quietT += dt * shedRate;
       if (pk.quietT >= PACK_SHED_START) {
-        pk.shedT += dt;
+        pk.shedT += dt * shedRate;
         if (pk.shedT >= PACK_SHED_INTERVAL) {
           pk.shedT = 0;
           shedOneFromPack(pk);
@@ -3550,6 +5553,10 @@ function updatePacksAndHordes(dt) {
       pk.shedT = 0;
     }
 
+    if (pk.state === 'idle' && pk.roamKind === 'rest') {
+      pk.flowReady = false;
+      continue;
+    }
     let tx, tz, targetY;
     if (pk.state === 'aggressive') {
       if (pk.sawPlayer) { tx = pk.lastSeenX; tz = pk.lastSeenZ; targetY = pk.lastSeenY; }
@@ -3618,7 +5625,8 @@ function forHordeNeighbors(i, radius, cb) {
 }
 
 // Shed the single outermost / trailing living member from an idle pack.
-// It cannot immediately rejoin this same pack, but another pack can adopt it right away.
+// The shed zombie becomes a weary drifter migrating toward a quiet/empty sector,
+// immune to passive re-recruitment while it wanders back out into town.
 function shedOneFromPack(pk) {
   let farZ = null, farD2 = -1, aliveN = 0;
   for (const z of pk.zombies) {
@@ -3635,21 +5643,16 @@ function shedOneFromPack(pk) {
   farZ.pack = null;
   farZ.shedPackId = pk.id;
   farZ.shedCooldown = PACK_REJOIN_COOLDOWN;
-  farZ.formCooldown = 0; // free to be adopted or cluster with other loners
   farZ.senseTimer = 0;
   farZ.sawPlayer = false;
   farZ.state = 'idle';
   farZ.stateT = 0;
-  // Bias its wander gently outward away from the pack it just peeled off from.
-  const dx = farZ.x - pk.cx, dz = farZ.z - pk.cz;
-  const a = (dx * dx + dz * dz > 0.1) ? Math.atan2(dz, dx) + (rand() - 0.5) * 1.1 : rand() * Math.PI * 2;
-  farZ.wanderX = Math.cos(a); farZ.wanderZ = Math.sin(a);
-  farZ.wanderT = 2.0 + rand() * 3.0;
+  startZombieMigration(farZ, { recruitCd: 24 + rand() * 18, minDist: 22, maxDist: 95 });
   if (aliveN - 1 >= PACK_MIN) assignPackSlots(pk);
   return farZ;
 }
 
-function dissolvePack(pk) {
+function dissolvePack(pk, opts = {}) {
   if (pk.horde) {
     const h = pk.horde;
     clearHordeLadder(h);
@@ -3667,7 +5670,10 @@ function dissolvePack(pk) {
       z.shedPackId = pk.id;
       z.shedCooldown = PACK_REJOIN_COOLDOWN;
       z.formCooldown = PACK_DISSOLVE_FORM_CD;
-      if (z.state === 'idle') scatterZombieIdle(z);
+      if (z.state === 'idle') {
+        if (opts.migrate) startZombieMigration(z, { recruitCd: opts.recruitCd, minDist: 24, maxDist: 112 });
+        else scatterZombieIdle(z);
+      }
     }
   }
   pk.zombies.length = 0;
@@ -3684,29 +5690,36 @@ function setPackPointGoal(pk, cx, cz, angle, dist, y) {
 function dissolveHorde(h) {
   clearHordeLadder(h);
   updateHordeCentroid(h);
-  const baseA = rand() * Math.PI * 2;
-  const count = Math.max(1, h.packs.length);
+  const splintered = new Set();
   for (let i = 0; i < h.packs.length; i++) {
     const pk = h.packs[i];
     pk.horde = null;
     pk.lane = 0;
     pk.hordeCooldown = HORDE_REFORM_COOLDOWN;
-    pk.quietT = 0; pk.shedT = 0;
     pk.aimX = NaN; pk.aimZ = NaN;
     pk.flowReady = false; pk.flowTimer = 0;
     pk.sawPlayer = false; pk.alertT = 0; pk.nearestDist = Infinity;
     setPackState(pk, 'idle');
-    // Send dispersing packs outward in different directions so the dying swell spreads out.
-    const a = baseA + (i / count) * Math.PI * 2 + (rand() - 0.5) * 0.5;
-    setPackPointGoal(pk, pk.cx, pk.cz, a, 16 + rand() * 14, pk.cy < -0.9 ? pk.cy : 0);
+    if (pk.natural && !pk.debug && rand() < HORDE_SPLINTER_CHANCE) {
+      dissolvePack(pk, { migrate: true });
+      splintered.add(pk);
+    } else {
+      pk.quietT = PACK_SHED_START * 0.55; pk.shedT = 0;
+      const pt = pickSparseWorldPoint(pk.cx, pk.cz, { minDist: 34, maxDist: 90 });
+      pk.roamTarget = null; pk.roamKind = 'disperse';
+      pk.roamGoalX = pt.x; pk.roamGoalZ = pt.z;
+      pk.roamGoalY = pk.cy < -0.9 ? pk.cy : 0;
+      pk.roamT = 16.0 + rand() * 10.0;
+    }
   }
+  if (splintered.size) packs = packs.filter((pk) => !splintered.has(pk));
   h.packs.length = 0;
   h.dissipating = false;
 }
 
-// Detach one pack from a dissipating horde as a normal idle pack drifting
-// outward. Released packs keep a reformation cooldown and later idle-shed
-// individual members, so the horde thins out layer by layer.
+// Detach one pack from a dissipating horde. Roughly half of peeled packs
+// splinter directly into weary loners migrating toward quiet/empty districts;
+// the rest break off as fatigued independent packs marching into sparse zones.
 function releasePackFromHorde(h, pk) {
   const idx = h.packs.indexOf(pk);
   if (idx >= 0) h.packs.splice(idx, 1);
@@ -3714,7 +5727,6 @@ function releasePackFromHorde(h, pk) {
   pk.horde = null;
   pk.lane = 0;
   pk.hordeCooldown = HORDE_REFORM_COOLDOWN;
-  pk.quietT = 0; pk.shedT = 0;
   pk.aimX = NaN; pk.aimZ = NaN;
   pk.flowReady = false; pk.flowTimer = 0;
   pk.sawPlayer = false; pk.alertT = 0; pk.nearestDist = Infinity;
@@ -3723,10 +5735,18 @@ function releasePackFromHorde(h, pk) {
     if (z.dead) continue;
     z.sawPlayer = false; z.alertT = 0; z.loseT = 0; z.searchT = 0;
   }
-  const dx = pk.cx - h.cx, dz = pk.cz - h.cz;
-  const dist = Math.hypot(dx, dz);
-  const a = dist > 0.4 ? Math.atan2(dz, dx) + (rand() - 0.5) * 0.6 : rand() * Math.PI * 2;
-  setPackPointGoal(pk, pk.cx, pk.cz, a, 9 + rand() * 11, pk.cy < -0.9 ? pk.cy : 0);
+  if (pk.natural && !pk.debug && rand() < HORDE_SPLINTER_CHANCE) {
+    dissolvePack(pk, { migrate: true });
+    const pIdx = packs.indexOf(pk);
+    if (pIdx >= 0) packs.splice(pIdx, 1);
+    return;
+  }
+  pk.quietT = PACK_SHED_START * 0.55; pk.shedT = 0;
+  const pt = pickSparseWorldPoint(pk.cx, pk.cz, { minDist: 34, maxDist: 90 });
+  pk.roamTarget = null; pk.roamKind = 'disperse';
+  pk.roamGoalX = pt.x; pk.roamGoalZ = pt.z;
+  pk.roamGoalY = pk.cy < -0.9 ? pk.cy : 0;
+  pk.roamT = 16.0 + rand() * 10.0;
 }
 
 function startHordeDissipation(h) {
@@ -3854,6 +5874,7 @@ function joinPack(pk, z) {
   pk.zombies.push(z);
   z.senseTimer = 0;
   z.shedCooldown = 0; z.shedPackId = 0; z.formCooldown = 0;
+  z.recruitCooldown = 0; z.migrateT = 0; z.migrateX = NaN; z.migrateZ = NaN;
   pk.quietT = 0; pk.shedT = 0;
   if (pk.horde) {
     z.state = 'aggressive'; z.stateT = 0; z.interest = 1; z.loseT = 0;
@@ -3959,7 +5980,7 @@ function organizeHordes() {
     }
   }
   if (deadPacks.length) {
-    for (const pk of deadPacks) dissolvePack(pk);
+    for (const pk of deadPacks) dissolvePack(pk, { migrate: pk.natural && !pk.debug, recruitCd: 22 + rand() * 16 });
     packs = packs.filter((pk) => !deadPacks.includes(pk));
   }
 
@@ -3982,6 +6003,9 @@ function organizeHordes() {
   }
   if (endingHordes.length) {
     for (const h of endingHordes) {
+      if (h.natural && !h.debug) {
+        hordeIgniteCooldown = Math.max(hordeIgniteCooldown, HORDE_POST_DISSIPATE_CD);
+      }
       clearHordeLadder(h);
       h.packs.length = 0;
       h.dissipating = false;
@@ -3994,33 +6018,50 @@ function organizeHordes() {
   rebuildHordeGrid();
 
   // 2) Pack adoption: packs below PACK_CAP (12) absorb nearby loners.
-  //    A zombie shed from pack P cannot rejoin P during its cooldown,
-  //    but ANY other pack with room can adopt it immediately!
+  //    - Fatigued/dispersing loners (recruitCooldown > 0) resist passive pickup
+  //      so they can re-scatter into empty districts (active hunts still sweep them up).
+  //    - Torpid/loitering loners act as sticky street obstacles and ignore calm
+  //      passing packs unless bumping shoulders (< 1.85 m) or roused by commotion/horde.
   for (let i = 0; i < zombies.length; i++) {
     const z = zombies[i];
     if (!z || z.dead || z.pack) continue;
+    const weary = (z.recruitCooldown || 0) > 0;
+    const torpid = (z.loiterT || 0) > 0 && z.commotionT <= 0 && z.state === 'idle';
     let bestPk = null, bestD = PACK_RECRUIT_DIST;
     forHordeNeighbors(i, PACK_RECRUIT_DIST, (j, o, d) => {
       const pk = o.pack;
       if (!pk || d >= bestD) return;
       if (z.shedCooldown > 0 && z.shedPackId === pk.id) return;
       if (packAliveCount(pk) >= PACK_CAP) return;
+      const huntingHorde = !!(pk.horde && pk.horde.mode === 'hunting');
+      if (weary && !huntingHorde) return;
+      const calmPack = !pk.horde && pk.state === 'idle' && pk.roamKind !== 'commotion';
+      if (torpid && calmPack && d > 1.85) return;
       bestD = d; bestPk = pk;
     });
-    if (bestPk) joinPack(bestPk, z);
+    if (bestPk) {
+      z.recruitCooldown = 0;
+      z.migrateT = 0; z.migrateX = NaN; z.migrateZ = NaN;
+      joinPack(bestPk, z);
+    }
   }
 
-  // 3) Spontaneous Pack formation: connected clusters of PACK_MIN (6+) loners
-  //    form spatially coherent Packs (capped at PACK_CAP = 12 each).
+  // 3) Spontaneous Pack formation: connected clusters of PACK_MIN (6+) active
+  //    loners form spatially coherent Packs (capped at PACK_CAP = 12 each).
+  //    Weary dispersing loners and torpid loiterers stay scattered obstacles.
+  const canCluster = (u) => !u.dead && !u.pack
+    && (u.formCooldown || 0) <= 0
+    && (u.recruitCooldown || 0) <= 0
+    && !((u.loiterT || 0) > 0 && u.commotionT <= 0 && u.state === 'idle');
   const visited = new Uint8Array(zombies.length);
   for (let i = 0; i < zombies.length; i++) {
     const z = zombies[i];
-    if (!z || z.dead || z.pack || z.formCooldown > 0 || visited[i]) continue;
+    if (!z || visited[i] || !canCluster(z)) continue;
     visited[i] = 1;
     const comp = [i];
     for (let qi = 0; qi < comp.length; qi++) {
       forHordeNeighbors(comp[qi], PACK_FORM_LINK, (j, o) => {
-        if (!visited[j] && !o.dead && !o.pack && o.formCooldown <= 0) {
+        if (!visited[j] && canCluster(o)) {
           visited[j] = 1; comp.push(j);
         }
       });
@@ -4058,11 +6099,14 @@ function organizeHordes() {
   }
 
   // 5) Horde pack-absorption: an active sweeping/hunting horde absorbs any
-  //    nearby independent pack (respecting hordeCooldown).
+  //    nearby independent pack (respecting hordeCooldown). Excited/hunting packs
+  //    latch on from slightly farther out so stampedes snowball smoothly.
   if (hordes.length) {
     for (const pk of packs) {
       if (pk.horde || pk.hordeCooldown > 0 || packAliveCount(pk) < PACK_MIN) continue;
-      let bestH = null, bestD = HORDE_LINK_DIST;
+      const maxLink = (pk.state === 'aggressive' || pk.roamKind === 'commotion')
+        ? HORDE_AGGRO_LINK_DIST : HORDE_LINK_DIST;
+      let bestH = null, bestD = maxLink;
       for (const h of hordes) {
         if (h.dissipating) continue; // dying hordes don't recruit fresh packs
         for (const hp of h.packs) {
@@ -4074,10 +6118,15 @@ function organizeHordes() {
     }
   }
 
-  // 6) Spontaneous Horde formation: 3+ independent packs within proximity
-  //    lock together into an aggressive sweeping Horde!
+  // 6) Spontaneous Horde formation:
+  //    - Active chases (any aggressive pack in the cluster): 3+ packs ignite immediately.
+  //    - Idle packs crowding together: require HORDE_IDLE_MIN_PACKS staying crowded for
+  //      HORDE_IGNITE_PRESSURE (~5 s), spaced well apart in time (HORDE_IGNITE_COOLDOWN
+  //      + post-dissipation breather) AND in space (HORDE_MIN_SPREAD_DIST from any
+  //      active or dissipating horde) so swells feel spread out with time to re-scatter.
   const freePacks = packs.filter((pk) => !pk.horde && pk.hordeCooldown <= 0 && packAliveCount(pk) >= PACK_MIN);
   const fn = freePacks.length;
+  const naturalHordesCount = hordes.filter((h) => !h.debug && h.natural).length;
   if (fn >= HORDE_MIN_PACKS) {
     const parent = new Int32Array(fn);
     for (let i = 0; i < fn; i++) parent[i] = i;
@@ -4085,14 +6134,14 @@ function organizeHordes() {
     const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[b] = a; };
     const pkIdx = new Map();
     freePacks.forEach((pk, i) => pkIdx.set(pk, i));
-    // Link by centroid proximity
     for (let a = 0; a < fn; a++) {
       for (let b = a + 1; b < fn; b++) {
         const d = Math.hypot(freePacks[a].cx - freePacks[b].cx, freePacks[a].cz - freePacks[b].cz);
-        if (d <= HORDE_LINK_DIST) union(a, b);
+        const linkR = (freePacks[a].state === 'aggressive' || freePacks[b].state === 'aggressive')
+          ? HORDE_AGGRO_LINK_DIST : HORDE_LINK_DIST;
+        if (d <= linkR) union(a, b);
       }
     }
-    // Also link by member-to-member contact within HORDE_TOUCH_DIST
     for (let i = 0; i < zombies.length; i++) {
       const z = zombies[i];
       if (!z || z.dead || !z.pack) continue;
@@ -4111,15 +6160,51 @@ function organizeHordes() {
       if (!arr) { arr = []; groups.set(r, arr); }
       arr.push(freePacks[i]);
     }
+    let naturalFormedThisTick = 0;
     for (const arr of groups.values()) {
-      if (arr.length >= HORDE_MIN_PACKS) {
-        formHordeFromPacks(arr, { natural: true, debug: false });
+      const anyAggro = arr.some((pk) => pk.state === 'aggressive');
+      if (anyAggro) {
+        if (arr.length >= HORDE_MIN_PACKS) {
+          formHordeFromPacks(arr, { natural: true, debug: false });
+        }
+        continue;
+      }
+      if (arr.length >= HORDE_IDLE_MIN_PACKS) {
+        let maxP = 0, gcx = 0, gcz = 0;
+        for (const pk of arr) {
+          pk.hordePressure = (pk.hordePressure || 0) + HORDE_TICK;
+          if (pk.hordePressure > maxP) maxP = pk.hordePressure;
+          gcx += pk.cx; gcz += pk.cz;
+        }
+        gcx /= arr.length; gcz /= arr.length;
+        // Enforce spatial separation from every active or dissipating horde.
+        let farEnough = true;
+        for (const h of hordes) {
+          if (hordeAliveCount(h) <= 0) continue;
+          if (Math.hypot(h.cx - gcx, h.cz - gcz) < HORDE_MIN_SPREAD_DIST) {
+            farEnough = false; break;
+          }
+        }
+        if (farEnough
+          && maxP >= HORDE_IGNITE_PRESSURE
+          && hordeIgniteCooldown <= 0
+          && (naturalHordesCount + naturalFormedThisTick) < HORDE_MAX_NATURAL) {
+          for (const pk of arr) pk.hordePressure = 0;
+          formHordeFromPacks(arr, { natural: true, debug: false });
+          hordeIgniteCooldown = HORDE_IGNITE_COOLDOWN;
+          naturalFormedThisTick++;
+        }
+      } else {
+        for (const pk of arr) pk.hordePressure = Math.max(0, (pk.hordePressure || 0) - HORDE_TICK * 0.7);
       }
     }
+  } else {
+    for (const pk of freePacks) pk.hordePressure = Math.max(0, (pk.hordePressure || 0) - HORDE_TICK);
   }
 }
 
 function updateHordeOrganization(dt) {
+  if (hordeIgniteCooldown > 0) hordeIgniteCooldown = Math.max(0, hordeIgniteCooldown - dt);
   hordeTickT -= dt;
   if (hordeTickT > 0) return;
   hordeTickT = HORDE_TICK;
@@ -4234,11 +6319,16 @@ function playZombieGroan(dist, minGap = 0.30) {
   sfx.groan(dist);
 }
 
-function updateStealthHUD() {
-  if (!soundFill || !interestFill) return;
+let stealthHudT = 0;
+function updateStealthHUD(dt = 0.1) {
+  if (TEST_MODE || !soundFill || !interestFill) return;
+  stealthHudT -= dt;
+  if (stealthHudT > 0) return;
+  stealthHudT = 0.10;
   const pct = Math.round(Math.max(0, Math.min(1, soundLevel)) * 100);
   let sTxt = 'QUIET';
-  if (moveSneak) sTxt = 'SNEAKING';
+  if (stance === 'prone') sTxt = 'PRONE';
+  else if (stance === 'crouch') sTxt = 'CROUCHING';
   else if (pct >= 75) sTxt = 'DEAFENING';
   else if (pct >= 45) sTxt = 'LOUD';
   else if (pct >= 18) sTxt = 'SOFT';
@@ -4315,22 +6405,44 @@ function setZombieState(z, state) {
 function updateSoloMind(z, dt) {
   z.senseTimer -= dt;
   if (z.senseTimer <= 0) {
-    z.senseTimer = 0.16 + rand() * 0.05;
-    const dx = player.pos.x - z.x, dz = player.pos.z - z.z;
-    const dist = Math.hypot(dx, dz);
-    const dy = player.pos.y - z.y;
-    const sameLevel = (player.pos.y < -0.9) === ((z.y || 0) < -0.9);
-    const vertical = dy < 7.5 && dy > -4 && sameLevel;
-    const visRange = z.state === 'idle' ? 15 : 24;
-    let canSee = vertical && dist < visRange && hasLOS(z.x, z.z, player.pos.x, player.pos.z);
-    if (!canSee && vertical && Math.abs(dy) < 2.8) {
-      const pSpeed = Math.hypot(player.vel.x, player.vel.z);
-      if ((pSpeed > 4.3 && dist < 10.5) || (pSpeed > 0.8 && dist < 6.2)) canSee = true;
-    }
+    z.senseTimer = 0.20 + rand() * 0.08;
+    const isAlert = z.state !== 'idle';
+    const visRange = isAlert ? 15.0 : 10.0;
+    const res = zombieCanSeePlayer(z, visRange, isAlert);
+    const canSee = (TEST_MODE && !testBaitActive) ? false : res.saw;
+    const dist = res.dist;
     z.sawPlayer = canSee;
     z.nearestDist = dist;
     z.nearestY = z.y || 0;
+    // Sheep-like commotion response for lone zombies: drift toward passing
+    // stampedes and get swept into chasing packs. Fatigued/migrating loners
+    // ignore calm sweeping hordes so they finish re-scattering, but active
+    // player hunts still rouse them immediately.
+    if (z.state === 'idle' && !canSee) {
+      const hit = findStrongestCommotion(z.x, z.y || 0, z.z, null, (z.recruitCooldown || 0) <= 0);
+      if (hit && hit.dist < hit.src.radius * 0.9) {
+        const { src, dist: cd, pull } = hit;
+        const lead = Math.min(6, Math.max(2, cd * 0.25));
+        const pt = clampToMap(src.x + src.dirX * lead, src.z + src.dirZ * lead, 1.0);
+        z.commotionX = pt.x; z.commotionZ = pt.z;
+        z.commotionY = src.y < -0.9 ? src.y : 0;
+        z.commotionT = 1.6;
+        z.commotionPull = Math.max(0.35, pull);
+        if (src.hunting) {
+          z.recruitCooldown = 0;
+          z.migrateT = 0; z.migrateX = NaN; z.migrateZ = NaN;
+          z.loiterT = 0;
+        }
+        if (src.hunting && cd < 11.5) {
+          z.lastSeenX = src.lastSeenX; z.lastSeenY = src.lastSeenY; z.lastSeenZ = src.lastSeenZ;
+          z.lastVelX = src.lastVelX; z.lastVelZ = src.lastVelZ;
+          z.alertT = Math.max(z.alertT, 4.5);
+          setZombieState(z, 'intrigued');
+        }
+      }
+    }
   }
+  if (z.commotionT > 0) z.commotionT = Math.max(0, z.commotionT - dt);
   if (z.state === 'idle') {
     if (z.alertT > 0 || z.sawPlayer) {
       z.lastSeenX = player.pos.x; z.lastSeenY = player.pos.y; z.lastSeenZ = player.pos.z;
@@ -4338,24 +6450,28 @@ function updateSoloMind(z, dt) {
     }
   } else if (z.state === 'intrigued') {
     if (z.sawPlayer) {
-      z.interest = Math.min(1, (z.interest || 0) + dt * 0.55);
+      z.interest = Math.min(1, (z.interest || 0) + dt * 0.36);
       z.lastSeenX = player.pos.x; z.lastSeenY = player.pos.y; z.lastSeenZ = player.pos.z;
-    } else if (z.alertT > 0) z.interest = Math.min(1, (z.interest || 0) + dt * 0.15);
-    else z.interest = Math.max(0, (z.interest || 0) - dt * 0.22);
-    if (z.stateT > 0.65 && z.sawPlayer && (z.nearestDist < 7 || (z.interest || 0) >= 0.65)) {
+    } else if (z.alertT > 0) z.interest = Math.min(1, (z.interest || 0) + dt * 0.08);
+    else z.interest = Math.max(0, (z.interest || 0) - dt * 0.30);
+    if (z.stateT > 0.85 && z.sawPlayer && (z.nearestDist < 5.0 || (z.interest || 0) >= 0.72)) {
       setZombieState(z, 'aggressive');
       z.searchT = 0;
-      if (z.nearestDist < 26) playZombieGroan(Math.max(4, z.nearestDist * 0.4), 0.35);
-    } else if (!z.sawPlayer && z.alertT <= 0 && z.stateT > 5.5) {
+      if (z.nearestDist < 22) playZombieGroan(Math.max(4, z.nearestDist * 0.4), 0.35);
+    } else if (!z.sawPlayer && z.alertT <= 0 && z.stateT > 3.2) {
       setZombieState(z, 'idle');
     }
   } else if (z.state === 'aggressive') {
     if (z.sawPlayer) {
       z.loseT = 0; z.interest = 1; z.searchT = 0;
       z.lastSeenX = player.pos.x; z.lastSeenY = player.pos.y; z.lastSeenZ = player.pos.z;
+      const vk = 1 - Math.exp(-5 * dt);
+      z.lastVelX += (player.vel.x - z.lastVelX) * vk;
+      z.lastVelZ += (player.vel.z - z.lastVelZ) * vk;
     } else {
       z.loseT = (z.loseT || 0) + dt;
-      const gone = z.nearestDist > ZOMBIE_GIVEUP_DIST
+      const underground = z.lastSeenY < -0.9;
+      const gone = (z.nearestDist > ZOMBIE_GIVEUP_DIST && !underground)
         || (player.pos.y - z.nearestY) > ZOMBIE_GIVEUP_HEIGHT;
       const limit = gone ? ZOMBIE_GIVEUP_TIME : ZOMBIE_SEARCH_TIME;
       if (z.loseT > limit) {
@@ -4364,12 +6480,14 @@ function updateSoloMind(z, dt) {
       } else {
         z.searchT = (z.searchT || 0) - dt;
         if (z.searchT <= 0) {
-          z.searchT = ZOMBIE_SEARCH_RETARGET * (0.7 + rand() * 0.6);
-          const a = rand() * Math.PI * 2;
-          const r = Math.sqrt(rand()) * ZOMBIE_SEARCH_RADIUS;
-          z.searchGoalX = THREE.MathUtils.clamp(z.lastSeenX + Math.cos(a) * r, bounds.minX + 0.5, bounds.maxX - 0.5);
-          z.searchGoalZ = THREE.MathUtils.clamp(z.lastSeenZ + Math.sin(a) * r, bounds.minZ + 0.5, bounds.maxZ - 0.5);
-          z.searchGoalY = z.lastSeenY;
+          const res = computeSearchGoal(
+            z.lastSeenX, z.lastSeenZ, z.lastSeenY,
+            z.lastVelX, z.lastVelZ,
+            z.lastSeenX - z.x, z.lastSeenZ - z.z,
+            z.loseT, z.searchAng, ZOMBIE_SEARCH_RADIUS, 0,
+          );
+          z.searchGoalX = res.x; z.searchGoalZ = res.z; z.searchGoalY = res.y;
+          z.searchAng = res.ang; z.searchT = res.retarget;
         }
       }
     }
@@ -4385,7 +6503,7 @@ function alertZombies(x, z, radius, opts = {}) {
   let any = false;
   const noiseY = Number.isFinite(opts.y) ? opts.y : player.pos.y;
   // Vertical falloff: tunnel vs surface sound is muted unless it is a loud event.
-  const hearV = Math.max(2.2, radius * 0.8);
+  const hearV = Math.max(1.8, radius * 0.65);
   for (const zb of zombies) {
     if (zb.dead) continue;
     const pk = zb.pack;
@@ -4394,32 +6512,34 @@ function alertZombies(x, z, radius, opts = {}) {
       if (!pk.horde && seenPacks.has(pk)) continue;
     }
     if (Math.abs((zb.y || 0) - noiseY) > hearV) continue;
-    if (Math.hypot(zb.x - x, zb.z - z) > radius) continue;
+    const dNoise = Math.hypot(zb.x - x, zb.z - z);
+    if (dNoise > radius) continue;
     any = true;
+    const dur = opts.duration ?? (pk && pk.horde ? 4.2 : 3.0);
     if (pk) {
       if (pk.horde) {
         seenHordes.add(pk.horde);
         for (const hp of pk.horde.packs) {
           for (const m of hp.zombies) if (!m.dead) {
             m.lastSeenX = x; m.lastSeenZ = z; m.lastSeenY = noiseY;
-            m.alertT = Math.max(m.alertT, opts.duration ?? 6.5);
+            m.alertT = Math.max(m.alertT, dur);
           }
         }
-        alertHorde(pk.horde, x, z, { ...opts, y: noiseY });
+        alertHorde(pk.horde, x, z, { ...opts, duration: dur, y: noiseY });
       } else {
         seenPacks.add(pk);
         for (const m of pk.zombies) if (!m.dead) {
           m.lastSeenX = x; m.lastSeenZ = z; m.lastSeenY = noiseY;
-          m.alertT = Math.max(m.alertT, opts.duration ?? 5.5);
+          m.alertT = Math.max(m.alertT, dur);
         }
-        alertPack(pk, x, z, { ...opts, y: noiseY });
+        alertPack(pk, x, z, { ...opts, duration: dur, y: noiseY });
       }
     } else {
       zb.lastSeenX = x; zb.lastSeenZ = z; zb.lastSeenY = noiseY;
-      zb.alertT = Math.max(zb.alertT, opts.duration ?? 5.5);
+      zb.alertT = Math.max(zb.alertT, dur);
       if (opts.aggressive) setZombieState(zb, 'aggressive');
       else if (zb.state === 'idle') setZombieState(zb, 'intrigued');
-      else if (zb.state === 'aggressive') { zb.loseT = 0; zb.searchT = 0; }
+      else if (zb.state === 'aggressive' && dNoise < radius * 0.75) { zb.loseT = Math.min(zb.loseT, 1.5); zb.searchT = 0; }
     }
   }
   return any;
@@ -4431,6 +6551,8 @@ function removeZombieSprites() {
   packs = [];
   hordes = [];
   hordeTickT = 0;
+  hordeIgniteCooldown = 0;
+  densityTimer = 0;
   soloFlow.flowReady = false; soloFlow.flowTimer = 0;
   soloFlow.flowGoalLayer = -1; soloFlow.flowGoalIx = -1; soloFlow.flowGoalIz = -1;
   soloFlow.flowDist = null; soloFlow.flowDirX = null; soloFlow.flowDirZ = null;
@@ -4459,10 +6581,11 @@ function getDirectorConfig() {
   const bd = Math.max(10, bounds.maxZ - bounds.minZ);
   const area = bw * bd;
   const scale = THREE.MathUtils.clamp((area - 3200) / 22000, 0, 1);
+  const fixedPop = world.defaultZombies > 0 ? world.defaultZombies : 0;
   return {
     scale,
-    ambientTarget: Math.round(18 + scale * 38),
-    maxAlive: Math.round(64 + scale * 96),
+    ambientTarget: fixedPop || Math.round(18 + scale * 38),
+    maxAlive: fixedPop ? fixedPop + 60 : Math.round(64 + scale * 96),
     initialPacks: Math.round(2 + scale * 2),
     initialLoners: Math.round(6 + scale * 12),
     hordePacksMin: HORDE_MIN_PACKS,
@@ -4506,7 +6629,7 @@ function findHiddenSpawnAnchor(minDist = 20, maxDist = 72) {
     const d = Math.hypot(dx, dz);
     if (d < minDist * 0.72) continue;
     const dot = (dx * f.x + dz * f.z) / (d || 1);
-    const occluded = !hasLOS(c.x, c.z, player.pos.x, player.pos.z);
+    const occluded = !hasLOS(c.x, c.z, player.pos.x, player.pos.z, 0, player.pos.y);
     let score = rand() * 8;
     if (occluded) score += 26;
     if (dot < 0.25) score += 16; // behind or to the flank of player view
@@ -4544,7 +6667,7 @@ function spawnPackAt(cx, cz, desiredCount, opts = {}) {
   return pk;
 }
 
-function spawnLonersAt(cx, cz, count) {
+function spawnLonersAt(cx, cz, count, opts = {}) {
   let made = 0, attempts = 0;
   while (made < count && attempts < count * 22 + 20) {
     attempts++;
@@ -4553,7 +6676,10 @@ function spawnLonersAt(cx, cz, count) {
     const pt = clampToMap(cx + Math.cos(a) * r, cz + Math.sin(a) * r, 1.0);
     if (!pointFree(pt.x, pt.z, ZOMBIE_COLLIDE_R + 0.05)) continue;
     if (!zombieSpotFree(pt.x, pt.z, ZOMBIE_SEP_DIST * 0.9)) continue;
-    createZombie(pt.x, pt.z, 100, null);
+    const zb = createZombie(pt.x, pt.z, 100, null);
+    if (opts.migrate) {
+      startZombieMigration(zb, { recruitCd: 24 + rand() * 18, minDist: 22, maxDist: 95, avoidPlayer: true });
+    }
     made++;
   }
   return made;
@@ -4602,6 +6728,16 @@ function initDirectorPopulation() {
   director.hordesTriggered = 0;
   director.lastHordeAt = -99;
 
+  if (world.defaultZombies > 0) {
+    // Full living town population (e.g. 1,000 zombies on market-town) with a calm
+    // 30 s window on the rooftop before the first organic storm gathers.
+    director.swellCooldown = 75 + rand() * 35;
+    populateTownZombies(world.defaultZombies, { avoidPlayerDist: 10, igniteCooldown: 30.0 });
+    respawnPickups();
+    updateHUD(true);
+    return;
+  }
+
   // Seed roaming packs around the town at spawn points away from player.
   const spots = (world.zombieSpawns && world.zombieSpawns.length)
     ? [...world.zombieSpawns].sort((a, b) =>
@@ -4643,10 +6779,11 @@ function updateDirector(dt) {
   director.herbRespawnT -= dt;
 
   // Measure live combat pressure & decay intensity when safe/quiet.
-  let alive = 0, closeAggro = 0, huntingHordes = 0;
+  let alive = 0, loners = 0, closeAggro = 0, huntingHordes = 0;
   for (const z of zombies) {
     if (z.dead) continue;
     alive++;
+    if (!z.pack) loners++;
     if (z.state === 'aggressive' && Math.hypot(z.x - player.pos.x, z.z - player.pos.z) < 18) closeAggro++;
   }
   for (const h of hordes) {
@@ -4668,36 +6805,44 @@ function updateDirector(dt) {
     // Noise pulls the next horde swell sooner; quiet stealth buys extra time.
     const tempo = 1.0 + soundLevel * 0.8 + (director.intensity < 0.15 ? 0.2 : 0);
     director.swellCooldown -= dt * tempo;
-    // Maintain ambient roaming packs & loners out of sight.
+    // Maintain ambient roaming packs & scattered singular obstacles out of sight.
     if (director.ambientT > 3.4 && alive < cfg.ambientTarget) {
       const anchor = findHiddenSpawnAnchor(cfg.minSpawnDist, cfg.maxSpawnDist);
-      if (alive + PACK_MIN <= cfg.ambientTarget && rand() < 0.62) {
+      const needLoners = loners < Math.round(cfg.ambientTarget * 0.45);
+      if (!needLoners && alive + PACK_MIN <= cfg.ambientTarget && rand() < 0.52) {
         spawnPackAt(anchor.x, anchor.z, 6 + Math.floor(rand() * 3));
       } else {
-        spawnLonersAt(anchor.x, anchor.z, 3);
+        spawnLonersAt(anchor.x, anchor.z, 3, { migrate: true });
       }
       updateHUD(true);
     }
-    if (director.swellCooldown <= 0 && alive < cfg.maxAlive && hordes.length < 2) {
+    if (director.swellCooldown <= 0 && alive < cfg.maxAlive && hordes.length < 1) {
       const h = spawnDirectorHorde();
       if (h) {
         director.phase = 'sustain';
         director.phaseT = 0;
       } else {
-        director.swellCooldown = 12;
+        director.swellCooldown = 18;
       }
     }
   } else if (director.phase === 'sustain') {
-    // Let the active horde swell sweep or hunt; move to breather once pressure peaks & eases.
+    // Let the active horde storm play out; move to breather once it blows over.
     const hordeDone = hordes.length === 0;
-    const quietLongEnough = huntingHordes === 0 && director.phaseT > 26;
-    const peakHit = director.intensity >= 0.82 && director.phaseT > 18;
+    const quietLongEnough = huntingHordes === 0 && director.phaseT > 48;
+    const peakHit = director.intensity >= 0.85 && director.phaseT > 28;
     if (hordeDone || quietLongEnough || peakHit) {
       director.phase = 'relax';
       director.phaseT = 0;
-      director.relaxDur = 18 + rand() * 12;
+      director.relaxDur = 36 + rand() * 24;
     }
   } else if (director.phase === 'relax') {
+    // During post-horde breather, gently trickle lone zombies from hidden alleys
+    // toward sparse sectors so the town gradually repopulates after the quiet wake.
+    if (director.ambientT > 3.4 && director.phaseT > 14 && alive < cfg.ambientTarget && loners < Math.round(cfg.ambientTarget * 0.4)) {
+      const anchor = findHiddenSpawnAnchor(cfg.minSpawnDist, cfg.maxSpawnDist);
+      spawnLonersAt(anchor.x, anchor.z, 2, { migrate: true });
+      updateHUD(true);
+    }
     if (director.herbRespawnT <= 0) {
       respawnPickups();
       director.herbRespawnT = 55;
@@ -4705,7 +6850,7 @@ function updateDirector(dt) {
     if (director.phaseT >= director.relaxDur && director.intensity < 0.45) {
       director.phase = 'build';
       director.phaseT = 0;
-      director.swellCooldown = 24 + rand() * 20;
+      director.swellCooldown = 65 + rand() * 40;
     }
   }
 }
@@ -4714,9 +6859,21 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
   z.hp -= amount * (0.9 + rand() * 0.3);
   z.flashT = 0.14;
   z.painT = 0.3;
+  z._lastHitX = dirX; z._lastHitZ = dirZ; z._lastHitKnock = knock;
   if (z.attackTimer > 0) { z.attackTimer = 0; z.attackHitDone = true; } // pain interrupts the lunge
   z.kvx += dirX * knock;
   z.kvz += dirZ * knock;
+  if (z._rig && !z.dead) {
+    const fx = Math.sin(z.face || 0), fz = Math.cos(z.face || 0);
+    const lx = Math.cos(z.face || 0), lz = -Math.sin(z.face || 0);
+    const hitFwd = dirX * fx + dirZ * fz;
+    const hitSide = dirX * lx + dirZ * lz;
+    const kickMul = knock > 5 ? 1.45 : 1.0;
+    z._rig.stumblePitch = THREE.MathUtils.clamp(hitFwd * 0.62 * kickMul, -0.72, 0.72);
+    z._rig.stumbleRoll = THREE.MathUtils.clamp(-hitSide * 0.56 * kickMul + (rand() - 0.5) * 0.28, -0.72, 0.72);
+    z._rig.stumbleT = 0.45 + (knock > 5 ? 0.26 : 0);
+    z._rig.squash = -0.18 * kickMul;
+  }
   if (!z.dead) {
     z.alertT = 8;
     z.lastSeenX = player.pos.x; z.lastSeenY = player.pos.y; z.lastSeenZ = player.pos.z;
@@ -4729,10 +6886,19 @@ function damageZombie(z, amount, dirX, dirZ, knock = 3.6) {
   burst(z.x, 0.9, z.z, 6, bloodCols, 1.2, 0.5, 7, 0.8);
   hitT = 0.14;
   const killed = z.hp <= 0 && !z.dead;
+  if (!killed && !z.dead && !z.isCrawler && !z.ladderRole && z.hp > 0 && z.hp <= z.maxHp * 0.36) {
+    if (z.hp <= z.maxHp * 0.24 || (knock > 5 && rand() < 0.75) || rand() < 0.55) {
+      z.isCrawler = true;
+    }
+  }
   hitmarker.style.color = killed ? '#ff5040' : '#ffffff';
   if (killed) {
     z.dead = true;
     z.deathT = 0;
+    if (z.ladderRole) {
+      z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
+    }
+    initZombieRagdoll(z, dirX, dirZ, knock);
     director.intensity = Math.min(1, director.intensity + 0.05);
     hp = Math.min(100, hp + 4); // adrenaline: every kill feeds the fantasy
     sfx.zombieDie();
@@ -4767,107 +6933,22 @@ function damagePlayer(amount, fromX, fromZ) {
   }
 }
 
-const _zv = new THREE.Vector3();
-const _cup = new THREE.Vector3();
-
-function updateZombieSprite(z, anim, frame, dt, realSpeed) {
-  // View direction relative to the camera: vector from zombie centre to camera.
-  const centerY = z.y + ZOMBIE_CENTER_H;
-  _zv.set(camera.position.x - z.x, camera.position.y - centerY, camera.position.z - z.z);
-  const horiz = Math.hypot(_zv.x, _zv.z);
-  const elev = Math.atan2(_zv.y, horiz) * 180 / Math.PI;
-  const prev = z.viewBand || 'low';
-  let band = prev;
-  if (TEST_MODE) {
-    // Top-down observation camera: always use the baked top-down sprites so
-    // zombies never pop/flash between side-view and overhead bands.
-    band = 'overhead';
-  } else {
-    if (prev === 'low') band = elev > 68 ? 'overhead' : (elev > 25 ? 'high' : 'low');
-    else if (prev === 'high') band = elev > 72 ? 'overhead' : (elev < 20 ? 'low' : 'high');
-    else band = elev < 60 ? (elev > 25 ? 'high' : 'low') : 'overhead';
-  }
-  z.viewBand = band;
-
-  // Side-view bands are camera-facing billboards oriented relative to the
-  // horizontal bearing toward the camera. Top-down sprites are baked straight
-  // down, so they must instead align with the camera's screen-down axis —
-  // otherwise their yaw (and visible pose) spins/flickers as they move.
-  let refX = 0, refZ = 1;
-  if (band === 'overhead' || horiz <= 0.14) {
-    _cup.set(0, 1, 0).applyQuaternion(camera.quaternion);
-    const ul = Math.hypot(_cup.x, _cup.z);
-    if (ul > 0.05) { refX = -_cup.x / ul; refZ = -_cup.z / ul; }
-    else if (horiz > 0.14) { refX = _zv.x / horiz; refZ = _zv.z / horiz; }
-  } else {
-    refX = _zv.x / horiz; refZ = _zv.z / horiz;
-  }
-  const rel = angleDiff(z.face, Math.atan2(refX, refZ));
-  let dir = Math.round(rel / (Math.PI / 4));
-  dir = ((dir % 8) + 8) % 8;
-  z.viewDir = dir;
-
-  const flash = z.flashT > 0;
-  // Only side-view sprites bob: for high/overhead bands the bob shifts depth
-  // against the downward camera and can swap overlapping-sprite order; keeping
-  // them level makes crowded overlaps depth-stable.
-  const bob = band !== 'low' ? 0
-    : (realSpeed > 0.2 ? Math.abs(Math.sin(z.animT * 2.1)) * 0.03 : Math.sin(elapsed * 1.5 + z.homeX) * 0.012);
-  if (useZombieBatches) {
-    z.renderKind = 'live';
-    z.renderAnim = anim; z.renderFrame = frame;
-    z.renderBand = band; z.renderDir = dir; z.renderFlash = flash;
-    z.renderY = z.y + (band === 'overhead' ? bob * 0.25 : bob);
-    z.renderScaleX = ZOMBIE_W; z.renderScaleY = ZOMBIE_H;
-    z.renderCenterY = zombieMats.meta.bandGroundCenter[band];
-    return;
-  }
-  const mat = zombieMats.material(anim, frame, band, dir, z.variant, flash);
-  const key = `${anim}:${frame}:${band}:${dir}:${flash ? 1 : 0}`;
-  if (z.matKey !== key) { z.sprite.material = mat; z.matKey = key; }
-  z.sprite.center.set(0.5, zombieMats.meta.bandGroundCenter[band]);
-  z.sprite.scale.set(ZOMBIE_W, ZOMBIE_H, 1);
-  z.sprite.position.set(z.x, z.y + (band === 'overhead' ? bob * 0.25 : bob), z.z);
+function updateZombieSprite(z) {
+  z.renderFlash = z.flashT > 0;
+  z.renderY = z.y || 0;
 }
 
 function updateZombie(z, dt, idx = -1) {
   if (z.dead) {
     if (z.ladderRole) {
-      const g = groundHeightAt(z.x, z.z, (z.y || 0) + 0.95);
-      if (Number.isFinite(g) && g < z.y) z.y = g;
       z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
     }
+    if (!z._ragdoll) initZombieRagdoll(z, z._lastHitX || 0, z._lastHitZ || 0, z._lastHitKnock || 2.5);
+    if (z._ragdoll.asleep) return;
     z.deathT += dt;
-    const p = Math.min(1, z.deathT / 0.5);
-    const slide = Math.exp(-4 * dt);
-    z.kvx *= slide; z.kvz *= slide;
-    const holder = { x: z.x, z: z.z };
-    collideMove(holder, ZOMBIE_CORPSE_R, z.kvx * dt, z.kvz * dt, z.y || 0, 0.35);
-    z.x = holder.x; z.z = holder.z;
+    stepZombieRagdoll(z, dt);
     z.renderFlash = false;
-    if (z.deathT < 0.5) {
-      z.renderKind = 'dying';
-      z.renderAnim = 'pain'; z.renderFrame = 0;
-      z.renderBand = z.viewBand || 'low'; z.renderDir = z.viewDir || 0;
-      z.renderScaleX = ZOMBIE_W * (1 + 0.22 * p);
-      z.renderScaleY = ZOMBIE_H * (1 - 0.6 * p);
-      z.renderCenterY = zombieMats.meta.bandGroundCenter[z.renderBand];
-      if (z.sprite) {
-        z.sprite.material = zombieMats.material('pain', 0, z.viewBand || 'low', z.viewDir || 0, z.variant, false);
-        z.sprite.center.set(0.5, zombieMats.meta.bandGroundCenter[z.viewBand || 'low']);
-        z.sprite.scale.set(ZOMBIE_W * (1 + 0.22 * p), ZOMBIE_H * (1 - 0.6 * p), 1);
-      }
-    } else {
-      z.renderKind = 'corpse';
-      z.renderScaleX = 1.5; z.renderScaleY = 0.78; z.renderCenterY = 0.04;
-      if (z.sprite) {
-        z.sprite.material = zombieMats.corpse(z.variant);
-        z.sprite.center.set(0.5, 0.04);
-        z.sprite.scale.set(1.5, 0.78, 1);
-      }
-    }
     z.renderY = z.y || 0;
-    if (z.sprite) z.sprite.position.set(z.x, z.renderY, z.z);
     return;
   }
 
@@ -4878,67 +6959,125 @@ function updateZombie(z, dt, idx = -1) {
     z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
   }
 
-  // --- ant-pyramid base stack: climb on each other against the wall ---
+  // --- rising 3D mound base stack: physically clamber up lower tiers, then brace ---
   if (z.ladderRole === 'base' && ly) {
     const slot = ly.baseSlots[z.ladderSlot];
     if (slot && slot.zombie === z) {
       z.flashT = Math.max(0, z.flashT - dt);
       z.painT = 0;
-      const k = 1 - Math.exp(-12 * dt);
-      z.x += (slot.x - z.x) * k;
-      z.z += (slot.z - z.z) * k;
-      z.y += (slot.y - z.y) * k;
-      z.vx = 0; z.vz = 0; z.kvx = 0; z.kvz = 0; z.steerX = 0; z.steerZ = 0;
+      const tanX = -ly.inwardZ, tanZ = ly.inwardX;
+      if (!slot.locked) {
+        z.ladderT += dt;
+        const dur = Math.max(0.6, z.ladderDur || 1.4);
+        const p = Math.min(1, z.ladderT / dur);
+        const sm = (u) => u * u * (3 - 2 * u);
+        if (slot.row === 0) {
+          const u = sm(p);
+          z.x = z.ladderSX + (slot.x - z.ladderSX) * u;
+          z.z = z.ladderSZ + (slot.z - z.ladderSZ) * u;
+          z.y = z.ladderSY + (slot.y - z.ladderSY) * u;
+        } else {
+          // Physically crawl up the sloped outer face of the existing mound.
+          const footOut = (ly.footOut || 1.5) + slot.row * 0.08;
+          const fx = ly.anchorX + tanX * (slot.lat * 0.85) - ly.inwardX * footOut;
+          const fz = ly.anchorZ + tanZ * (slot.lat * 0.85) - ly.inwardZ * footOut;
+          if (p < 0.24) {
+            const q = sm(p / 0.24);
+            z.x = z.ladderSX + (fx - z.ladderSX) * q;
+            z.z = z.ladderSZ + (fz - z.ladderSZ) * q;
+            z.y = z.ladderSY + (ly.baseY - z.ladderSY) * q;
+          } else {
+            const q = sm((p - 0.24) / 0.76);
+            const bow = Math.sin(q * Math.PI) * 0.42;
+            const sway = Math.sin(q * Math.PI * 3 + (z.ladderPhase || 0)) * 0.14;
+            z.x = fx + (slot.x - fx) * q - ly.inwardX * bow + tanX * sway;
+            z.z = fz + (slot.z - fz) * q - ly.inwardZ * bow + tanZ * sway;
+            z.y = ly.baseY + (slot.y - ly.baseY) * q;
+          }
+        }
+        if (p >= 1) {
+          slot.locked = true;
+          z.x = slot.x; z.y = slot.y; z.z = slot.z;
+          burst(slot.x, slot.y + 0.18, slot.z, 4, [0x9a8a72, 0x7d6c56], 1.1, 0.45, 3.5, 0.45);
+          if (slot.row > (ly.highestTier ?? -1)) {
+            ly.highestTier = slot.row;
+            const dP = Math.hypot(player.pos.x - ly.anchorX, player.pos.z - ly.anchorZ);
+            if (!DEMO && !TEST_MODE && dP < 42) {
+              sfx.moundRise(slot.row / Math.max(1, ly.layers - 1), dP);
+            }
+            burst(ly.anchorX, slot.y + 0.35, ly.anchorZ, 8, [0x9a8a72, 0x6f6250], 1.5, 0.65, 3.8, 0.7);
+          }
+        }
+      } else {
+        // Locked in the mound: living, out-of-phase writhing/straining upward.
+        const ph = z.ladderPhase || 0;
+        const sway = Math.sin(elapsed * 2.1 + ph) * 0.055;
+        const heave = Math.sin(elapsed * 1.65 + ph * 1.3) * 0.045;
+        const k = 1 - Math.exp(-8 * dt);
+        z.x += (slot.x + tanX * sway - z.x) * k;
+        z.z += (slot.z + tanZ * sway - z.z) * k;
+        z.y += (slot.y + heave - z.y) * k;
+      }
+      z.vx = 0; z.vz = 0; z.kvx = 0; z.kvz = 0; z.steerX = 0; z.steerZ = 0; z.curSpeed = 0;
       z.attackTimer = 0; z.attackHitDone = true;
-      z.face += angleDiff(slot.face, z.face) * Math.min(1, dt * 8);
-      z.animT += dt * 3.6;
-      updateZombieSprite(z, 'walk', Math.floor(z.animT) % 6, dt, 1.2);
+      z.face += angleDiff(slot.face, z.face) * Math.min(1, dt * 6);
+      z.animT += dt * (slot.locked ? 2.4 : 4.6);
+      updateZombieSprite(z, 'walk', Math.floor(z.animT) % 6, dt, slot.locked ? 0.7 : 1.5);
       return;
     }
-    releaseLadderRole(z, false);
+    releaseLadderRole(z, false, true);
   }
 
-  // --- ant-pyramid climber: crawl up the pile and over the roof edge ---
+  // --- rising mound climber: haul heavily up the sloped ramp of bodies and heave over eave ---
   if (z.ladderRole === 'climb' && ly) {
     z.flashT = Math.max(0, z.flashT - dt);
     z.painT = 0;
     z.ladderT += dt;
-    const dur = Math.max(0.4, z.ladderDur || 1.2);
+    const dur = Math.max(1.2, z.ladderDur || 3.2);
     const p = Math.min(1, z.ladderT / dur);
     const sm = (u) => u * u * (3 - 2 * u);
+    const tanX = -ly.inwardZ, tanZ = ly.inwardX;
+    const ph = z.ladderPhase || 0;
+    const toeOut = (ly.footOut || 1.5) + 0.35;
+    const toeX = ly.anchorX - ly.inwardX * toeOut + tanX * Math.sin(ph) * 0.45;
+    const toeZ = ly.anchorZ - ly.inwardZ * toeOut + tanZ * Math.sin(ph) * 0.45;
     let px, py, pz;
-    if (p < 0.2) {
-      const q = sm(p / 0.2);
-      px = z.ladderSX + (ly.anchorX - z.ladderSX) * q;
+    if (p < 0.16) {
+      const q = sm(p / 0.16);
+      px = z.ladderSX + (toeX - z.ladderSX) * q;
       py = z.ladderSY + (ly.baseY - z.ladderSY) * q;
-      pz = z.ladderSZ + (ly.anchorZ - z.ladderSZ) * q;
-    } else if (p < 0.74) {
-      const q = sm((p - 0.2) / 0.54);
-      const qa = Math.min(1, q * 2);
-      px = ly.anchorX + (ly.climbX - ly.anchorX) * qa;
-      pz = ly.anchorZ + (ly.climbZ - ly.anchorZ) * qa;
-      const topY = ly.landY + 0.28;
+      pz = z.ladderSZ + (toeZ - z.ladderSZ) * q;
+    } else if (p < 0.78) {
+      // Crawl up the angled outer surface of the 3D buttress toward the eave.
+      const q = sm((p - 0.16) / 0.62);
+      const sway = Math.sin(q * Math.PI * 4 + ph) * 0.16;
+      const bow = Math.sin(q * Math.PI) * 0.38;
+      px = toeX + (ly.climbX - toeX) * q - ly.inwardX * bow + tanX * sway;
+      pz = toeZ + (ly.climbZ - toeZ) * q - ly.inwardZ * bow + tanZ * sway;
+      const topY = ly.landY + 0.22;
       py = ly.baseY + (topY - ly.baseY) * q;
     } else {
-      const q = sm((p - 0.74) / 0.26);
+      // Heavy heave over the roof eave lip onto the roof surface.
+      const q = sm((p - 0.78) / 0.22);
       px = ly.climbX + (ly.landX - ly.climbX) * q;
       pz = ly.climbZ + (ly.landZ - ly.climbZ) * q;
-      py = (ly.landY + 0.28) - 0.28 * q;
+      py = (ly.landY + 0.22) - 0.22 * q;
     }
     z.x = px; z.y = py; z.z = pz;
-    z.vx = 0; z.vz = 0; z.kvx = 0; z.kvz = 0; z.steerX = 0; z.steerZ = 0;
+    z.vx = 0; z.vz = 0; z.kvx = 0; z.kvz = 0; z.steerX = 0; z.steerZ = 0; z.curSpeed = 0;
     z.attackTimer = 0; z.attackHitDone = true;
     const faceTarget = Math.atan2(ly.inwardX, ly.inwardZ);
-    z.face += angleDiff(faceTarget, z.face) * Math.min(1, dt * 10);
+    z.face += angleDiff(faceTarget, z.face) * Math.min(1, dt * 7);
     if (p < 1) {
       z.state = 'aggressive';
-      z.animT += dt * 6.5;
-      updateZombieSprite(z, 'walk', Math.floor(z.animT) % 6, dt, 2.2);
+      z.animT += dt * 4.2;
+      updateZombieSprite(z, 'walk', Math.floor(z.animT) % 6, dt, 1.4);
       return;
     }
     z.x = ly.landX; z.y = ly.landY; z.z = ly.landZ;
     z.ladderRole = null; z.ladderSlot = -1; z.ladderH = null; z.ladderT = 0;
-    z.climbCd = 1.2;
+    z.climbCd = 1.6;
+    burst(ly.landX, ly.landY + 0.1, ly.landZ, 5, [0x9a8a72, 0x7d6c56], 1.2, 0.45, 4, 0.5);
   }
 
   z.flashT = Math.max(0, z.flashT - dt);
@@ -4951,10 +7090,15 @@ function updateZombie(z, dt, idx = -1) {
     if (z.shedCooldown === 0) z.shedPackId = 0;
   }
   if (z.formCooldown > 0) z.formCooldown = Math.max(0, z.formCooldown - dt);
+  if (z.recruitCooldown > 0) z.recruitCooldown = Math.max(0, z.recruitCooldown - dt);
   z.stateT += dt;
   if (!pk) updateSoloMind(z, dt);
   const state = h ? 'aggressive' : (pk ? pk.state : z.state);
   if (z.state !== state) z.state = state;
+  if (state !== 'idle') {
+    z.recruitCooldown = 0;
+    z.migrateT = 0; z.migrateX = NaN; z.migrateZ = NaN;
+  }
 
   const dxP = player.pos.x - z.x, dzP = player.pos.z - z.z;
   const distP = Math.hypot(dxP, dzP);
@@ -4965,7 +7109,7 @@ function updateZombie(z, dt, idx = -1) {
     z.attackTimer = Math.max(0, z.attackTimer - dt);
     if (!z.attackHitDone && z.attackTimer <= 0.24) {
       z.attackHitDone = true;
-      if (distP < 1.85 && Math.abs(dyP) < 1.8 && hasLOS(z.x, z.z, player.pos.x, player.pos.z)) {
+      if (distP < 1.85 && Math.abs(dyP) < 1.8 && hasLOS(z.x, z.z, player.pos.x, player.pos.z, z.y || 0, player.pos.y)) {
         damagePlayer(11, z.x, z.z);
       }
     }
@@ -4984,17 +7128,29 @@ function updateZombie(z, dt, idx = -1) {
   if (state === 'idle' && z.painT <= 0) {
     z.lookT -= dt;
     if (z.lookT <= 0) {
-      z.lookT = 1.8 + rand() * 3.8;
-      z.lookTarget = z.face + (rand() - 0.5) * 2.8;
+      z.lookT = 2.6 + rand() * 5.2;
+      z.lookTarget = z.face + (rand() - 0.5) * 2.2;
     }
-    // Lone idle zombies meander individually. Pack members share the pack's
-    // roam goal so the pack moves as one individual with many parts.
+    // Lone idle zombies alternate between pausing as street obstacles and wandering.
     if (!pk) {
-      z.wanderT -= dt;
-      if (z.wanderT <= 0) {
-        z.wanderT = 1.8 + rand() * 3.0;
-        const a = rand() * Math.PI * 2;
-        z.wanderX = Math.cos(a); z.wanderZ = Math.sin(a);
+      if ((z.loiterT || 0) > 0) {
+        z.loiterT -= dt;
+        if (z.loiterT <= 0) {
+          z.wanderT = 3.5 + rand() * 5.0;
+          const a = z.face + (rand() - 0.5) * 2.4;
+          z.wanderX = Math.cos(a); z.wanderZ = Math.sin(a);
+        }
+      } else {
+        z.wanderT -= dt;
+        if (z.wanderT <= 0) {
+          if (rand() < 0.48) {
+            z.loiterT = 3.5 + rand() * 5.5;
+          } else {
+            z.wanderT = 3.5 + rand() * 5.0;
+            const a = rand() * Math.PI * 2;
+            z.wanderX = Math.cos(a); z.wanderZ = Math.sin(a);
+          }
+        }
       }
     }
   }
@@ -5015,9 +7171,16 @@ function updateZombie(z, dt, idx = -1) {
           tx = h.sawPlayer ? player.pos.x : h.lastSeenX;
           tz = h.sawPlayer ? player.pos.z : h.lastSeenZ;
           carrier = null;
+        } else if (!ladder.collapsing) {
+          // Ground members converge on the mound foot to brace or climb.
+          tx = ladder.footX ?? ladder.anchorX; tz = ladder.footZ ?? ladder.anchorZ;
+          carrier = ladder.flow;
         } else {
-          // Ground members converge on the ant-pyramid foot.
-          tx = ladder.anchorX; tz = ladder.anchorZ; carrier = ladder.flow;
+          // Mound is slumping after the player moved — ground horde shifts toward the hunt.
+          const li = laneIndexForPack(pk);
+          const g = getHordeLaneGoal(h, li);
+          tx = g.x; tz = g.z;
+          carrier = h.lanes[li];
         }
       } else {
         const li = laneIndexForPack(pk);
@@ -5054,34 +7217,90 @@ function updateZombie(z, dt, idx = -1) {
       const canReach = Math.abs(dyP) < 1.65 || !huntingNow;
       if (targetDist > 1.05) {
         desX = steer.x; desZ = steer.z;
-        // Sweeping hordes surge forward aggressively; hunting/searching push full speed.
-        const hordeBoost = h && h.mode === 'sweeping' ? 0.92 : 1.0;
+        // Sweeping hordes march steadily; active hunts push full sprint.
+        const hordeBoost = h && h.mode === 'sweeping' ? 0.84 : 1.0;
         speed = (canReach ? z.aggressiveSpeed : z.aggressiveSpeed * 0.55) * hordeBoost;
       }
     }
   } else if (state === 'idle') {
     if (pk) {
-      const tx = pk.roamGoalX, tz = pk.roamGoalZ;
-      flowTargetX = tx; flowTargetZ = tz;
-      const steer = steerTowardGoal(z, pk, tx, tz, true);
-      const pd = Math.hypot(steer.ptx - z.x, steer.ptz - z.z);
-      if (pd > 0.7) {
-        desX = steer.x; desZ = steer.z; speed = z.intriguedSpeed * 0.48;
+      if (pk.roamKind === 'rest') {
+        // Resting pack mills softly around its centroid instead of marching.
+        const rx = pk.cx + Math.cos(z.slotA) * (z.slotR + 0.5) - z.x;
+        const rz = pk.cz + Math.sin(z.slotA) * (z.slotR + 0.5) - z.z;
+        const rd = Math.hypot(rx, rz);
+        if (rd > 2.2) {
+          desX = rx / rd; desZ = rz / rd;
+          speed = z.intriguedSpeed * 0.28;
+        }
+      } else {
+        const tx = pk.roamGoalX, tz = pk.roamGoalZ;
+        flowTargetX = tx; flowTargetZ = tz;
+        const steer = steerTowardGoal(z, pk, tx, tz, true);
+        const pd = Math.hypot(steer.ptx - z.x, steer.ptz - z.z);
+        if (pd > 0.85) {
+          desX = steer.x; desZ = steer.z;
+          // Packs drawn to excited movement hurry like sheep joining a stampede;
+          // post-horde dispersing packs walk briskly out to empty districts;
+          // normal idle roaming is a steady zombie shamble.
+          const sheepMult = pk.roamKind === 'commotion'
+            ? (0.72 + 0.65 * (pk.commotionPull || 0.45))
+            : pk.roamKind === 'disperse' ? 0.66 : 0.50;
+          speed = z.intriguedSpeed * sheepMult;
+        }
       }
-    } else {
+    } else if (z.commotionT > 0 && Number.isFinite(z.commotionX)) {
+      const tx = z.commotionX, tz = z.commotionZ;
+      flowTargetX = tx; flowTargetZ = tz;
+      const carrier = getSoloTargetFlow(z, tx, tz, z.commotionY ?? 0);
+      const steer = steerTowardGoal(z, carrier, tx, tz, false);
+      desX = steer.x; desZ = steer.z;
+      speed = z.intriguedSpeed * (0.66 + 0.58 * (z.commotionPull || 0.4));
+    } else if ((z.migrateT || 0) > 0 && Number.isFinite(z.migrateX)) {
+      // Weary dispersed loner shambling back into an empty/quiet sector (zero
+      // Dijkstra cost: direct heading + soft weave + wall-slide detour).
+      z.migrateT -= dt;
+      const mdx = z.migrateX - z.x, mdz = z.migrateZ - z.z;
+      const md = Math.hypot(mdx, mdz);
+      if (md < 5.5 || z.migrateT <= 0) {
+        z.migrateT = 0; z.migrateX = NaN; z.migrateZ = NaN;
+        z.loiterT = 6.0 + rand() * 7.0;
+      } else {
+        let dirX = mdx / md, dirZ = mdz / md;
+        if ((z.migrateDetourT || 0) > 0) {
+          z.migrateDetourT = Math.max(0, z.migrateDetourT - dt);
+          const sgn = z.migrateDetourSign || 1;
+          const tx = -dirZ * sgn, tz = dirX * sgn;
+          dirX = dirX * 0.25 + tx * 0.97;
+          dirZ = dirZ * 0.25 + tz * 0.97;
+        } else {
+          const wv = Math.sin(elapsed * 0.55 + (z.weavePhase || 0)) * 0.24;
+          const c = Math.cos(wv), s = Math.sin(wv);
+          const rx = dirX * c - dirZ * s, rz = dirX * s + dirZ * c;
+          dirX = rx; dirZ = rz;
+        }
+        desX = dirX; desZ = dirZ;
+        speed = z.intriguedSpeed * 0.68;
+      }
+    } else if (!((z.loiterT || 0) > 0)) {
       desX = z.wanderX; desZ = z.wanderZ;
-      speed = z.intriguedSpeed * 0.42;
+      speed = z.intriguedSpeed * 0.46;
     }
   }
 
-  // Per-zombie steering smoothing: desired headings ease toward changes from
-  // flow-field refreshes or target switches instead of snapping every frame.
+  // Crawlers move at a relentless low drag speed.
+  if (z.isCrawler) speed *= 0.52;
+
+  // Per-zombie steering & speed inertia: desired headings and speeds ease into
+  // state changes, flow refreshes, and target switches instead of snapping.
+  const spdRate = speed > z.curSpeed ? (z.accelRate || 2.1) : 2.7;
+  z.curSpeed += (speed - z.curSpeed) * (1 - Math.exp(-spdRate * dt));
   if (desX !== 0 || desZ !== 0) {
     const prevLen = Math.hypot(z.steerX, z.steerZ);
     if (prevLen < 0.05) {
       z.steerX = desX; z.steerZ = desZ;
     } else {
-      const sk = 1 - Math.exp(-(pk ? (z.steerRate || 6) * 0.7 : (z.steerRate || 6)) * dt);
+      const sk = 1 - Math.exp(-(pk ? (z.steerRate || 3.2) * 0.78 : (z.steerRate || 3.2)) * dt);
       z.steerX += (desX - z.steerX) * sk;
       z.steerZ += (desZ - z.steerZ) * sk;
       const sl = Math.hypot(z.steerX, z.steerZ);
@@ -5089,12 +7308,18 @@ function updateZombie(z, dt, idx = -1) {
     }
     desX = z.steerX; desZ = z.steerZ;
   } else {
-    const dec = Math.exp(-6 * dt);
+    const dec = Math.exp(-3.5 * dt);
     z.steerX *= dec; z.steerZ *= dec;
   }
 
-  // --- local separation from nearby zombies (spatial hash, O(N)) ---
-  let sepX = 0, sepZ = 0;
+  // --- viscous crowd shoulder-bumping & soft flow (spatial hash, O(N)) ---
+  // Instead of spring-bouncing like pinballs from 1.6 m away, zombies pack
+  // shoulder-to-shoulder (0.88 m), resolve direct overlap with overdamped
+  // positional jostling + inelastic velocity damping, and use gentle lateral
+  // drift in the 0.88..1.24 m zone so crowds flow thickly around each other.
+  let softX = 0, softZ = 0;
+  let bumpX = 0, bumpZ = 0;
+  let dampVx = 0, dampVz = 0;
   if (idx >= 0 && sepHead && sepNext) {
     let cx = Math.floor((z.x - bounds.minX) / ZOMBIE_SEP_CELL);
     let cz = Math.floor((z.z - bounds.minZ) / ZOMBIE_SEP_CELL);
@@ -5111,55 +7336,105 @@ function updateZombie(z, dt, idx = -1) {
           if (j === idx) continue;
           const o = zombies[j];
           if (!o || o.dead || o.ladderRole) continue;
-          if (Math.abs((o.y || 0) - (z.y || 0)) > 1.7) continue; // roof vs ground / stacked levels
+          if (Math.abs((o.y || 0) - (z.y || 0)) > 1.5) continue;
           const ox = z.x - o.x, oz = z.z - o.z;
           const od2 = ox * ox + oz * oz;
-          if (od2 > 0.0001 && od2 < sepR2) {
-            const od = Math.sqrt(od2);
-            const push = (ZOMBIE_SEP_DIST - od) / od;
-            sepX += ox * push; sepZ += oz * push;
+          if (od2 <= 0.0001 || od2 >= sepR2) continue;
+          const od = Math.sqrt(od2);
+          const nx = ox / od, nz = oz / od;
+          if (od < ZOMBIE_SHOULDER_DIST) {
+            // Physical shoulder contact: overdamped positional nudge + inelastic rub.
+            const pen = ZOMBIE_SHOULDER_DIST - od;
+            bumpX += nx * pen * 0.42;
+            bumpZ += nz * pen * 0.42;
+            const relVn = (z.vx - (o.vx || 0)) * nx + (z.vz - (o.vz || 0)) * nz;
+            if (relVn < 0) {
+              // Absorb head-on collision energy & add a tiny tangential shoulder slide.
+              dampVx -= nx * relVn * 0.38;
+              dampVz -= nz * relVn * 0.38;
+              const sideSign = ((idx + j) & 1) ? 1 : -1;
+              softX += -nz * sideSign * 0.14;
+              softZ += nx * sideSign * 0.14;
+            }
+          } else {
+            // Soft outer crowd pressure (0.88..1.24 m)
+            const t = (ZOMBIE_SEP_DIST - od) / (ZOMBIE_SEP_DIST - ZOMBIE_SHOULDER_DIST);
+            softX += nx * t * 0.55;
+            softZ += nz * t * 0.55;
           }
         }
       }
     }
   }
-  // Clamp the summed push so deep overlaps in a dense ring spread smoothly
-  // instead of launching zombies across the square.
-  const sepLen = Math.hypot(sepX, sepZ);
-  if (sepLen > ZOMBIE_SEP_MAX) {
-    sepX *= ZOMBIE_SEP_MAX / sepLen;
-    sepZ *= ZOMBIE_SEP_MAX / sepLen;
+  const softLen = Math.hypot(softX, softZ);
+  if (softLen > ZOMBIE_SEP_MAX) {
+    softX *= ZOMBIE_SEP_MAX / softLen;
+    softZ *= ZOMBIE_SEP_MAX / softLen;
+  }
+  const maxBump = 2.2 * dt;
+  const bumpLen = Math.hypot(bumpX, bumpZ);
+  if (bumpLen > maxBump && bumpLen > 1e-6) {
+    bumpX *= maxBump / bumpLen;
+    bumpZ *= maxBump / bumpLen;
   }
 
-  const wishX = desX * speed + sepX * ZOMBIE_SEP_FORCE;
-  const wishZ = desZ * speed + sepZ * ZOMBIE_SEP_FORCE;
-  const blend = 1 - Math.exp(-(z.steerRate || 6) * dt);
-  z.vx += (wishX - z.vx) * blend;
-  z.vz += (wishZ - z.vz) * blend;
+  const wishX = desX * z.curSpeed + softX * ZOMBIE_SEP_FORCE;
+  const wishZ = desZ * z.curSpeed + softZ * ZOMBIE_SEP_FORCE;
+  const blend = 1 - Math.exp(-(z.steerRate || 3.0) * 1.05 * dt);
+  z.vx += (wishX - z.vx) * blend + dampVx;
+  z.vz += (wishZ - z.vz) * blend + dampVz;
 
   const kk = Math.exp(-5 * dt);
   z.kvx *= kk; z.kvz *= kk;
   const preX = z.x, preZ = z.z;
+  const moveX = (z.vx + z.kvx) * dt + bumpX;
+  const moveZ = (z.vz + z.kvz) * dt + bumpZ;
   const holder = { x: z.x, z: z.z };
-  collideMove(holder, ZOMBIE_COLLIDE_R, (z.vx + z.kvx) * dt, 0, z.y || 0, ZOMBIE_CLIMB_STEP);
-  collideMove(holder, ZOMBIE_COLLIDE_R, 0, (z.vz + z.kvz) * dt, z.y || 0, ZOMBIE_CLIMB_STEP);
+  collideMove(holder, ZOMBIE_COLLIDE_R, moveX, 0, z.y || 0, ZOMBIE_CLIMB_STEP);
+  collideMove(holder, ZOMBIE_COLLIDE_R, 0, moveZ, z.y || 0, ZOMBIE_CLIMB_STEP);
+  // Cancel velocity into walls so crowds slide smoothly along building faces
+  // instead of hammering and bouncing off corners.
+  const pushX = holder.x - (preX + moveX);
+  const pushZ = holder.z - (preZ + moveZ);
+  const pushLen = Math.hypot(pushX, pushZ);
+  if (pushLen > 1e-4) {
+    const wnx = pushX / pushLen, wnz = pushZ / pushLen;
+    const vn = z.vx * wnx + z.vz * wnz;
+    if (vn < 0) { z.vx -= wnx * vn; z.vz -= wnz * vn; }
+  }
   z.x = holder.x; z.z = holder.z;
   if (state === 'idle' && speed > 0.05 && !pk) {
     const moved = Math.hypot(z.x - preX, z.z - preZ);
-    if (moved < speed * dt * 0.35) z.wanderT = 0; // lone wall/bounds: turn next frame
+    if (moved < speed * dt * 0.35) {
+      if ((z.migrateT || 0) > 0 && Number.isFinite(z.migrateX)) {
+        if ((z.migrateDetourT || 0) <= 0) {
+          z.migrateDetourSign = rand() < 0.5 ? 1 : -1;
+          z.migrateDetourT = 2.2 + rand() * 1.4;
+        } else {
+          // Still blocked while detouring: pick a fresh sparse sector or flip side.
+          z.migrateDetourSign = -(z.migrateDetourSign || 1);
+          z.migrateDetourT = 2.0;
+        }
+      } else {
+        z.wanderT = 0; // lone wall/bounds: turn next frame
+      }
+    }
   }
 
-  // follow terrain / floor height (works on sculpted heightfields). Rising
-  // onto a low prop is smoothed into a short climb/vault rather than a snap.
-  const gy = groundHeightAt(z.x, z.z, (z.y ?? 0) + 0.95);
+  // Smooth ground height following (no sudden vertical snapping onto barrels/walls!).
+  const gy = groundHeightAt(z.x, z.z, (z.y ?? 0) + 0.12);
   if (Number.isFinite(gy)) {
     const dy = gy - z.y;
-    if (dy > 0.04 && dy <= ZOMBIE_CLIMB_STEP + 0.4) {
-      z.y += Math.min(dy, 2.8 * dt);
-    } else if (Math.abs(dy) < 1.3) {
+    if (dy > 0.005 && dy <= ZOMBIE_CLIMB_STEP + 0.18) {
+      z.y += Math.min(dy, 2.2 * dt);
+      z.fallVy = 0;
+    } else if (dy < -0.04) {
+      z.fallVy = Math.max(-18, (z.fallVy || 0) - 18 * dt);
+      z.y = Math.max(gy, z.y + z.fallVy * dt);
+      if (z.y <= gy + 0.01) { z.y = gy; z.fallVy = 0; }
+    } else if (Math.abs(dy) <= 0.05) {
       z.y = gy;
-    } else if (dy < 0) {
-      z.y += dy * Math.min(1, dt * 5);
+      z.fallVy = 0;
     }
   }
 
@@ -5171,7 +7446,7 @@ function updateZombie(z, dt, idx = -1) {
   else if (state === 'aggressive') turnTarget = Math.atan2(dxP, dzP);
   else if (state === 'intrigued') turnTarget = Math.atan2(flowTargetX - z.x, flowTargetZ - z.z);
   if (turnTarget !== null && Number.isFinite(turnTarget)) {
-    z.face += angleDiff(turnTarget, z.face) * Math.min(1, dt * (moving ? 7 : 2.2));
+    z.face += angleDiff(turnTarget, z.face) * Math.min(1, dt * (moving ? 4.8 : 2.0));
   }
 
   const realSpeed = Math.hypot(z.vx, z.vz) + Math.hypot(z.kvx, z.kvz) * 0.25;
@@ -5213,7 +7488,7 @@ function tryPunch() {
   punchCooldown = 0.3;
   punchHitDone = false;
   sfx.swing();
-  emitNoise(7, { aggressive: false, duration: 3.5 });
+  emitNoise(5.0, { aggressive: false, duration: 2.5 });
 }
 
 function tryKick() {
@@ -5225,7 +7500,7 @@ function tryKick() {
   punchCooldown = 0.55;
   punchHitDone = false;
   sfx.swing();
-  emitNoise(9, { aggressive: false, duration: 4 });
+  emitNoise(6.5, { aggressive: false, duration: 3.0 });
 }
 
 function resolvePunchHit() {
@@ -5239,7 +7514,7 @@ function resolvePunchHit() {
     if (d > range || d < 0.05) continue;
     const dot = (dx / d) * f.x + (dz / d) * f.z;
     if (dot < 0.72) continue;
-    if (!hasLOS(player.pos.x, player.pos.z, z.x, z.z)) continue;
+    if (!hasLOS(player.pos.x, player.pos.z, z.x, z.z, player.pos.y, z.y || 0)) continue;
     const score = dot * 2 - d * 0.4;
     if (score > bestScore) { bestScore = score; bestZ = z; }
   }
@@ -5436,14 +7711,17 @@ function updatePlayer(dt) {
     updatePickups(dt);
     return 0.15;
   }
-  const sneakNow = !DEMO && mode === 'playing' && (keys.has('KeyC') || touchSneak);
-  moveSneak = sneakNow;
+  if (DEMO || mode !== 'playing') {
+    if (stance !== 'stand') setStance('stand', true);
+  }
+  moveSneak = !DEMO && mode === 'playing' && stance !== 'stand';
   moveSprint = false;
   if (DEMO) {
-    player.yaw = Math.sin(elapsed * 0.32) * 0.5;
-    player.pitch = Math.sin(elapsed * 0.5) * 0.035 - 0.02;
+    player.yaw = (world.playerSpawn.yaw || 0) + Math.sin(elapsed * 0.32) * 0.5;
+    player.pitch = Math.sin(elapsed * 0.5) * 0.035 - 0.06;
     player.vel.set(0, 0, 0);
-    player.pos.set(world.playerSpawn.x, 0, world.playerSpawn.z);
+    const sy = groundHeightAt(world.playerSpawn.x, world.playerSpawn.z, 1000);
+    player.pos.set(world.playerSpawn.x, Number.isFinite(sy) ? sy : 0, world.playerSpawn.z);
     bobBlend += (0.12 - bobBlend) * Math.min(1, dt * 3);
     bobPhase += dt * 1.2;
     // the demo throws hands on its own
@@ -5453,14 +7731,19 @@ function updatePlayer(dt) {
     }
     if (near) tryPunch();
   } else if (ropeWalk) {
+    if (stance !== 'stand') setStance('stand', true);
     updateRopeWalk(dt);
   } else if (ropeHang) {
+    if (stance !== 'stand') setStance('stand', true);
     updateRopeHang(dt);
   } else if (flagSwing) {
+    if (stance !== 'stand') setStance('stand', true);
     updateFlagSwing(dt);
   } else if (hang) {
+    if (stance !== 'stand') setStance('stand', true);
     updateHang(dt);
   } else if (climb) {
+    if (stance !== 'stand') setStance('stand', true);
     jumpBufT = Math.max(0, jumpBufT - dt);
     climb.t += dt / climb.dur;
     const t = Math.min(1, climb.t);
@@ -5486,15 +7769,23 @@ function updatePlayer(dt) {
     parkour.wishX = wx; parkour.wishZ = wz;
 
     // Tightrope walking begins only on foot at an origin/end point.
-    if (onGround && jumpBufT <= 0 && tryEnterTightrope()) return;
+    if (onGround && jumpBufT <= 0 && stance === 'stand' && tryEnterTightrope()) return;
 
-    const sprint = !moveSneak && (keys.has('ShiftLeft') || keys.has('ShiftRight') || (touchUI && touch.mag > 0.92));
+    // Shift while crouched pops you up to stand-sprint if headroom allows;
+    // while prone, Shift stays prone so you don't accidentally blow cover.
+    const wantSprint = keys.has('ShiftLeft') || keys.has('ShiftRight') || (touchUI && touch.mag > 0.92);
+    if (wantSprint && wl > 0.1 && stance === 'crouch' && onGround && canEnterStance('stand')) {
+      setStance('stand');
+    }
+    const spec = STANCE_SPECS[stance] || STANCE_SPECS.stand;
+    moveSneak = stance !== 'stand';
+    const sprint = stance === 'stand' && wantSprint;
     moveSprint = sprint;
-    const maxSpeed = moveSneak ? SNEAK_SPEED : (sprint ? 5.8 : 3.7);
+    const maxSpeed = sprint ? 5.8 : spec.speed;
 
     // grapple pull + reel-in
     if (grapple.active) {
-      _body.set(player.pos.x, player.pos.y + 1.3, player.pos.z);
+      _body.set(player.pos.x, player.pos.y + Math.min(1.3, spec.height * 0.8), player.pos.z);
       _to.copy(grapple.anchor).sub(_body);
       const d = _to.length() || 1;
       _to.divideScalar(d);
@@ -5513,15 +7804,23 @@ function updatePlayer(dt) {
     player.vel.x += (wx * maxSpeed - player.vel.x) * blend;
     player.vel.z += (wz * maxSpeed - player.vel.z) * blend;
 
-    // buffered jump: wall-jump beats ledge-climb beats plain jump
+    // buffered jump: from prone, Space rises out of prone; from crouch, Space
+    // pops up to stand & jumps (if clear); otherwise wall-jump / jump / grab.
     if (jumpBufT > 0) {
-      if (wallRun.active) { doWallJump(); jumpBufT = 0; climbArmed = true; }
+      if (stance === 'prone' && onGround) {
+        jumpBufT = 0;
+        if (!setStance('crouch')) setStance('prone');
+      } else if (wallRun.active) { doWallJump(); jumpBufT = 0; climbArmed = true; }
       else if (onGround || coyoteT > 0) {
-        player.vel.y = JUMP_VEL;
-        onGround = false; coyoteT = 0; jumpBufT = 0;
-        climbArmed = true;
-        sfx.jump();
-        burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 4, [0x9a8a72], 0.8, 0.35, 3, 0.5);
+        if (stance === 'crouch' && !setStance('stand')) {
+          jumpBufT = 0; // blocked by low ceiling overhead
+        } else {
+          player.vel.y = JUMP_VEL;
+          onGround = false; coyoteT = 0; jumpBufT = 0;
+          climbArmed = true;
+          sfx.jump();
+          burst(player.pos.x, player.pos.y + 0.05, player.pos.z, 4, [0x9a8a72], 0.8, 0.35, 3, 0.5);
+        }
       } else {
         climbArmed = true; // Space pressed mid-air also commits to a grab attempt
       }
@@ -5538,16 +7837,18 @@ function updatePlayer(dt) {
       if (wallRun.active && player.vel.y < -1.4) player.vel.y = -1.4;
     }
 
-    // integrate: horizontal (vertical-aware collision), vertical, grapple constraint
-    collideMove3(player.pos, 0.34, player.vel.x * dt, 0);
-    collideMove3(player.pos, 0.34, 0, player.vel.z * dt);
+    // integrate: horizontal (stance-sized collision box), vertical, grapple constraint
+    const curR = playerRadius();
+    const curH = playerHeight();
+    collideMove3(player.pos, curR, player.vel.x * dt, 0, curH);
+    collideMove3(player.pos, curR, 0, player.vel.z * dt, curH);
     const prevY = player.pos.y;
     player.pos.y += player.vel.y * dt;
     if (grapple.active) applyGrappleConstraint();
     if (player.vel.y > 0) {
       const ceil = ceilingHeightAt(player.pos.x, player.pos.z, prevY);
-      if (Number.isFinite(ceil) && player.pos.y + 1.62 > ceil) {
-        player.pos.y = Math.max(prevY, ceil - 1.62);
+      if (Number.isFinite(ceil) && player.pos.y + curH > ceil) {
+        player.pos.y = Math.max(prevY, ceil - curH);
         player.vel.y = 0;
       }
     }
@@ -5575,8 +7876,8 @@ function updatePlayer(dt) {
       // a surface multiplier, but hard falls always deal at least 1 damage.
       const impact = wasGround ? 0 : -player.vel.y;
       if (!wasGround && impact > 6) {
-        const landNoise = (5 + impact * 0.45) * (moveSneak ? 0.45 : 1);
-        emitNoise(landNoise, { aggressive: false, duration: 4 });
+        const landNoise = (3.2 + impact * 0.32) * (moveSneak ? 0.35 : 1);
+        emitNoise(landNoise, { aggressive: false, duration: 2.5 });
       }
       const softness = surfaceSoftnessAt(player.pos.x, player.pos.z, gY);
       if (!wasGround) landDip = Math.min(0.17, 0.025 + Math.max(0, impact) * 0.007);
@@ -5612,39 +7913,43 @@ function updatePlayer(dt) {
     if (lastHurtT > 4 && hp > 0 && hp < 100) { hp = Math.min(100, hp + 3 * dt); updateHUD(); }
   }
 
+  const curSpec = STANCE_SPECS[stance] || STANCE_SPECS.stand;
   const speed = Math.hypot(player.vel.x, player.vel.z);
   const speedFactor = Math.min(1, speed / 4.3);
   bobBlend += ((speed > 0.4 && (onGround || DEMO) ? 1 : 0) - bobBlend) * Math.min(1, dt * 6);
   if (!DEMO && onGround) {
     const prevSin = Math.sin(bobPhase * 2);
-    bobPhase += speed * dt * 1.55;
+    bobPhase += speed * dt * (stance === 'prone' ? 1.05 : 1.55);
     const curSin = Math.sin(bobPhase * 2);
-    if (prevSin > 0 && curSin <= 0 && speed > 1) {
+    if (prevSin > 0 && curSin <= 0 && speed > (stance === 'prone' ? 0.5 : 1.0)) {
       stepAlt = !stepAlt;
       const th = world.terrainHeightAt ? world.terrainHeightAt(player.pos.x, player.pos.z) : 0;
       const onTerrain = th !== null && Math.abs(player.pos.y - th) < 0.14;
-      sfx.footstep(stepAlt, onTerrain ? 'grass' : (player.pos.y > 0.35 ? 'wood' : 'stone'));
-      const stepNoise = moveSneak ? 0.7 : (moveSprint ? 6.8 : 3.2);
-      emitNoise(stepNoise, { aggressive: false, duration: moveSneak ? 1.2 : 1.8 });
+      if (stance !== 'prone') sfx.footstep(stepAlt, onTerrain ? 'grass' : (player.pos.y > 0.35 ? 'wood' : 'stone'));
+      const stepNoise = moveSprint ? 4.4 : curSpec.stepNoise;
+      emitNoise(stepNoise, { aggressive: false, duration: moveSneak ? 0.6 : 1.2 });
     }
   }
 
   shakeAmt *= Math.exp(-5.5 * dt);
   landDip *= Math.exp(-6.5 * dt);
   soundPulse *= Math.exp(-3.5 * dt);
-  crouchBlend += ((moveSneak ? 1 : 0) - crouchBlend) * Math.min(1, dt * 10);
-  // Sound meter: slow baseline tied to ground speed/sprint/sneak + event pulses.
-  const movingGround = onGround && speed > 0.35;
+  const targetCrouch = stance === 'prone' ? 1 : (stance === 'crouch' ? 0.55 : 0);
+  crouchBlend += (targetCrouch - crouchBlend) * Math.min(1, dt * 10);
+  currentEyeY += (curSpec.eyeY - currentEyeY) * Math.min(1, dt * 11);
+  // Sound meter: slow baseline tied to ground speed/sprint/stance + event pulses.
+  const movingGround = onGround && speed > 0.30;
   let contNoise = 0;
   if (movingGround) {
-    if (moveSneak) contNoise = 0.065 + Math.min(0.08, speed * 0.03);
-    else contNoise = (moveSprint ? 0.32 : 0.12) + Math.min(0.42, speed * (moveSprint ? 0.065 : 0.05));
+    if (moveSprint) contNoise = 0.32 + Math.min(0.42, speed * 0.065);
+    else contNoise = curSpec.contBase + Math.min(0.35, speed * curSpec.contScale);
   }
   const targetNoise = Math.min(1, Math.max(contNoise, soundPulse));
   soundLevel += (targetNoise - soundLevel) * Math.min(1, dt * (targetNoise > soundLevel ? 12 : 5));
   const shX = (rand() - 0.5) * shakeAmt * 0.03;
   const shY = (rand() - 0.5) * shakeAmt * 0.045;
-  const bobY = Math.sin(bobPhase * 2) * 0.045 * bobBlend + Math.sin(elapsed * 1.3) * 0.004;
+  const bobAmp = stance === 'prone' ? 0.016 : (stance === 'crouch' ? 0.028 : 0.045);
+  const bobY = Math.sin(bobPhase * 2) * bobAmp * bobBlend + Math.sin(elapsed * 1.3) * 0.004;
   // strafe lean + wall-run tilt
   const r2 = { x: Math.cos(player.yaw), z: -Math.sin(player.yaw) };
   const strafeVel = player.vel.x * r2.x + player.vel.z * r2.z;
@@ -5655,8 +7960,7 @@ function updatePlayer(dt) {
   if (thirdPerson) {
     updateThirdPersonCamera(dt);
   } else {
-    const eyeH = 1.62 - 0.48 * crouchBlend;
-    camera.position.set(player.pos.x, player.pos.y + eyeH + bobY + shY - landDip, player.pos.z);
+    camera.position.set(player.pos.x, player.pos.y + currentEyeY + bobY + shY - landDip, player.pos.z);
     camera.rotation.set(player.pitch + shX * 0.4 + climbDip, player.yaw, roll);
   }
 
@@ -5724,8 +8028,12 @@ function updateHUD(force = false) {
   }
 }
 
-function drawMinimap() {
+let minimapT = 0;
+function drawMinimap(dt = 0.1) {
   if (!minimapOn) return;
+  minimapT -= dt;
+  if (minimapT > 0) return;
+  minimapT = 0.083;
   const w = minimapCanvas.width, h = minimapCanvas.height;
   const b = world.bounds;
   const bw = b.maxX - b.minX, bd = b.maxZ - b.minZ;
@@ -5739,9 +8047,30 @@ function drawMinimap() {
   mctx.fillRect(0, 0, w, h);
   mctx.fillStyle = '#241d18';
   mctx.fillRect(mx(b.minX), mz(b.minZ), bw * s, bd * s);
+  if (world.water && world.rawTerrainHeightAt) {
+    mctx.fillStyle = '#1f4455';
+    const step = Math.max(2, Math.ceil(Math.max(bw, bd) / 68));
+    for (let wz = b.minZ; wz < b.maxZ; wz += step) {
+      for (let wx = b.minX; wx < b.maxX; wx += step) {
+        if (world.rawTerrainHeightAt(wx + step * 0.5, wz + step * 0.5) < world.water.y) {
+          mctx.fillRect(mx(wx), mz(wz), Math.ceil(step * s) + 0.5, Math.ceil(step * s) + 0.5);
+        }
+      }
+    }
+  }
   for (const r of world.minimapRects) {
     mctx.fillStyle = r.color;
-    mctx.fillRect(mx(r.x - r.w / 2), mz(r.z - r.d / 2), Math.max(2, mx(r.x + r.w / 2) - mx(r.x - r.w / 2)), Math.max(2, mz(r.z + r.d / 2) - mz(r.z - r.d / 2)));
+    const rw = Math.max(2, r.w * s);
+    const rd = Math.max(2, r.d * s);
+    if (r.ry) {
+      mctx.save();
+      mctx.translate(mx(r.x), mz(r.z));
+      mctx.rotate(-r.ry);
+      mctx.fillRect(-rw / 2, -rd / 2, rw, rd);
+      mctx.restore();
+    } else {
+      mctx.fillRect(mx(r.x) - rw / 2, mz(r.z) - rd / 2, rw, rd);
+    }
   }
   mctx.fillStyle = '#ffb054';
   for (const t of world.torches) { mctx.beginPath(); mctx.arc(mx(t.x), mz(t.z), 1.4, 0, 7); mctx.fill(); }
@@ -5817,9 +8146,14 @@ function renderDebugInfo() {
   const pitchDeg = THREE.MathUtils.radToDeg(player.pitch);
   const row = (label, value) => label.padEnd(9) + value;
   const fpsLine = dbgFps > 0 ? `${dbgFps.toFixed(1)} fps (${dbgMs.toFixed(1)} ms)` : 'measuring…';
+  const lc = zombie3D.lodCounts || [lastRendered3D, 0, 0];
+  const ls = zombie3D.stats.lods;
+  const lodTxt = ls ? `${lc[0]}/${lc[1]}/${lc[2]} (${ls[0].tris}/${ls[1].tris}/${ls[2].tris}t)` : `${zombie3D.stats.tris}t`;
+  const zModeTxt = `Humanoid Rig (${lastRendered3D} vis · L0/1/2 ${lodTxt})`;
   debugText.textContent = [
     row('FPS', fpsLine),
     row('Render', `${info.render.calls} calls · ${fmtStatInt(info.render.triangles)} tris`),
+    row('Z-Mesh', zModeTxt),
     row('Memory', `${fmtStatInt(info.memory.geometries)} geo · ${info.memory.textures} tex · ${renderer.getPixelRatio().toFixed(2)}x`),
     row('Batch', `${batchInfo.batches} chunks · ${fmtStatInt(batchInfo.sourceMeshes)} src meshes`),
     row('Zombies', `${alive} alive / ${zombies.length} total · ${soloAlive} loners`),
@@ -5828,21 +8162,68 @@ function renderDebugInfo() {
     row('Director', `${director.phase} · int ${Math.round(director.intensity * 100)}% · next ${Math.max(0, director.swellCooldown).toFixed(0)}s · swells ${director.hordesTriggered}`),
     row('Player', `${player.pos.x.toFixed(1)}, ${player.pos.y.toFixed(2)}, ${player.pos.z.toFixed(1)} · ${spd.toFixed(2)} m/s`),
     row('Motion', `${motion} · vy ${player.vel.y.toFixed(2)} · yaw ${yawDeg.toFixed(0)}° · pitch ${pitchDeg.toFixed(0)}°`),
-    row('Stealth', `${moveSneak ? 'sneaking' : 'normal'} · noise ${Math.round(soundLevel * 100)}% · crouch ${(crouchBlend * 100).toFixed(0)}%`),
+    row('Stealth', `${stance} (r=${playerRadius().toFixed(2)} h=${playerHeight().toFixed(2)}) · noise ${Math.round(soundLevel * 100)}%`),
+    row('Sight', sightStats.watching > 0
+      ? `SPOTTED by ${sightStats.watching} · ${sightStats.broken} blocked · ${sightStats.chasing} hunting`
+      : (sightStats.chasing > 0 ? `LOS BROKEN (0 watching · ${sightStats.broken} cover-blocked · ${sightStats.chasing} searching)` : `HIDDEN (0 watching${sightStats.broken ? ` · ${sightStats.broken} blocked` : ''})`)),
     row('Status', `${mode}${FLY_MODE ? ' · FLY' : ''}${DEMO ? ' (demo)' : ''}${PLAYER_INVINCIBLE ? ' · invincible' : ''} · HP ${Math.ceil(hp)}`),
     row('Map', `${world.mapName || world.mapId || 'unknown'} · ${innerWidth}×${innerHeight}`),
   ].join('\n');
 }
+function syncDebugToolButtons() {
+  if (typeof btnDbgGrid !== 'undefined' && btnDbgGrid) {
+    btnDbgGrid.classList.toggle('active', debugGrid);
+    btnDbgGrid.setAttribute('aria-pressed', String(debugGrid));
+  }
+  if (typeof btnDbgBoxes !== 'undefined' && btnDbgBoxes) {
+    btnDbgBoxes.classList.toggle('active', debugBoxes);
+    btnDbgBoxes.setAttribute('aria-pressed', String(debugBoxes));
+  }
+  if (typeof btnDbgSight !== 'undefined' && btnDbgSight) {
+    btnDbgSight.classList.toggle('active', debugSight);
+    btnDbgSight.setAttribute('aria-pressed', String(debugSight));
+  }
+  if (typeof btnDbgCam !== 'undefined' && btnDbgCam) {
+    btnDbgCam.textContent = thirdPerson ? '3RD' : '1ST';
+    btnDbgCam.classList.toggle('active', thirdPerson);
+    btnDbgCam.setAttribute('aria-pressed', String(thirdPerson));
+  }
+}
 function setDebugInfo(on) {
   debugInfoOn = !!on;
+  document.body.classList.toggle('debug-open', debugInfoOn);
   if (debugPanel) {
     debugPanel.classList.toggle('visible', debugInfoOn);
     debugPanel.setAttribute('aria-hidden', String(!debugInfoOn));
   }
+  if (debugToggleBtn) {
+    debugToggleBtn.classList.toggle('active', debugInfoOn);
+    debugToggleBtn.setAttribute('aria-pressed', String(debugInfoOn));
+  }
+  if (debugSubMenu) {
+    debugSubMenu.classList.toggle('open', debugInfoOn);
+    debugSubMenu.setAttribute('aria-hidden', String(!debugInfoOn));
+  }
+  syncDebugToolButtons();
   dbgFrames = 0; dbgTime = 0; dbgFps = 0; dbgMs = 0;
   if (debugInfoOn) renderDebugInfo();
   else if (debugText) debugText.textContent = '';
 }
+function bindTopBtn(el, fn) {
+  if (!el) return;
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    fn();
+  });
+}
+bindTopBtn(debugToggleBtn, () => setDebugInfo(!debugInfoOn));
+bindTopBtn(btnDbgGrid, () => setGridDebug(!debugGrid));
+bindTopBtn(btnDbgBoxes, () => setCollisionDebug(!debugBoxes));
+bindTopBtn(btnDbgSight, () => setSightDebug(!debugSight));
+bindTopBtn(btnDbgCam, () => setThirdPerson(!thirdPerson));
+bindTopBtn(testSpeedBtn, () => cycleTestSpeed());
+syncDebugToolButtons();
 function updateDebugInfo(rawDt) {
   if (!debugInfoOn) return;
   if (!(rawDt > 0) || rawDt > 1) { dbgFrames = 0; dbgTime = 0; return; }
@@ -5880,6 +8261,8 @@ function resetGame() {
   punchT = 0; punchCooldown = 0; punchKick = false; shakeAmt = 0; damageFlashAmt = 0; landDip = 0;
   lastZombieGroanAt = -99;
   soundPulse = 0; soundLevel = 0; crouchBlend = 0; moveSneak = false; moveSprint = false;
+  setStance('stand', true);
+  currentEyeY = STANCE_SPECS.stand.eyeY;
   for (let i = 0; i < PMAX; i++) { particles[i].life = 0; pPos[i * 3 + 1] = -999; }
   initDirectorPopulation();
   updateHUD(true);
@@ -6015,6 +8398,14 @@ addEventListener('keydown', (e) => {
   }
   if (e.code === 'KeyB') setCollisionDebug(!debugBoxes);
   if (e.code === 'KeyT') setThirdPerson(!thirdPerson);
+  if (e.code === 'KeyV') setGridDebug(!debugGrid);
+  if (e.code === 'KeyK') setSightDebug(!debugSight);
+  if (e.code === 'KeyX' && TEST_ORBIT) cycleTestSpeed();
+  if (e.code === 'KeyC' && mode === 'playing' && !TEST_MODE && !DEMO && !FLY_MODE) toggleCrouch();
+  if ((e.code === 'KeyZ' || e.code === 'ControlLeft') && mode === 'playing' && !TEST_MODE && !DEMO && !FLY_MODE) {
+    e.preventDefault();
+    toggleProne();
+  }
   if (e.code === 'KeyH') triggerSwarmDebugUI();
   if (e.code === 'KeyF') {
     if (mode === 'playing' && locked) tryPunch();
@@ -6035,7 +8426,7 @@ addEventListener('keyup', (e) => {
   keys.delete(e.code);
   if (e.code === 'KeyG') { grappleKey = false; releaseGrapple(); }
 });
-addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; touchSneak = false; testLookDragging = false; flyLookDragging = false; releaseGrapple(false); });
+addEventListener('blur', () => { keys.clear(); mouse.down = false; mouse.right = false; grappleKey = false; testLookDragging = false; flyLookDragging = false; releaseGrapple(false); });
 addEventListener('wheel', (e) => {
   if (!thirdPerson) return;
   thirdPersonDist = THREE.MathUtils.clamp(thirdPersonDist + Math.sign(e.deltaY) * 0.5, 2.2, 9);
@@ -6133,9 +8524,7 @@ bindTouchBtn('btnPunch',
 bindTouchBtn('btnGrapple',
   () => { if (mode === 'playing') tryFireGrapple(); },
   () => releaseGrapple());
-bindTouchBtn('btnSneak',
-  () => { touchSneak = true; },
-  () => { touchSneak = false; });
+bindTouchBtn('btnSneak', () => { if (mode === 'playing') cycleTouchStance(); });
 bindTouchBtn('btnPause', () => {
   if (mode !== 'playing') return;
   mode = 'paused';
@@ -6161,6 +8550,48 @@ if (TEST_MODE) {
   mode = 'menu';
 }
 
+// Distance-based AI/physics time-slicing: nearby, climbing, and combat zombies
+// run at full 60 Hz; mid-range zombies run at 30 Hz; far idle zombies run at 20 Hz
+// (accumulating dt cleanly so movement speed stays identical while cutting CPU ~55%).
+let simFrame = 0;
+function updateAllZombies(dt) {
+  simFrame++;
+  const camX = camera.position.x, camZ = camera.position.z;
+  const px = player.pos.x, pz = player.pos.z;
+  const nearCamD2 = touchUI ? 22 * 22 : 28 * 28;
+  const midCamD2 = touchUI ? 44 * 44 : 56 * 56;
+  const nearPlayerD2 = 24 * 24;
+  for (let zi = 0; zi < zombies.length; zi++) {
+    const z = zombies[zi];
+    if (z.dead) {
+      if (!z._ragdoll || !z._ragdoll.asleep) {
+        updateZombie(z, dt, zi);
+      }
+      continue;
+    }
+    let stride = 1;
+    if (!z.ladderRole && z.painT <= 0 && z.attackTimer <= 0 && z.flashT <= 0) {
+      const cdx = z.x - camX, cdz = z.z - camZ;
+      const cd2 = cdx * cdx + cdz * cdz;
+      const pd2 = TEST_MODE ? 1e9 : ((z.x - px) * (z.x - px) + (z.z - pz) * (z.z - pz));
+      if (cd2 > nearCamD2 && pd2 > nearPlayerD2) {
+        const st = z.pack ? z.pack.state : z.state;
+        if (cd2 > midCamD2 && st === 'idle') stride = 3;
+        else stride = 2;
+      }
+    }
+    if (stride === 1 || ((simFrame + zi) % stride) === 0) {
+      const stepDt = Math.min(0.10, (z._accDt || 0) + dt);
+      z._accDt = 0;
+      updateZombie(z, stepDt, zi);
+    } else {
+      z._accDt = (z._accDt || 0) + dt;
+      const spd = Math.hypot(z.vx || 0, z.vz || 0);
+      z.animT += dt * (spd > 0.2 ? Math.min(4.0, spd * 1.1) : 0.7);
+    }
+  }
+}
+
 const clock = new THREE.Clock();
 function animate() {
   requestAnimationFrame(animate);
@@ -6172,17 +8603,38 @@ function animate() {
   hudPollT = Math.max(0, hudPollT - dt);
 
   if (TEST_MODE) {
-    // Observation scene: camera is detached overhead; bait moves on its own.
-    updateTestCameraLook();
-    updateTestMode(dt);
-    updatePacksAndHordes(dt);
-    updateHordeLadders(dt);
-    updateSoloFlow(dt);
-    rebuildSepGrid();
-    for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
-    updateHordeOrganization(dt);
-    updateHUD();
-    updateStealthHUD();
+    // Observation scene: camera orbits smoothly at 1x real-time while ?test=2
+    // simulation can run at 1x / 2x / 4x / 10x via wall-safe substeps.
+    if (TEST_ORBIT && testSpeed > 1) {
+      testOrbitAngle = (testOrbitAngle + TEST2_ORBIT_SPEED * dt) % (Math.PI * 2);
+      updateTestCameraLook();
+      const subSteps = testSpeed >= 10 ? 5 : testSpeed;
+      const subDt = Math.min(0.045, dt * (testSpeed / subSteps));
+      for (let s = 0; s < subSteps; s++) {
+        elapsed += s === 0 ? Math.max(0, subDt - dt) : subDt;
+        testTime += subDt;
+        flowComputesLeft = FLOW_COMPUTE_BUDGET_PER_FRAME;
+        updatePacksAndHordes(subDt);
+        updateHordeLadders(subDt);
+        updateSoloFlow(subDt);
+        rebuildSepGrid();
+        updateAllZombies(subDt);
+        updateHordeOrganization(subDt);
+      }
+      testHudTimer -= dt;
+      if (testHudTimer <= 0) { testHudTimer = 0.1; updateTestHud(); }
+      updateHUD();
+    } else {
+      updateTestCameraLook();
+      updateTestMode(dt);
+      updatePacksAndHordes(dt);
+      updateHordeLadders(dt);
+      updateSoloFlow(dt);
+      rebuildSepGrid();
+      updateAllZombies(dt);
+      updateHordeOrganization(dt);
+      updateHUD();
+    }
   } else if (mode === 'playing') {
     updatePlayer(dt);
     updatePunch(dt);
@@ -6190,27 +8642,27 @@ function animate() {
     updateHordeLadders(dt);
     updateSoloFlow(dt);
     rebuildSepGrid();
-    for (let zi = 0; zi < zombies.length; zi++) updateZombie(zombies[zi], dt, zi);
+    updateAllZombies(dt);
     updateHordeOrganization(dt);
     updateDirector(dt);
     updateHUD();
-    updateStealthHUD();
+    updateStealthHUD(dt);
   } else if (mode === 'dead') {
-    // crumple to the cobbles
-    camera.position.y += (0.55 - camera.position.y) * Math.min(1, dt * 3);
+    // crumple to the surface
+    camera.position.y += (player.pos.y + 0.55 - camera.position.y) * Math.min(1, dt * 3);
     camera.rotation.z += (0.55 - camera.rotation.z) * Math.min(1, dt * 3);
     for (const z of zombies) { if (!z.dead) { z.animT += dt * 0.4; } }
   } else if (mode === 'paused') {
     // Freeze the view exactly where the player paused — no camera jump or pan.
   } else {
-    // start menu attract camera: slow pan across the square
-    const targetYaw = Math.sin(elapsed * 0.16) * 0.55;
+    // start menu attract camera: slow pan across the town from the player's perch
+    const targetYaw = (world.playerSpawn.yaw || 0) + Math.sin(elapsed * 0.16) * 0.55;
     player.yaw += (targetYaw - player.yaw) * Math.min(1, dt * 2);
-    player.pitch = -0.03 + Math.sin(elapsed * 0.23) * 0.02;
+    player.pitch = -0.10 + Math.sin(elapsed * 0.23) * 0.02;
     if (thirdPerson) {
       updateThirdPersonCamera(dt);
     } else {
-      camera.position.set(world.playerSpawn.x, 1.62 + Math.sin(elapsed * 1.3) * 0.005, world.playerSpawn.z);
+      camera.position.set(player.pos.x, player.pos.y + 1.62 + Math.sin(elapsed * 1.3) * 0.005, player.pos.z);
       camera.rotation.set(player.pitch, player.yaw, 0);
     }
     bobBlend = 0;
@@ -6222,21 +8674,27 @@ function animate() {
 
   updateTorches(dt);
   updateFlagsVisual(dt);
-  updatePlayerRig();
+  updatePlayerRig(dt);
   updateParticles(dt);
-  syncZombieBatches();
+  syncZombieBatches(dt);
+  updateSightDebug();
 
   // Sky dome follows the camera; key light + shadow frustum follow the player
-  // (or stay on the map centre in top-down ?test mode).
+  // on demand (re-baked only when anchor moves >= 1.5 m, avoiding 45+ static
+  // shadow draw calls every frame when orbiting or standing still).
   skyAnchor.position.set(camera.position.x, 0, camera.position.z);
-  if (TEST_MODE) {
-    const sx = testTower ? testTower.x : TEST_CENTER.x;
-    const sz = testTower ? testTower.z : TEST_CENTER.z;
+  const sx = TEST_MODE ? (testTower ? testTower.x : TEST_CENTER.x) : Math.round(player.pos.x * 0.5) * 2;
+  const sz = TEST_MODE ? (testTower ? testTower.z : TEST_CENTER.z) : Math.round(player.pos.z * 0.5) * 2;
+  shadowRefreshT += dt;
+  const shadowMoved = !Number.isFinite(lastShadowX) || Math.hypot(sx - lastShadowX, sz - lastShadowZ) >= 1.5;
+  const dynPlayerShadow = !TEST_MODE && thirdPerson && shadowRefreshT >= 0.08;
+  if (shadowMoved || dynPlayerShadow) {
+    lastShadowX = sx; lastShadowZ = sz;
+    shadowRefreshT = 0;
     sun.target.position.set(sx, 0, sz);
     sun.position.set(sx - 30, 24, sz - 18);
-  } else {
-    sun.target.position.set(player.pos.x, 0, player.pos.z);
-    sun.position.set(player.pos.x - 30, 24, player.pos.z - 18);
+    sun.target.updateMatrixWorld();
+    renderer.shadowMap.needsUpdate = true;
   }
   updateDistanceCulling(dt);
 
@@ -6250,8 +8708,9 @@ function animate() {
     damageFlash.style.opacity = '0';
   }
 
-  drawMinimap();
+  drawMinimap(dt);
   renderer.render(scene, camera);
+  updateAdaptiveDpr(rawDt);
   updateDebugInfo(rawDt);
 }
 animate();
@@ -6277,7 +8736,7 @@ window.__zpf = {
     let dissipating = 0;
     for (const h of hordes) if (h.dissipating) dissipating++;
     return {
-      testMode: TEST_MODE, time: +testTime.toFixed(1), baitActive: testBaitActive,
+      testMode: TEST_MODE, testVariant: TEST_VARIANT, time: +testTime.toFixed(1), baitActive: testBaitActive,
       phase: testPhase(),
       bait: player.pos.toArray().map((v) => +v.toFixed(2)),
       camera: camera.position.toArray().map((v) => +v.toFixed(2)),
@@ -6383,14 +8842,38 @@ window.__zpf = {
   jump: () => { jumpBufT = 0.12; },
   catalog: world.catalog || {}, instances: world.instances || [], ropes, flags,
   setCollisionDebug, toggleCollisionDebug: () => setCollisionDebug(!debugBoxes),
+  setGridDebug, toggleGridDebug: () => setGridDebug(!debugGrid),
+  setSightDebug, toggleSightDebug: () => setSightDebug(!debugSight),
+  setTestSpeed, cycleTestSpeed,
+  zombie3DStats: () => {
+    const poses = {};
+    const families = {};
+    const uniqueHex = new Set();
+    for (const z of zombies) {
+      const p = z._rig ? z._rig.pose : (z.dead ? 'ragdoll' : 'stand');
+      poses[p] = (poses[p] || 0) + 1;
+      if (z.colorFamily) families[z.colorFamily] = (families[z.colorFamily] || 0) + 1;
+      if (z.colorBody) uniqueHex.add(z.colorBody.getHex());
+    }
+    return {
+      rendered3D: lastRendered3D,
+      stats: zombie3D.stats,
+      poses,
+      families,
+      uniqueBodyShades: uniqueHex.size,
+      totalZombies: zombies.length,
+    };
+  },
   setThirdPerson, setThirdPersonDistance: (d) => { thirdPersonDist = THREE.MathUtils.clamp(d, 2.2, 9); },
   setDebugInfo, toggleDebugInfo: () => setDebugInfo(!debugInfoOn),
-  debugState: () => ({ boxes: debugBoxes, thirdPerson, thirdPersonDist, info: debugInfoOn }),
+  debugState: () => ({ boxes: debugBoxes, grid: debugGrid, sight: debugSight, sightStats: { ...sightStats }, thirdPerson, thirdPersonDist, info: debugInfoOn, testSpeed }),
   stealth: () => ({
+    stance, height: playerHeight(), radius: playerRadius(),
     sneaking: moveSneak, sprinting: moveSprint,
     sound: +soundLevel.toFixed(2), pulse: +soundPulse.toFixed(2),
     crouch: +crouchBlend.toFixed(2),
   }),
+  setStance, toggleCrouch, toggleProne,
   perf: () => {
     let meshTotal = 0, frustumOff = 0, visibleMeshes = 0;
     scene.traverse((o) => {

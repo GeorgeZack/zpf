@@ -272,6 +272,16 @@ export class Sfx {
     this.noise(0.07, 0.07, 'bandpass', 900, 420, 1.4);
   }
 
+  moundRise(progress = 0.5, dist = 10) {
+    if (!this.ctx) return;
+    const atten = Math.max(0.08, Math.min(1, 1 - dist / 42));
+    const base = 44 + progress * 24;
+    // Heavy sub-thud of bodies bracing + rough stone/flesh scrape + rising dread groan
+    this.tone('sine', base * 1.4, base * 0.72, 0.45, 0.24 * atten);
+    this.tone('sawtooth', base * 1.5, base * 1.12, 0.85, 0.09 * atten, 0.04);
+    this.noise(0.42, 0.14 * atten, 'bandpass', 320 + progress * 220, 150, 1.8, 0.02);
+  }
+
   pickup() {
     this.tone('sine', 659, 659, 0.09, 0.14);
     this.tone('sine', 880, 880, 0.14, 0.14, 0.07);

@@ -12,6 +12,8 @@ import {
   loadDraftMap, saveDraftMap, deleteDraftMap, listDraftMapIds,
 } from './map.js';
 import { buildVillage } from './world.js';
+import { buildClimbTargets } from './ledges.js';
+import { colliderLocalToWorldPoint } from './collision.js';
 import {
   GROUND_TEXTURE_INFO, texturePreviewDataUrl, drawPaintDab,
 } from './ground-paint.js';
@@ -71,7 +73,7 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x1b232c);
 
 const EDITOR_FOV = 48;
-const camera = new THREE.PerspectiveCamera(EDITOR_FOV, 1, 0.15, 1400);
+const camera = new THREE.PerspectiveCamera(EDITOR_FOV, 1, 0.15, 4500);
 
 let renderer;
 try {
@@ -80,8 +82,11 @@ try {
   document.body.innerHTML = '<div style="padding:40px;font-family:sans-serif;color:#eee">WebGL could not be initialised: ' + escapeHtml(err.message) + '</div>';
   throw err;
 }
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+let editorNeedsRender = true;
+let lastRenderT = 0;
+function markDirtyRender() { editorNeedsRender = true; }
 
 const hemi = new THREE.HemisphereLight(0xdce8ff, 0x3a3226, 1.15);
 scene.add(hemi);
@@ -109,6 +114,11 @@ scene.add(selectionRoot);
 const gridGroup = new THREE.Group();
 gridGroup.name = 'EditorGrid';
 scene.add(gridGroup);
+const ledgesOverlayGroup = new THREE.Group();
+ledgesOverlayGroup.name = 'LedgesOverlay';
+ledgesOverlayGroup.visible = false;
+scene.add(ledgesOverlayGroup);
+let showLedges = false;
 const brushGroup = new THREE.Group();
 brushGroup.name = 'BrushRing';
 brushGroup.visible = false;
@@ -278,7 +288,7 @@ const CATEGORY_GLYPHS = {
   interior: 'IN', walls: 'WL', floor: 'FL', floors: 'FL', stairs: 'ST',
   tunnels: 'TN', tunnel: 'TN', portal: 'TN', straight: 'TN', corner: 'TN', junction: 'TN',
   railing: 'RL', furniture: 'FR', hearth: 'HR',
-  traversal: 'TR', tightrope: 'RP', flag: 'FL', pickups: 'PK', herb: 'HB',
+  traversal: 'TR', tightrope: 'RP', flag: 'FL', ledge: 'LG', pickups: 'PK', herb: 'HB',
 };
 
 function glyphForPrefab(id) {
@@ -519,6 +529,37 @@ function rebuildWorld() {
   world = buildVillage(container, {
     map, mapId: currentMapId, ignoreDraft: true, forcePaintCanvas: true, paintMaxDim: 1024,
   });
+  // Downgrade matte PBR materials to MeshLambertMaterial in the editor so
+  // integrated laptop GPUs skip GGX specular math across hundreds of buildings.
+  const lambertCache = new Map();
+  const toLambert = (m) => {
+    if (!m || !m.isMeshStandardMaterial || m.metalnessMap || m.roughnessMap || m.normalMap || m.bumpMap || m.envMap) return m;
+    if ((m.roughness ?? 0.9) < 0.7 || (m.metalness ?? 0) > 0.15) return m;
+    let lm = lambertCache.get(m);
+    if (!lm) {
+      lm = new THREE.MeshLambertMaterial({
+        color: m.color ? m.color.clone() : new THREE.Color(0xffffff),
+        map: m.map || null,
+        emissive: m.emissive ? m.emissive.clone() : new THREE.Color(0x000000),
+        emissiveIntensity: m.emissiveIntensity ?? 1,
+        transparent: !!m.transparent,
+        opacity: m.opacity ?? 1,
+        side: m.side ?? THREE.FrontSide,
+        depthWrite: m.depthWrite !== false,
+        polygonOffset: !!m.polygonOffset,
+        polygonOffsetFactor: m.polygonOffsetFactor ?? 0,
+        polygonOffsetUnits: m.polygonOffsetUnits ?? 0,
+      });
+      lambertCache.set(m, lm);
+    }
+    return lm;
+  };
+  container.traverse((obj) => {
+    if (!obj.isMesh || !obj.material) return;
+    if (Array.isArray(obj.material)) obj.material = obj.material.map(toLambert);
+    else obj.material = toLambert(obj.material);
+  });
+  markDirtyRender();
   if (!catalogIndex || Object.keys(catalogIndex).length === 0) {
     catalogTree = world.catalog;
     catalogIndex = flattenCatalog(world.catalog);
@@ -532,6 +573,7 @@ function rebuildWorld() {
 
   rebuildHerbMarkers();
   rebuildSpawnMarkers();
+  rebuildLedgesOverlay();
   buildGrid();
   applyLayerVisibility();
   refreshSelectionOutline();
@@ -543,6 +585,80 @@ function rebuildWorld() {
       updateInteriorFocusCutaway();
     }
   }
+}
+
+function setShowLedges(on) {
+  showLedges = !!on;
+  const el = $('ledgesToggle');
+  if (el) el.checked = showLedges;
+  ledgesOverlayGroup.visible = showLedges;
+  if (showLedges) rebuildLedgesOverlay();
+}
+
+function rebuildLedgesOverlay() {
+  while (ledgesOverlayGroup.children.length) {
+    const ch = ledgesOverlayGroup.children.pop();
+    disposeTree(ch);
+  }
+  if (!world || !showLedges) return;
+  const { targets, blockedSegments } = buildClimbTargets(world);
+  const autoPts = [], customMantlePts = [], handholdPts = [], blockedPts = [];
+  const pushSegWithTick = (arr, x1, z1, x2, z2, y, nx, nz, tickLen = 0.42) => {
+    arr.push(x1, y, z1, x2, y, z2);
+    const mx = (x1 + x2) * 0.5, mz = (z1 + z2) * 0.5;
+    arr.push(mx, y, mz, mx + nx * tickLen, y, mz + nz * tickLen);
+  };
+  for (const t of targets) {
+    if (t.kind === 'ledge' || t.kind === 'eave') {
+      const x1 = t.ox, z1 = t.oz, x2 = t.ox + t.tx * t.width, z2 = t.oz + t.tz * t.width;
+      const dst = !t.custom ? autoPts : (t.mantle === false ? handholdPts : customMantlePts);
+      pushSegWithTick(dst, x1, z1, x2, z2, t.topY + 0.05, t.nx, t.nz, t.custom ? 0.55 : 0.35);
+    } else if (t.kind === 'rect') {
+      const y = t.topY + 0.05;
+      const p0 = colliderLocalToWorldPoint(t, -t.hw, -t.hd);
+      const p1 = colliderLocalToWorldPoint(t,  t.hw, -t.hd);
+      const p2 = colliderLocalToWorldPoint(t,  t.hw,  t.hd);
+      const p3 = colliderLocalToWorldPoint(t, -t.hw,  t.hd);
+      autoPts.push(p0.x, y, p0.z, p1.x, y, p1.z, p1.x, y, p1.z, p2.x, y, p2.z,
+        p2.x, y, p2.z, p3.x, y, p3.z, p3.x, y, p3.z, p0.x, y, p0.z);
+    } else if (t.kind === 'circle') {
+      const y = t.topY + 0.05;
+      const segs = 16;
+      for (let i = 0; i < segs; i++) {
+        const a0 = (i / segs) * Math.PI * 2, a1 = ((i + 1) / segs) * Math.PI * 2;
+        autoPts.push(
+          t.cx + Math.cos(a0) * t.r, y, t.cz + Math.sin(a0) * t.r,
+          t.cx + Math.cos(a1) * t.r, y, t.cz + Math.sin(a1) * t.r,
+        );
+      }
+    }
+  }
+  for (const b of blockedSegments) {
+    const x1 = b.ox, z1 = b.oz, x2 = b.ox + b.tx * b.width, z2 = b.oz + b.tz * b.width;
+    const y = b.topY + 0.08;
+    blockedPts.push(x1, y, z1, x2, y, z2);
+    // Cross-ticks along blocked/damaged spans so they stand out clearly.
+    const steps = Math.max(1, Math.floor(b.width / 1.5));
+    for (let k = 1; k <= steps; k++) {
+      const u = (k / (steps + 1)) * b.width;
+      const px = x1 + b.tx * u, pz = z1 + b.tz * u;
+      blockedPts.push(px - b.nx * 0.22, y, pz - b.nz * 0.22, px + b.nx * 0.22, y, pz + b.nz * 0.22);
+    }
+  }
+  const addLines = (pts, color, opacity = 0.9, order = 910) => {
+    if (!pts.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
+      color, transparent: true, opacity, depthTest: false, depthWrite: false,
+    }));
+    ls.renderOrder = order;
+    ledgesOverlayGroup.add(ls);
+  };
+  addLines(autoPts, 0x38f2ff, 0.72, 910);
+  addLines(customMantlePts, 0x52ff9a, 0.96, 912);
+  addLines(handholdPts, 0xffb838, 0.96, 913);
+  addLines(blockedPts, 0xff4646, 0.95, 914);
 }
 
 function applyLayerVisibility() {
@@ -899,7 +1015,13 @@ function rotationRule(prefab) {
   if (prefab.startsWith('interior.')) return 'fine';
   if (prefab.startsWith('tunnels.')) return 'fine';
   if (prefab.startsWith('structures.fortification.')) {
-    if (prefab === 'structures.fortification.wall' || prefab.endsWith('Wall')) return 'axis';
+    if (prefab === 'structures.fortification.wall'
+      || prefab.endsWith('Wall')
+      || prefab === 'structures.fortification.gate'
+      || prefab === 'structures.fortification.palisadeGate'
+      || prefab === 'structures.fortification.gatehouse'
+      || prefab === 'structures.fortification.drawbridge'
+      || prefab === 'structures.fortification.pier') return 'fine';
     return 'quarter';
   }
   if (prefab.startsWith('structures.siege.')) return 'quarter';
@@ -907,7 +1029,7 @@ function rotationRule(prefab) {
   if (prefab === 'structures.market.stall' || prefab === 'structures.market.cross') return 'quarter';
   if (prefab === 'structures.yard.crypt') return 'quarter';
   if (prefab === 'structures.yard.fence') return 'fence';
-  if (prefab === 'traversal.tightrope') return 'points';
+  if (prefab === 'traversal.tightrope' || prefab === 'traversal.ledge') return 'points';
   if (prefab === 'pickups.herb') return 'none';
   return 'free';
 }
@@ -916,7 +1038,7 @@ function objectCenter(o) {
   if (o.prefab === 'structures.yard.fence') {
     return { x: ((o.x1 ?? 0) + (o.x2 ?? 0)) / 2, z: ((o.z1 ?? 0) + (o.z2 ?? 0)) / 2 };
   }
-  if (o.prefab === 'traversal.tightrope' && Array.isArray(o.from) && Array.isArray(o.to)) {
+  if ((o.prefab === 'traversal.tightrope' || o.prefab === 'traversal.ledge') && Array.isArray(o.from) && Array.isArray(o.to)) {
     return { x: (o.from[0] + o.to[0]) / 2, z: (o.from[2] + o.to[2]) / 2 };
   }
   return { x: o.x ?? 0, z: o.z ?? 0 };
@@ -927,7 +1049,7 @@ function translateObject(o, dx, dz) {
   if (o.prefab === 'structures.yard.fence') {
     o.x1 = round3((o.x1 ?? 0) + dx); o.z1 = round3((o.z1 ?? 0) + dz);
     o.x2 = round3((o.x2 ?? 0) + dx); o.z2 = round3((o.z2 ?? 0) + dz);
-  } else if (o.prefab === 'traversal.tightrope' && Array.isArray(o.from) && Array.isArray(o.to)) {
+  } else if ((o.prefab === 'traversal.tightrope' || o.prefab === 'traversal.ledge') && Array.isArray(o.from) && Array.isArray(o.to)) {
     o.from = [round3(o.from[0] + dx), o.from[1], round3(o.from[2] + dz)];
     o.to = [round3(o.to[0] + dx), o.to[1], round3(o.to[2] + dz)];
   } else {
@@ -973,7 +1095,9 @@ function rotateObject(o, direction) {
     return true;
   }
   if (rule === 'fine') {
-    o.ry = normAngle((o.ry || 0) + direction * rad(1));
+    const baseRy = Number.isFinite(o.ry) ? o.ry : (o.axis === 'z' ? Math.PI / 2 : 0);
+    o.ry = normAngle(baseRy + direction * rad(1));
+    delete o.axis;
     return true;
   }
   const step = rad(rotSnapDeg);
@@ -1004,9 +1128,13 @@ function createObjectAt(prefabId, x, z, alreadySnapped = false) {
     o.z1 = round3(p.z + (def.z1 ?? 0) - cz);
     o.x2 = round3(p.x + (def.x2 ?? 4) - cx);
     o.z2 = round3(p.z + (def.z2 ?? 0) - cz);
-  } else if (prefabId === 'traversal.tightrope') {
+  } else if (prefabId === 'traversal.tightrope' || prefabId === 'traversal.ledge') {
     const f = def.from || [0, 3.2, 0];
-    const t = def.to || [0, 3.0, 4];
+    const t = def.to || [prefabId === 'traversal.ledge' ? 4 : 0, 3.2, prefabId === 'traversal.ledge' ? 0 : 4];
+    for (const [k, v] of Object.entries(def)) {
+      if (k === 'from' || k === 'to') continue;
+      o[k] = v;
+    }
     o.from = [round3(p.x + f[0]), f[1], round3(p.z + f[2])];
     o.to = [round3(p.x + t[0]), t[1], round3(p.z + t[2])];
   } else {
@@ -1357,6 +1485,10 @@ function optionKeysFor(o) {
   keys.delete('x'); keys.delete('z'); keys.delete('ry');
   keys.delete('x1'); keys.delete('z1'); keys.delete('x2'); keys.delete('z2');
   keys.delete('axis'); keys.delete('elev');
+  keys.delete('noClimb'); keys.delete('climbable');
+  if (o.prefab === 'traversal.ledge') {
+    keys.delete('flip'); keys.delete('mantle'); keys.delete('block'); keys.delete('visible');
+  }
   if (o.prefab.startsWith('buildings.')) {
     keys.delete('hollow'); keys.delete('doorSide'); keys.delete('windows');
   }
@@ -1370,7 +1502,7 @@ function renderObjectInspector(idx) {
   const def = meta.defaults || {};
   const rule = rotationRule(o.prefab);
   const cat = o.prefab.split('.')[0];
-  const hasXY = !['structures.yard.fence', 'traversal.tightrope'].includes(o.prefab);
+  const hasXY = !['structures.yard.fence', 'traversal.tightrope', 'traversal.ledge'].includes(o.prefab);
   let html = `
     <div class="insp-section">
       <div class="insp-pill">${escapeHtml(cat)}</div>
@@ -1403,7 +1535,8 @@ function renderObjectInspector(idx) {
       const degVal = Math.round((((deg(o.ry ?? 0) % 360) + 360) % 360));
       html += `<div class="field"><label>Rotation (90° steps)</label><input type="number" step="90" data-prop="ry" data-type="rydeg" value="${degVal}"></div>`;
     } else if (rule === 'fine') {
-      const degVal = Math.round((((deg(o.ry ?? 0) % 360) + 360) % 360) * 10) / 10;
+      const curRy = Number.isFinite(o.ry) ? o.ry : (o.axis === 'z' ? Math.PI / 2 : 0);
+      const degVal = Math.round((((deg(curRy) % 360) + 360) % 360) * 10) / 10;
       html += `<div class="field"><label>Rotation (deg, 1° steps)</label><input type="number" step="1" data-prop="ry" data-type="rydeg" value="${degVal}"></div>`;
     } else if (rule === 'free') {
       const degVal = Math.round(deg(o.ry ?? 0) * 10) / 10;
@@ -1427,6 +1560,51 @@ function renderObjectInspector(idx) {
     html += `<div class="field-note">This prefab has no rotation.</div>`;
   }
   html += `</div>`;
+
+  if (o.prefab === 'traversal.ledge') {
+    const ly = Array.isArray(o.from) && Number.isFinite(o.from[1]) ? o.from[1] : 3.2;
+    const isBlock = !!o.block;
+    const canMantle = o.mantle !== false;
+    const showVis = o.visible !== false;
+    html += `<div class="insp-section">
+      <div class="insp-section-title">Ledge / Handhold</div>
+      <div class="field-grid">
+        <div class="field wide"><label>Height Y (m)</label><input type="number" step="0.1" data-prop="ledgeY" data-type="ledgeY" value="${round3(ly)}"></div>
+        <div class="field wide"><label><input type="checkbox" data-prop="block" data-type="bool" ${isBlock ? 'checked' : ''}> Damaged / No-Climb Blocker (cuts walls &amp; eaves)</label></div>`;
+    if (!isBlock) {
+      html += `
+        <div class="field wide"><label><input type="checkbox" data-prop="mantle" data-type="bool" ${canMantle ? 'checked' : ''}> Allow Mantle onto top (uncheck = mid-wall handhold)</label></div>
+        <div class="field wide"><label><input type="checkbox" data-prop="visible" data-type="bool" ${showVis ? 'checked' : ''}> Show timber trim mesh</label></div>`;
+    }
+    html += `</div>
+      <div class="insp-actions" style="margin-top:6px">
+        <button data-action="flip-ledge">Flip Grab Side (${o.flip ? 'Flipped' : 'Default'})</button>
+      </div>
+      <div class="field-note">Toggle Ledges (L) to see cyan climbable lips, amber mid-wall handholds, and red damaged/blocked edges with grab-side arrows.</div>
+    </div>`;
+  }
+
+  if (o.prefab.startsWith('buildings.') || o.prefab.startsWith('structures.')) {
+    const nc = Array.isArray(o.noClimb) ? o.noClimb : (o.climbable === false ? ['all'] : []);
+    const allOff = nc.includes('all');
+    const faceOn = (tag) => !allOff && !nc.includes(tag);
+    const isBldg = o.prefab.startsWith('buildings.');
+    html += `<div class="insp-section">
+      <div class="insp-section-title">Climbable Ledges</div>
+      <div class="field-grid">
+        <div class="field"><label><input type="checkbox" data-noclmb="N" ${faceOn('N') ? 'checked' : ''}> North (-Z)</label></div>
+        <div class="field"><label><input type="checkbox" data-noclmb="S" ${faceOn('S') ? 'checked' : ''}> South (+Z)</label></div>
+        <div class="field"><label><input type="checkbox" data-noclmb="E" ${faceOn('E') ? 'checked' : ''}> East (+X)</label></div>
+        <div class="field"><label><input type="checkbox" data-noclmb="W" ${faceOn('W') ? 'checked' : ''}> West (-X)</label></div>
+        ${isBldg ? `<div class="field wide"><label><input type="checkbox" data-noclmb="eaves" ${faceOn('eaves') ? 'checked' : ''}> Roof Eaves</label></div>` : ''}
+      </div>
+      <div class="insp-actions" style="margin-top:6px">
+        <button data-action="noclmb-all">Restrict All (Damaged)</button>
+        <button data-action="noclmb-none">Enable All</button>
+      </div>
+      <div class="field-note">Uncheck damaged or slick faces to prevent climbing them. Toggle Ledges (L) to preview restricted edges in red.</div>
+    </div>`;
+  }
 
   if (o.prefab.startsWith('buildings.') && o.prefab !== 'buildings.farm.windmill') {
     const doorSide = o.doorSide ?? def.doorSide ?? 'S';
@@ -1468,7 +1646,12 @@ function renderObjectInspector(idx) {
     } else if (key === 'axis') {
       optionHtml.push(`<div class="field"><label>Axis</label><select data-prop="axis" data-type="text"><option value="x"${val === 'x' || !val ? ' selected' : ''}>X</option><option value="z"${val === 'z' ? ' selected' : ''}>Z</option></select></div>`);
     } else if (key === 'tone') {
-      optionHtml.push(`<div class="field"><label>Tone</label><select data-prop="tone" data-type="text"><option value="red"${val === 'red' ? ' selected' : ''}>Red</option><option value="green"${val === 'green' ? ' selected' : ''}>Green</option></select></div>`);
+      if (o.prefab.startsWith('buildings.renaissance.')) {
+        const tones = [['brick', 'Brick red'], ['ochre', 'Stockholm ochre'], ['sage', 'Nordic sage'], ['slate', 'Dutch slate'], ['cream', 'Baltic cream'], ['terracotta', 'Terracotta']];
+        optionHtml.push(`<div class="field"><label>Facade tone</label><select data-prop="tone" data-type="text">${tones.map(([tv, tl]) => `<option value="${tv}"${val === tv ? ' selected' : ''}>${tl}</option>`).join('')}</select></div>`);
+      } else {
+        optionHtml.push(`<div class="field"><label>Tone</label><select data-prop="tone" data-type="text"><option value="red"${val === 'red' ? ' selected' : ''}>Red</option><option value="green"${val === 'green' ? ' selected' : ''}>Green</option></select></div>`);
+      }
     } else if (typeof val === 'number') {
       const step = Number.isInteger(def[key]) && Math.abs(def[key]) >= 1 ? 1 : 0.1;
       optionHtml.push(fieldNumber(prettyKey(key), key, val, { step }));
@@ -1662,6 +1845,25 @@ inspectorEl.addEventListener('change', (e) => {
     rebuildWorld(); refreshInspector(); pushHistory('Edit spawn');
     return;
   }
+  if (el.dataset.noclmb && selection.size === 1 && !selectedHandle) {
+    const targetObj = map.objects[[...selection][0]];
+    if (!targetObj) return;
+    const tag = el.dataset.noclmb;
+    const ALL_TAGS = targetObj.prefab.startsWith('buildings.') ? ['N', 'S', 'E', 'W', 'eaves'] : ['N', 'S', 'E', 'W'];
+    let cur = Array.isArray(targetObj.noClimb) ? [...targetObj.noClimb] : (targetObj.climbable === false ? ['all'] : []);
+    if (cur.includes('all')) cur = [...ALL_TAGS];
+    delete targetObj.climbable;
+    if (el.checked) cur = cur.filter((t) => t !== tag);
+    else if (!cur.includes(tag)) cur.push(tag);
+    if (cur.length === 0) delete targetObj.noClimb;
+    else if (ALL_TAGS.every((t) => cur.includes(t))) targetObj.noClimb = ['all'];
+    else targetObj.noClimb = cur;
+    if (!showLedges) setShowLedges(true);
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Edit climbable faces');
+    return;
+  }
   const prop = el.dataset.prop;
   if (!prop) return;
   let targetObj = null;
@@ -1670,6 +1872,17 @@ inspectorEl.addEventListener('change', (e) => {
   if (!targetObj) return;
   const oldVal = Array.isArray(targetObj[prop]) ? clone(targetObj[prop]) : targetObj[prop];
   const type = el.dataset.type;
+  if (type === 'ledgeY') {
+    const v = parseFloat(el.value);
+    if (!Number.isFinite(v)) { refreshInspector(); return; }
+    const rv = round3(v);
+    if (Array.isArray(targetObj.from)) targetObj.from = [targetObj.from[0], rv, targetObj.from[2]];
+    if (Array.isArray(targetObj.to)) targetObj.to = [targetObj.to[0], rv, targetObj.to[2]];
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Edit ledge height');
+    return;
+  }
   if (type === 'number') {
     const v = parseFloat(el.value);
     if (!Number.isFinite(v)) { refreshInspector(); return; }
@@ -1722,7 +1935,24 @@ inspectorEl.addEventListener('click', (e) => {
     if (interiorFocus) exitInteriorFocus();
     else if (idx !== undefined) enterInteriorFocus(idx);
   }
-  else if (action === 'pivot-left') rotateSelectionAroundPivot(1);
+  else if (action === 'flip-ledge' && selection.size === 1) {
+    const o = map.objects[[...selection][0]];
+    if (o && o.prefab === 'traversal.ledge') {
+      o.flip = !o.flip;
+      if (!showLedges) setShowLedges(true);
+      rebuildWorld(); refreshInspector(); pushHistory('Flip ledge grab side');
+    }
+  } else if ((action === 'noclmb-all' || action === 'noclmb-none') && selection.size === 1) {
+    const o = map.objects[[...selection][0]];
+    if (o) {
+      delete o.climbable;
+      if (action === 'noclmb-all') o.noClimb = ['all'];
+      else delete o.noClimb;
+      if (!showLedges) setShowLedges(true);
+      rebuildWorld(); refreshInspector();
+      pushHistory(action === 'noclmb-all' ? 'Restrict all ledges' : 'Enable all ledges');
+    }
+  } else if (action === 'pivot-left') rotateSelectionAroundPivot(1);
   else if (action === 'pivot-right') rotateSelectionAroundPivot(-1);
   else if (action === 'save-snapshot') saveSnapshotNamed($('snapNameInput')?.value || '');
   else if (action === 'restore-snapshot') restoreSnapshot(btn.dataset.snapId);
@@ -1768,7 +1998,35 @@ function updateCamera() {
   camera.up.set(0, 1, 0);
   camera.lookAt(panX, camTargetY, panZ);
   camera.updateMatrixWorld();
+  updateEditorLod();
   updateZoomLabel();
+  markDirtyRender();
+}
+
+// Lightweight editor LOD & distance culling so huge 1:1 cities stay responsive
+// on integrated laptop GPUs (hides tiny props & climb guides when zoomed way out,
+// and culls far-off districts when zoomed in close to edit a street).
+function updateEditorLod() {
+  if (!world?.instances || interiorFocus) return;
+  const total = world.instances.length;
+  if (total < 220) return;
+  const hideFarProps = camDist > 260;
+  const cullR = camDist < 340 ? (camDist * 2.3 + 150) : Infinity;
+  const cullR2 = cullR * cullR;
+  for (let i = 0; i < total; i++) {
+    const inst = world.instances[i];
+    const g = inst.group;
+    if (!g) continue;
+    const cat = g.userData?.category;
+    let vis = true;
+    if (hideFarProps && (cat === 'props' || cat === 'interior' || cat === 'pickups') && !selection.has(inst.mapIndex)) {
+      vis = false;
+    } else if (Number.isFinite(cullR2) && !selection.has(inst.mapIndex)) {
+      const dx = g.position.x - panX, dz = g.position.z - panZ;
+      if (dx * dx + dz * dz > cullR2) vis = false;
+    }
+    if (g.visible !== vis) g.visible = vis;
+  }
 }
 
 function fitView() {
@@ -1997,13 +2255,16 @@ function eventNDC(e) {
   return pointerNDC;
 }
 
+const _ewHit = new THREE.Vector3();
+const _ewPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 function eventWorld(e) {
   eventNDC(e);
   raycaster.setFromCamera(pointerNDC, camera);
-  if (world?.groundPickMeshes?.length) {
+  // In interior focus mode, raycast exact interior floor/loft meshes.
+  if (interiorFocus && world?.groundPickMeshes?.length) {
     const picks = [];
     for (const m of world.groundPickMeshes) {
-      if (!isVisibleChain(m)) continue;
+      if (!m.userData?.interiorFloor || !isVisibleChain(m)) continue;
       m.updateWorldMatrix(true, false);
       picks.push(m);
     }
@@ -2015,8 +2276,21 @@ function eventWorld(e) {
       }
     }
   }
-  const hit = new THREE.Vector3();
-  if (raycaster.ray.intersectPlane(groundPlane, hit)) return { x: hit.x, y: hit.y, z: hit.z };
+  // Fast analytic plane + heightfield refinement (O(1) instead of raycasting
+  // 50,000+ terrain triangles on every pointermove!).
+  if (raycaster.ray.intersectPlane(groundPlane, _ewHit)) {
+    let x = _ewHit.x, z = _ewHit.z, y = 0;
+    if (world?.rawTerrainHeightAt && map?.terrain) {
+      for (let it = 0; it < 3; it++) {
+        y = world.rawTerrainHeightAt(x, z);
+        _ewPlane.constant = -y;
+        if (!raycaster.ray.intersectPlane(_ewPlane, _ewHit)) break;
+        x = _ewHit.x; z = _ewHit.z;
+      }
+      y = world.rawTerrainHeightAt(x, z);
+    }
+    return { x, y, z };
+  }
   return { x: panX, y: 0, z: panZ };
 }
 
@@ -2113,11 +2387,53 @@ function findHandle(obj) {
   return null;
 }
 
+const _pickPt = new THREE.Vector3();
 function pickAt(e) {
   eventNDC(e);
   raycaster.setFromCamera(pointerNDC, camera);
-  const roots = [markersRoot, herbRoot, container];
-  const hits = raycaster.intersectObjects(roots, true);
+  // 1) Lightweight editor markers & herb markers first
+  const mHits = raycaster.intersectObjects([markersRoot, herbRoot], true);
+  for (const h of mHits) {
+    if (!isVisibleChain(h.object)) continue;
+    const handle = findHandle(h.object);
+    if (handle) return { handle };
+    const idx = findMapIndex(h.object);
+    if (idx !== undefined) return { mapIndex: idx };
+  }
+  // 2) Ray-proximity prefilter on prefab instances (checks ~5-15 nearby objects
+  //    instead of traversing thousands of city & terrain meshes!)
+  const candGroups = [];
+  if (world?.instances) {
+    const ray = raycaster.ray;
+    for (let i = 0; i < world.instances.length; i++) {
+      const inst = world.instances[i];
+      const g = inst.group;
+      if (!g || !g.visible || !isVisibleChain(g)) continue;
+      const o = inst.options;
+      let cx, cy, cz, rad;
+      if (o.from && o.to) {
+        cx = (o.from[0] + o.to[0]) * 0.5;
+        cy = (o.from[1] + o.to[1]) * 0.5;
+        cz = (o.from[2] + o.to[2]) * 0.5;
+        rad = Math.hypot(o.to[0] - o.from[0], o.to[2] - o.from[2]) * 0.5 + 3.0;
+      } else if (o.x1 !== undefined && o.x2 !== undefined) {
+        cx = (o.x1 + o.x2) * 0.5;
+        cy = g.position.y + 1.0;
+        cz = (o.z1 + o.z2) * 0.5;
+        rad = Math.hypot(o.x2 - o.x1, o.z2 - o.z1) * 0.5 + 3.0;
+      } else {
+        cx = g.position.x;
+        cy = g.position.y + (o.h ? o.h * 0.55 : 2.5);
+        cz = g.position.z;
+        const maxD = Math.max(o.w || 0, o.d || 0, o.len || 0, (o.r || 0) * 2, o.h || 0, 5);
+        rad = maxD * 0.85 + 3.5;
+      }
+      _pickPt.set(cx, cy, cz);
+      if (ray.distanceSqToPoint(_pickPt) <= rad * rad) candGroups.push(g);
+    }
+  }
+  if (!candGroups.length) return null;
+  const hits = raycaster.intersectObjects(candGroups, true);
   for (const h of hits) {
     if (!isVisibleChain(h.object)) continue;
     const handle = findHandle(h.object);
@@ -2406,6 +2722,7 @@ function prefabFootprint(prefabId) {
   else if (prefabId === 'structures.market.table') { w = d = 1.7; h = 0.85; round = true; }
   else if (prefabId === 'traversal.flag') { w = d = 0.6; h = def.poleH ?? 4.8; }
   else if (prefabId === 'traversal.tightrope') { w = 6; d = 0.4; h = 3.2; }
+  else if (prefabId === 'traversal.ledge') { w = 4; d = 0.3; h = 3.2; }
   else if (prefabId === 'structures.yard.fence') { w = 4; d = 0.3; h = 0.95; }
   else if (prefabId.includes('wall') || prefabId === 'structures.fortification.palisadeWall') { w = Number(def.len ?? 10); d = 0.8; h = Number(def.h ?? 3); }
   else if (prefabId === 'structures.fortification.gate') { w = 5.6; d = 0.9; h = 3.65; }
@@ -2540,7 +2857,7 @@ function surfaceYWorld(x, z) {
   const hits = rc.intersectObject(container, true);
   for (const h of hits) {
     if (!h.object.visible) continue;
-    if (h.object.name === 'ground-paint') continue;
+    if (h.object.name === 'ground-paint' || h.object.userData?.editorPickProxy) continue;
     return h.point.y;
   }
   return map.terrain && world?.rawTerrainHeightAt ? world.rawTerrainHeightAt(x, z) : 0;
@@ -2565,6 +2882,9 @@ function updateDrawPreview(worldPt) {
   if (drawState.mode === 'tightrope') {
     y1 = surfaceYWorld(drawState.start.x, drawState.start.z) + 0.08;
     y2 = surfaceYWorld(end.x, end.z) + 0.08;
+  } else if (drawState.mode === 'ledge' || drawState.mode === 'noclmb') {
+    const ly = Math.max(1.8, surfaceYWorld(drawState.start.x, drawState.start.z));
+    y1 = ly; y2 = ly;
   } else {
     y1 = drawState.start.y + 0.18;
     y2 = (worldPt.y ?? drawState.start.y) + 0.18;
@@ -2577,8 +2897,11 @@ function updateDrawPreview(worldPt) {
   const dots = drawRoot.userData.dots || [];
   if (dots[0]) dots[0].position.set(drawState.start.x, y1, drawState.start.z);
   if (dots[1]) dots[1].position.set(end.x, y2, end.z);
-  drawPreviewMat.color.set(drawState.mode === 'paintline' ? 0xb071ff : 0xffd24a);
-  drawPreviewDotMat.color.set(drawState.mode === 'paintline' ? 0xb071ff : 0xffd24a);
+  const pCol = drawState.mode === 'paintline' ? 0xb071ff
+    : drawState.mode === 'ledge' ? 0x38f2ff
+    : drawState.mode === 'noclmb' ? 0xff4646 : 0xffd24a;
+  drawPreviewMat.color.set(pCol);
+  drawPreviewDotMat.color.set(pCol);
   drawRoot.visible = true;
 }
 
@@ -2624,6 +2947,21 @@ function finishDraw() {
     const y2 = round3(surfaceYWorld(end.x, end.z) + 0.08);
     o = { prefab: 'traversal.tightrope', from: [round3(start.x), y1, round3(start.z)], to: [round3(end.x), y2, round3(end.z)] };
     label = 'Draw tightrope';
+  } else if (st.mode === 'ledge' || st.mode === 'noclmb') {
+    const sy = Math.max(1.8, surfaceYWorld(start.x, start.z));
+    const ly = round3(sy);
+    const isBlock = st.mode === 'noclmb';
+    o = {
+      prefab: 'traversal.ledge',
+      from: [round3(start.x), ly, round3(start.z)],
+      to: [round3(end.x), ly, round3(end.z)],
+      flip: false,
+      mantle: !isBlock,
+      block: isBlock,
+      visible: !isBlock,
+    };
+    label = isBlock ? 'Draw no-climb strip' : 'Draw custom ledge';
+    if (!showLedges) setShowLedges(true);
   }
   if (!o) return;
   map.objects.push(o);
@@ -2780,6 +3118,7 @@ function obbOverlapAmount(a, b) {
 }
 function lintPointFree(x, z, r, ignoreMinY = false) {
   for (const c of world.colliders) {
+    if (c.bridgeDeck || c.navFloor) continue;
     if (!ignoreMinY && (c.minY || 0) > 1.4) continue;
     if (pointInColliderLite(c, x, z, r)) return true;
   }
@@ -2853,21 +3192,40 @@ function runMapLint() {
     }
   }
 
-  // ground reachability flood fill from player spawn
-  const step = 1;
+  // ground reachability flood fill from player spawn (uses spatial hash for O(1) per cell!)
+  const spanM = Math.max(b.maxX - b.minX, b.maxZ - b.minZ);
+  const step = Math.max(1, Math.ceil(spanM / 260));
   const nx = Math.ceil((b.maxX - b.minX) / step) + 1;
   const nz = Math.ceil((b.maxZ - b.minZ) / step) + 1;
   const blocked = new Uint8Array(nx * nz);
-  const barrierRects = world.colliders.filter((c) => (c.minY || 0) < 1.4 && Number.isFinite(c.topY) && c.topY > 0.55);
-  const barrierCircles = world.circles.filter((c) => c.topY > 0.55);
+  const bridgeDecks = world.colliders.filter((c) => c.bridgeDeck);
+  const waterCut = (world.water && world.rawTerrainHeightAt) ? world.water.y - 0.35 : -Infinity;
   const rr = 0.32;
+  const qCols = [], qCirs = [];
   for (let ix = 0; ix < nx; ix++) {
     const x = b.minX + ix * step;
     for (let iz = 0; iz < nz; iz++) {
       const z = b.minZ + iz * step;
       let bl = 0;
-      for (const c of barrierRects) if (pointInColliderLite(c, x, z, rr)) { bl = 1; break; }
-      if (!bl) for (const c of barrierCircles) if (Math.hypot(x - c.x, z - c.z) < c.r + rr) { bl = 1; break; }
+      const colsHere = world.queryColliders ? world.queryColliders(x - rr, z - rr, x + rr, z + rr, qCols) : world.colliders;
+      for (let i = 0; i < colsHere.length; i++) {
+        const c = colsHere[i];
+        if (c.bridgeDeck || c.navFloor || (c.minY || 0) >= 1.4 || !Number.isFinite(c.topY) || c.topY <= 0.55) continue;
+        if (pointInColliderLite(c, x, z, rr)) { bl = 1; break; }
+      }
+      if (!bl) {
+        const cirsHere = world.queryCircles ? world.queryCircles(x - rr, z - rr, x + rr, z + rr, qCirs) : world.circles;
+        for (let i = 0; i < cirsHere.length; i++) {
+          const c = cirsHere[i];
+          if (c.topY <= 0.55) continue;
+          if (Math.hypot(x - c.x, z - c.z) < c.r + rr) { bl = 1; break; }
+        }
+      }
+      if (!bl && waterCut > -1e9 && world.rawTerrainHeightAt(x, z) < waterCut) {
+        let onDeck = false;
+        for (const d of bridgeDecks) if (pointInColliderLite(d, x, z, 0.1)) { onDeck = true; break; }
+        if (!onDeck) bl = 1;
+      }
       blocked[ix * nz + iz] = bl;
     }
   }
@@ -3275,6 +3633,10 @@ window.addEventListener('keydown', (e) => {
     gridGroup.visible = showGrid;
     return;
   }
+  if (e.key === 'l' || e.key === 'L') {
+    setShowLedges(!showLedges);
+    return;
+  }
   if (e.key === 'f' || e.key === 'F') { fitView(); return; }
   if (e.key === 't' || e.key === 'T') { toggleTopView(); return; }
   if (e.key === 'i' || e.key === 'I') {
@@ -3358,11 +3720,13 @@ $('toolDraw').addEventListener('click', () => setTool('draw'));
 $('toolScatter').addEventListener('click', () => setTool('scatter'));
 $('toolPaint').addEventListener('click', () => setTool('paint'));
 $('toolTerrain').addEventListener('click', () => setTool('terrain'));
-for (const m of ['wall', 'fence', 'tightrope', 'paintline']) {
+const DRAW_MODES = ['wall', 'fence', 'tightrope', 'ledge', 'noclmb', 'paintline'];
+for (const m of DRAW_MODES) {
   $('draw_' + m).addEventListener('click', () => {
     drawMode = m;
-    for (const k of ['wall', 'fence', 'tightrope', 'paintline']) $('draw_' + k).classList.toggle('active', k === m);
-    showToast(`Draw mode: ${m}`);
+    for (const k of DRAW_MODES) $('draw_' + k).classList.toggle('active', k === m);
+    if ((m === 'ledge' || m === 'noclmb') && !showLedges) setShowLedges(true);
+    showToast(`Draw mode: ${m === 'noclmb' ? 'no-climb' : m}`);
   });
 }
 $('scatterUseSelected').addEventListener('click', () => {
@@ -3434,6 +3798,9 @@ $('exitFocusBtn').addEventListener('click', () => exitInteriorFocus());
 $('gridToggle').addEventListener('change', (e) => {
   showGrid = e.target.checked;
   gridGroup.visible = showGrid;
+});
+$('ledgesToggle').addEventListener('change', (e) => {
+  setShowLedges(e.target.checked);
 });
 $('snapToggle').addEventListener('change', (e) => { snapToGrid = e.target.checked; });
 $('gridSizeSelect').addEventListener('change', (e) => {
@@ -3511,13 +3878,23 @@ function animate() {
       updateCamera();
     }
   }
-  if (terrainState) applyTerrainBrush(dt);
-  if (interiorFocus) updateInteriorFocusCutaway();
+  if (terrainState) { applyTerrainBrush(dt); editorNeedsRender = true; }
+  if (interiorFocus) { updateInteriorFocusCutaway(); editorNeedsRender = true; }
   if (paintDirty && paintTexture) {
     paintTexture.needsUpdate = true;
     paintDirty = false;
+    editorNeedsRender = true;
   }
-  renderer.render(scene, camera);
+  if (dragState || drawState || paintState || scatterState || orbitState || panState || boxSelectState || moveKeys.size) {
+    editorNeedsRender = true;
+  }
+  // Render immediately whenever active/dirty, plus gentle 4 Hz safety refresh
+  // while idle so laptop fans stay quiet without ever showing a stale frame.
+  if (editorNeedsRender || now - lastRenderT > 250) {
+    editorNeedsRender = false;
+    lastRenderT = now;
+    renderer.render(scene, camera);
+  }
 }
 
 function resizeObserverInit() {

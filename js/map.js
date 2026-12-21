@@ -12,6 +12,7 @@
 // finds that roof's height even if it sits further down this list.
 
 import { MARKET_TOWN } from './maps/market-town.js';
+import { GHOST_COAST, GHOST_COAST_PORT, GHOST_COAST_CASTLE } from './maps/ghost-coast/index.js';
 
 const VILLAGE = {
   name: 'Zombie Power Fantasy village',
@@ -134,6 +135,9 @@ const VILLAGE = {
 export const MAPS = {
   village: VILLAGE,
   'market-town': MARKET_TOWN,
+  'ghost-coast': GHOST_COAST,
+  'ghost-coast-port': GHOST_COAST_PORT,
+  'ghost-coast-castle': GHOST_COAST_CASTLE,
 };
 
 export const DRAFT_PREFIX = 'zpf.map.draft.v1.';
@@ -145,6 +149,9 @@ export function normalizeMapId(name) {
 export function resolveBuiltinMapId(name) {
   const key = normalizeMapId(name);
   if (key === 'town' || key === 'market') return 'market-town';
+  if (key === 'ghost' || key === 'coast' || key === 'ghostcoast') return 'ghost-coast';
+  if (key === 'port' || key === 'old-city') return 'ghost-coast-port';
+  if (key === 'castle' || key === 'citadel') return 'ghost-coast-castle';
   return MAPS[key] ? key : null;
 }
 

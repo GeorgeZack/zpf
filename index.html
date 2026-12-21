@@ -4,7 +4,6 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>ZPF — Zombie Power Fantasy</title>
-<link rel="preload" as="image" href="assets/zombies/zombie-atlas.png">
 <link rel="stylesheet" href="css/style.css">
 <script type="importmap">
 {
@@ -53,6 +52,18 @@
   <div class="dbg-head"><span>Debug Stats</span><span class="dbg-key">F1</span></div>
   <div id="debugText"></div>
 </div>
+<div id="topRightControls">
+  <div id="topRightRow">
+    <button id="testSpeedBtn" class="dbg-btn" type="button" title="Cycle simulation speed (1x / 2x / 4x / 10x)">1×</button>
+    <button id="debugToggleBtn" class="dbg-btn" type="button" aria-pressed="false" title="Toggle debug stats &amp; tools (F1)">STATS</button>
+  </div>
+  <div id="debugSubMenu" aria-hidden="true">
+    <button id="btnDbgGrid" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle sector grid outlines (V)">GRID</button>
+    <button id="btnDbgBoxes" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle collision boxes (B)">BOXES</button>
+    <button id="btnDbgSight" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle zombie sightlines (K)">SIGHT</button>
+    <button id="btnDbgCam" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle 1st / 3rd person camera (T)">1ST</button>
+  </div>
+</div>
 <div id="testHud"></div>
 <button id="swarmDebugBtn" type="button" title="Debug: add 100 more flow-field zombies (H) — press repeatedly to stack">Swarm +100</button>
 
@@ -74,7 +85,8 @@
     <div class="controls">
       <span><b>WASD</b> move</span>
       <span><b>Shift</b> sprint</span>
-      <span><b>C</b> sneak</span>
+      <span><b>C</b> crouch</span>
+      <span><b>Z / Ctrl</b> prone</span>
       <span><b>Mouse</b> look</span>
       <span><b>Space</b> jump / climb</span>
       <span><b>LMB / F</b> punch</span>

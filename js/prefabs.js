@@ -19,7 +19,7 @@
 // buildCatalog so it can be exposed at runtime for map authoring.
 
 import * as THREE from 'three';
-import { woodTexture } from './textures.js';
+import { woodTexture, makeCanvas } from './textures.js';
 
 // Cache solid-colour materials per catalog build. Prefabs create hundreds of
 // same-coloured boxes/cylinders; sharing the material lets the runtime
@@ -79,6 +79,28 @@ export function createCatalog(ctx) {
   const darkGlassMat = std({ color: 0x1c2228, roughness: 0.35, metalness: 0.1, emissive: 0x0b1520, emissiveIntensity: 0.4 });
   const brownWoodMat = std({ color: 0x6d5439, roughness: 0.95 });
   const greyStoneMat = std({ color: 0x85837c, roughness: 1 });
+  // 1600s/1700s Dutch / Scandinavian / Baltic Hanseatic palette
+  const copperMat = std({ color: 0x4e8070, roughness: 0.55, metalness: 0.25 });
+  const copperDarkMat = std({ color: 0x3b6357, roughness: 0.65, metalness: 0.22 });
+  const sandstoneMat = std({ color: 0xc8bfa8, roughness: 0.92 });
+  const terracottaRoofMat = std({ color: 0x8a422e, roughness: 0.92 });
+  const dutchSlateRoofMat = std({ color: 0x343b42, roughness: 0.88 });
+  const HANSA_TONES = {
+    brick: 0x8c4536,
+    ochre: 0xc6a35a,
+    sage: 0x64786a,
+    slate: 0x556470,
+    cream: 0xc9bfaa,
+    terracotta: 0xa5583c,
+  };
+  const HANSA_MINIMAP = {
+    brick: '#a05544',
+    ochre: '#c9a964',
+    sage: '#6d8273',
+    slate: '#637380',
+    cream: '#cec5b2',
+    terracotta: '#b36648',
+  };
 
   const WALL_COLORS = {
     timber: 0xc4b493, stone: 0x8d8b84, stone2: 0x7d807c, wood: 0x766149,
@@ -121,6 +143,63 @@ export function createCatalog(ctx) {
     return mat;
   }
 
+  const _unitBox = new THREE.BoxGeometry(1, 1, 1);
+  const _ubPos = _unitBox.attributes.position.array;
+  const _ubNorm = _unitBox.attributes.normal.array;
+  const _ubUv = _unitBox.attributes.uv.array;
+  const _ubIdx = _unitBox.index.array;
+  const _tmpM4 = new THREE.Matrix4();
+  const _tmpQ = new THREE.Quaternion();
+  const _tmpE = new THREE.Euler();
+  const _tmpP = new THREE.Vector3();
+  const _tmpS = new THREE.Vector3();
+  const _tmpV = new THREE.Vector3();
+  const _tmpN = new THREE.Vector3();
+
+  // Pack multiple boxes into a single BufferGeometry & Mesh so large 1:1 cities
+  // render in 10-20x fewer draw calls in both the editor and game runtime.
+  function addMergedBoxes(parent, specs, mat, opts = {}) {
+    if (!specs.length) return null;
+    const vPer = 24, iPer = 36;
+    const n = specs.length;
+    const pos = new Float32Array(n * vPer * 3);
+    const norm = new Float32Array(n * vPer * 3);
+    const uv = new Float32Array(n * vPer * 2);
+    const idx = n * vPer > 65535 ? new Uint32Array(n * iPer) : new Uint16Array(n * iPer);
+    for (let b = 0; b < n; b++) {
+      const s = specs[b];
+      _tmpE.set(s.rx || 0, s.ry || 0, s.rz || 0);
+      _tmpQ.setFromEuler(_tmpE);
+      _tmpP.set(s.x || 0, s.y || 0, s.z || 0);
+      _tmpS.set(s.w, s.h, s.d);
+      _tmpM4.compose(_tmpP, _tmpQ, _tmpS);
+      const vOff = b * vPer;
+      for (let v = 0; v < vPer; v++) {
+        _tmpV.set(_ubPos[v * 3], _ubPos[v * 3 + 1], _ubPos[v * 3 + 2]).applyMatrix4(_tmpM4);
+        const o3 = (vOff + v) * 3;
+        pos[o3] = _tmpV.x; pos[o3 + 1] = _tmpV.y; pos[o3 + 2] = _tmpV.z;
+        _tmpN.set(_ubNorm[v * 3], _ubNorm[v * 3 + 1], _ubNorm[v * 3 + 2]).applyQuaternion(_tmpQ);
+        norm[o3] = _tmpN.x; norm[o3 + 1] = _tmpN.y; norm[o3 + 2] = _tmpN.z;
+        const o2 = (vOff + v) * 2;
+        uv[o2] = _ubUv[v * 2]; uv[o2 + 1] = _ubUv[v * 2 + 1];
+      }
+      const iOff = b * iPer;
+      for (let k = 0; k < iPer; k++) idx[iOff + k] = _ubIdx[k] + vOff;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    geo.computeBoundingSphere();
+    const m = new THREE.Mesh(geo, mat);
+    m.castShadow = opts.cast !== false;
+    m.receiveShadow = opts.receive !== false;
+    if (opts.userData) Object.assign(m.userData, opts.userData);
+    parent.add(m);
+    return m;
+  }
+
   function addBox(parent, w, h, d, mat, x, y, z, opts = {}) {
     const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
     m.position.set(x, y, z);
@@ -161,36 +240,26 @@ export function createCatalog(ctx) {
     ridge.userData.cutawayRoof = true;
   }
 
-  // Purple climb markings. When the roof overhangs (overhang > 0) the lip
-  // strips sit along the two eave overhang edges (the grabbable overhangs);
-  // gable-end strips stay on the sheer gable walls and are not overhang grabs.
-  // Purple zigzag handholds stay on the south & east wall faces.
+  // Purple climb markings packed into ONE single merged mesh per building.
   function addClimbGuidesLocal(g, w, d, h, overhang = ROOF_OVERHANG) {
-    const guide = (bw, bh, bd, mat, x, y, z, opts = {}) => {
-      const m = addBox(g, bw, bh, bd, mat, x, y, z, opts);
-      m.userData.cutawayGuides = true;
-      return m;
-    };
+    const boxes = [];
     const rw = w + overhang * 2, rd = d + overhang * 2;
     if (overhang > 0.01) {
-      // Eave overhang grip lips (south / north)
-      guide(rw * 0.94, 0.08, 0.1, climbGuideMat, 0, h - 0.05, rd / 2 + 0.03, { cast: false });
-      guide(rw * 0.94, 0.08, 0.1, climbGuideMat, 0, h - 0.05, -rd / 2 - 0.03, { cast: false });
+      boxes.push({ w: rw * 0.94, h: 0.08, d: 0.1, x: 0, y: h - 0.05, z: rd / 2 + 0.03 });
+      boxes.push({ w: rw * 0.94, h: 0.08, d: 0.1, x: 0, y: h - 0.05, z: -rd / 2 - 0.03 });
     } else {
-      // No overhang (e.g. flat tower cap): strips sit on the wall faces.
-      guide(w * 0.98, 0.13, 0.1, climbGuideMat, 0, h - 0.1, d / 2 + 0.05, { cast: false });
-      guide(w * 0.98, 0.13, 0.1, climbGuideMat, 0, h - 0.1, -d / 2 - 0.05, { cast: false });
+      boxes.push({ w: w * 0.98, h: 0.13, d: 0.1, x: 0, y: h - 0.1, z: d / 2 + 0.05 });
+      boxes.push({ w: w * 0.98, h: 0.13, d: 0.1, x: 0, y: h - 0.1, z: -d / 2 - 0.05 });
     }
-    // Gable-wall top strips (sheer sides)
-    guide(0.1, 0.13, d * 0.98, climbGuideMat, w / 2 + 0.05, h - 0.1, 0, { cast: false });
-    guide(0.1, 0.13, d * 0.98, climbGuideMat, -w / 2 - 0.05, h - 0.1, 0, { cast: false });
-    // Purple handholds on the south & east wall faces
+    boxes.push({ w: 0.1, h: 0.13, d: d * 0.98, x: w / 2 + 0.05, y: h - 0.1, z: 0 });
+    boxes.push({ w: 0.1, h: 0.13, d: d * 0.98, x: -w / 2 - 0.05, y: h - 0.1, z: 0 });
     const offS = Math.min(w * 0.25, 1.8), offE = Math.min(d * 0.25, 1.8);
     for (let y = 0.75, i = 0; y < h - 0.3; y += 0.55, i++) {
       const zig = (i % 2) ? 0.2 : -0.2;
-      guide(0.38, 0.13, 0.09, climbGuideMat, offS + zig, y, d / 2 + 0.06, { cast: false, rz: zig });
-      guide(0.09, 0.13, 0.38, climbGuideMat, w / 2 + 0.06, y, offE + zig, { cast: false, rx: zig });
+      boxes.push({ w: 0.38, h: 0.13, d: 0.09, x: offS + zig, y, z: d / 2 + 0.06, rz: zig });
+      boxes.push({ w: 0.09, h: 0.13, d: 0.38, x: w / 2 + 0.06, y, z: offE + zig, rx: zig });
     }
+    addMergedBoxes(g, boxes, climbGuideMat, { cast: false, userData: { cutawayGuides: true } });
   }
 
   // Buildings and gates support quarter-turn rotation (0, 90, 180, 270 deg):
@@ -247,7 +316,7 @@ export function createCatalog(ctx) {
     addBox(g, 0.12, 1.1, 0.12, bronzeMat, lx, top + 0.55, lz).userData.cutawayRoof = true;
     addBox(g, 0.55, 0.12, 0.12, bronzeMat, lx, top + 0.65, lz).userData.cutawayRoof = true;
   }
-  // Simple facade read: dark door + shuttered/slit windows in solid colours.
+  // Simple facade read: dark door + merged window mesh in solid colours.
   function addFacadeDetails(g, w, d, h, style) {
     const church = style === 'church' || style === 'monastery';
     const castle = style === 'castle' || style === 'military';
@@ -255,26 +324,27 @@ export function createCatalog(ctx) {
     const doorH = Math.min(church ? 2.6 : 1.95, h * 0.62);
     addBox(g, doorW, doorH, 0.08, darkWoodMat, 0, doorH / 2, d / 2 + 0.02, { cast: false });
     if (church) addBox(g, doorW * 1.25, 0.16, 0.1, stoneDarkMat, 0, doorH + 0.08, d / 2 + 0.02, { cast: false });
-    const winMat = darkGlassMat;
     const winW = church ? 0.42 : castle ? 0.2 : 0.62;
     const winH = church ? Math.min(2.0, h * 0.34) : castle ? 0.58 : Math.min(1.0, h * 0.25);
     const winY = h * (church ? 0.62 : 0.58);
+    const winBoxes = [];
     const frontN = Math.max(1, Math.floor((w - 1.6) / 2.4));
     for (let i = 0; i < frontN; i++) {
       const x = frontN === 1 ? 0 : -w * 0.32 + (i / (frontN - 1)) * w * 0.64;
       if (Math.abs(x) > doorW * 0.7) {
-        addBox(g, winW, winH, 0.07, winMat, x, winY, d / 2 + 0.015, { cast: false });
-        addBox(g, winW, winH, 0.07, winMat, x, winY, -d / 2 - 0.015, { cast: false });
+        winBoxes.push({ w: winW, h: winH, d: 0.07, x, y: winY, z: d / 2 + 0.015 });
+        winBoxes.push({ w: winW, h: winH, d: 0.07, x, y: winY, z: -d / 2 - 0.015 });
       } else if (!church) {
-        addBox(g, winW, winH, 0.07, winMat, x + winW * 1.2, winY + winH * 0.45, d / 2 + 0.015, { cast: false });
+        winBoxes.push({ w: winW, h: winH, d: 0.07, x: x + winW * 1.2, y: winY + winH * 0.45, z: d / 2 + 0.015 });
       }
     }
     const sideN = Math.max(1, Math.floor((d - 1.6) / 2.6));
     for (let i = 0; i < sideN; i++) {
       const z = sideN === 1 ? 0 : -d * 0.3 + (i / (sideN - 1)) * d * 0.6;
-      addBox(g, 0.07, winH, winW, winMat, w / 2 + 0.015, winY, z, { cast: false });
-      addBox(g, 0.07, winH, winW, winMat, -w / 2 - 0.015, winY, z, { cast: false });
+      winBoxes.push({ w: 0.07, h: winH, d: winW, x: w / 2 + 0.015, y: winY, z });
+      winBoxes.push({ w: 0.07, h: winH, d: winW, x: -w / 2 - 0.015, y: winY, z });
     }
+    addMergedBoxes(g, winBoxes, darkGlassMat, { cast: false });
   }
 
   // Local-offset oriented collider (arbitrary yaw) for buildings/interiors.
@@ -386,7 +456,7 @@ export function createCatalog(ctx) {
       wallH: g.position.y + h, roofH, ry, hollow: !!o.hollow,
     });
     const fp = rotatedFootprint(o, w, d);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: fp.w, d: fp.d, color: MINIMAP_COLORS[style] || '#aa9' });
+    ctx.minimapRects.push({ x: o.x, z: o.z, w, d, ry, color: MINIMAP_COLORS[style] || '#aa9' });
   }
 
   function buildTower(o, g, style = 'church') {
@@ -421,32 +491,39 @@ export function createCatalog(ctx) {
       hollow: !!o.hollow, tower: true,
     });
     const fp = rotatedFootprint(o, w, d);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: fp.w, d: fp.d, color: MINIMAP_COLORS[style] || '#b0a696' });
+    ctx.minimapRects.push({ x: o.x, z: o.z, w, d, ry, color: MINIMAP_COLORS[style] || '#b0a696' });
   }
 
   // ============================================================ STRUCTURES
+  function wallAngle(o) {
+    if (Number.isFinite(o.ry)) return o.ry;
+    return o.axis === 'z' ? Math.PI / 2 : 0;
+  }
+
   function buildWall(o, g) {
-    const len = o.len, h = o.h ?? 2.3, thick = 0.7;
-    const alongZ = o.axis === 'z';
-    if (alongZ) g.rotation.y = Math.PI / 2; // local X runs along world Z
+    const len = o.len, h = o.h ?? 2.3, thick = o.thick ?? 0.7;
+    const ry = wallAngle(o);
+    g.rotation.y = ry;
     const wallM = styleWall('stone');
     addBox(g, len, h, thick, wallM, 0, h / 2, 0);
-    const cap = addBox(g, len, 0.22, 1.0, stoneDarkMat, 0, h + 0.1, 0);
+    const cap = addBox(g, len, 0.22, thick + 0.3, stoneDarkMat, 0, h + 0.1, 0);
     cap.castShadow = false;
-    // purple top ledge strip — run/climb along the wall
-    addBox(g, len, 0.09, 0.24, climbGuideMat, 0, h + 0.26, 0, { cast: false });
-    // purple handholds up the inner face for jumping onto the wall
+    // purple top ledge strip + handholds merged into 1 single mesh
+    const guides = [{ w: len, h: 0.09, d: 0.24, x: 0, y: h + 0.26, z: 0 }];
     for (let x = -len / 2 + 1.2, i = 0; x < len / 2 - 0.8; x += 3.2, i++) {
       const side = i % 2 ? 1 : -1;
       const y = 0.75 + (i % 3) * 0.45;
-      addBox(g, 0.38, 0.13, 0.09, climbGuideMat, x, y, side * (thick / 2 + 0.06), { cast: false, rz: 0.2 * side });
+      guides.push({ w: 0.38, h: 0.13, d: 0.09, x, y, z: side * (thick / 2 + 0.06), rz: 0.2 * side });
     }
-    ctx.addCollider(o.x, o.z, alongZ ? thick : len, alongZ ? len : thick, h + 0.2);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: alongZ ? thick : len, d: alongZ ? len : thick, color: '#6e6a64' });
+    addMergedBoxes(g, guides, climbGuideMat, { cast: false });
+    ctx.addCollider(o.x, o.z, len, thick, h + 0.2, 0, ry);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: len, d: thick, ry, color: '#6e6a64' });
   }
 
   function buildGate(o, g) {
     const postH = 3.3;
+    const ry = o.ry || 0;
+    g.rotation.y = ry;
     [-2.3, 2.3].forEach(gx => {
       addBox(g, 0.9, postH, 0.9, styleWall('stone'), gx, postH / 2, 0);
       addBox(g, 1.2, 0.3, 1.2, stoneDarkMat, gx, postH + 0.1, 0);
@@ -454,14 +531,12 @@ export function createCatalog(ctx) {
     });
     addBox(g, 5.6, 0.55, 0.8, darkWoodMat, 0, 3.35, 0);
     addBox(g, 5.6, 0.07, 0.6, climbGuideMat, 0, 3.65, 0, { cast: false }); // purple lintel top
-    const qt = quarterTurn(o);
-    const c = Math.cos(qt.ry), s = Math.sin(qt.ry);
     [-2.3, 2.3].forEach(lx => {
-      // local +X rotates to (cos, -sin) in world XZ
-      ctx.addCollider(o.x + lx * c, o.z - lx * s, 0.9, 0.9, postH + 0.25);
+      addLocalObbCollider(o, lx, 0, 0.9, 0.9, postH + 0.25, 0);
     });
     // Lintel: solid overhead beam (minY), walk under it freely, run across the top.
-    ctx.addCollider(o.x, o.z, qt.odd ? 0.8 : 5.6, qt.odd ? 5.6 : 0.8, 3.62, 3.07);
+    addLocalObbCollider(o, 0, 0, 5.6, 0.8, 3.62, 3.07);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 5.6, d: 0.9, ry, color: '#7a756d' });
   }
 
   function buildWell(o, g) {
@@ -534,7 +609,7 @@ export function createCatalog(ctx) {
     [0.55, 0.82].forEach(hy => {
       addBox(g, len, 0.07, 0.05, darkWoodMat, (x1 + x2) / 2, hy, (z1 + z2) / 2, { ry: -ang, cast: false });
     });
-    ctx.addCollider((x1 + x2) / 2, (z1 + z2) / 2, Math.abs(x2 - x1) || 0.2, Math.abs(z2 - z1) || 0.2, 0.95);
+    ctx.addCollider((x1 + x2) / 2, (z1 + z2) / 2, Math.max(0.2, len), 0.2, 0.95, 0, -ang);
   }
 
   function buildGravestone(o, g) {
@@ -621,6 +696,55 @@ export function createCatalog(ctx) {
     ctx.minimapRects.push({ x: (A.x + B.x) / 2, z: (A.z + B.z) / 2, w: 0.5, d: 0.5, color: '#8b3dff' });
   }
 
+  // Editor-authored climbable ledge / mid-wall handhold OR no-climb damage strip.
+  // Works on arbitrary building geometry (walls, curved towers, trim, windowsills).
+  function buildLedge(o, g) {
+    const f = o.from || [0, 3.2, 0];
+    const t = o.to || [4, 3.2, 0];
+    const x1 = f[0], z1 = f[2], x2 = t[0], z2 = t[2];
+    const topY = Number.isFinite(f[1]) ? f[1] : 3.2;
+    const dx = x2 - x1, dz = z2 - z1;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.25) return;
+    const flip = !!o.flip;
+    const mantle = o.mantle !== false;
+    const block = !!o.block;
+    ctx.addLedge({ x1, z1, x2, z2, topY, flip, mantle, block });
+
+    // Optional architectural handhold trim in-game (hidden when block=true or visible=false).
+    const yaw = Math.atan2(-dz, dx);
+    const mx = (x1 + x2) * 0.5, mz = (z1 + z2) * 0.5;
+    if (!block && o.visible !== false) {
+      const beam = new THREE.Mesh(
+        new THREE.BoxGeometry(len, 0.11, 0.14),
+        mantle ? climbGuideMat : poleWoodMat,
+      );
+      beam.position.set(mx, topY - 0.055, mz);
+      beam.rotation.y = yaw;
+      beam.castShadow = true;
+      beam.receiveShadow = true;
+      g.add(beam);
+      // Small brackets at ends so handholds read naturally on masonry/wood walls.
+      const tx = dx / len, tz = dz / len;
+      for (const u of [0.12, Math.max(0.12, len - 0.12)]) {
+        const br = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.16, 0.18), ironMat);
+        br.position.set(x1 + tx * u, topY - 0.08, z1 + tz * u);
+        br.rotation.y = yaw;
+        g.add(br);
+      }
+    } else {
+      // Invisible functional hit proxy so the editor can still raycast/select it easily.
+      const proxy = new THREE.Mesh(
+        new THREE.BoxGeometry(len, 0.18, 0.22),
+        new THREE.MeshBasicMaterial({ visible: false }),
+      );
+      proxy.position.set(mx, topY, mz);
+      proxy.rotation.y = yaw;
+      proxy.userData.editorPickProxy = true;
+      g.add(proxy);
+    }
+  }
+
   function buildFlag(o, g) {
     const x = o.x, z = o.z;
     const baseY = o.baseY !== undefined ? o.baseY : ctx.surfaceHeightAt(x, z);
@@ -656,6 +780,202 @@ export function createCatalog(ctx) {
 
   function buildPickupHerb(o) {
     ctx.addPickup(o.x, o.z);
+  }
+
+  // ============================================================ HANSEATIC / BALTIC RENAISSANCE PREFABS
+  // Single shared grayscale Hanseatic facade texture (tinted via mat.color!)
+  // so batchStaticWorld folds ALL 6 brick/ochre/sage/slate/cream/terracotta
+  // tones into ONE vertex-colored draw call per chunk!
+  const hansaBaseTex = {};
+  function getHansaFacadeTex(isWarehouse) {
+    const k = isWarehouse ? 'w' : 'h';
+    if (hansaBaseTex[k]) return hansaBaseTex[k];
+    const c = makeCanvas(256, 256);
+    const x = c.getContext('2d');
+    // Light neutral base so mat.color tints cleanly to brick/ochre/sage/etc.
+    x.fillStyle = '#ecebe6';
+    x.fillRect(0, 0, 256, 256);
+    // Subtle masonry courses
+    x.fillStyle = 'rgba(0,0,0,0.09)';
+    for (let y = 0; y < 232; y += 8) x.fillRect(0, y, 256, 1.5);
+    x.fillStyle = 'rgba(255,255,255,0.12)';
+    for (let y = 4; y < 232; y += 16) x.fillRect(0, y, 256, 1.5);
+    // Pale plinth & floor stringcourses
+    x.fillStyle = '#ffffff';
+    x.fillRect(0, 232, 256, 24);
+    x.fillStyle = 'rgba(0,0,0,0.22)';
+    x.fillRect(0, 231, 256, 2);
+    for (const fy of [78, 154]) {
+      x.fillStyle = '#ffffff';
+      x.fillRect(0, fy, 256, 5);
+      x.fillStyle = 'rgba(0,0,0,0.18)';
+      x.fillRect(0, fy + 5, 256, 2);
+    }
+    // 3 storeys x 4 columns of tall Dutch/Nordic windows (or warehouse shutters)
+    const cols = [26, 86, 146, 206];
+    const rows = [16, 94, 170];
+    for (let r = 0; r < rows.length; r++) {
+      for (let col = 0; col < cols.length; col++) {
+        const wx = cols[col], wy = rows[r];
+        const isDoor = r === 2 && col === 1;
+        const isLoad = isWarehouse && col === 2;
+        if (isDoor) {
+          x.fillStyle = '#ffffff';
+          x.fillRect(wx - 4, wy - 4, 34, 66);
+          x.fillStyle = '#3a2d24';
+          x.fillRect(wx, wy, 26, 62);
+          continue;
+        }
+        if (isLoad) {
+          x.fillStyle = '#473629';
+          x.fillRect(wx - 3, wy, 32, 50);
+          x.strokeStyle = '#221a14';
+          x.lineWidth = 2;
+          x.strokeRect(wx - 2, wy + 1, 30, 48);
+          x.beginPath(); x.moveTo(wx + 13, wy); x.lineTo(wx + 13, wy + 50); x.stroke();
+          continue;
+        }
+        x.fillStyle = '#ffffff';
+        x.fillRect(wx - 3, wy - 4, 30, 4);
+        x.fillRect(wx - 3, wy + 44, 30, 5);
+        x.fillStyle = '#232c36';
+        x.fillRect(wx, wy, 24, 44);
+        x.strokeStyle = '#d8d5cc';
+        x.lineWidth = 1.6;
+        x.beginPath();
+        x.moveTo(wx + 12, wy); x.lineTo(wx + 12, wy + 44);
+        x.moveTo(wx, wy + 22); x.lineTo(wx + 24, wy + 22);
+        x.stroke();
+      }
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = 2;
+    hansaBaseTex[k] = tex;
+    return tex;
+  }
+
+  const hansaFacadeMats = new Map();
+  function hansaFacadeMat(toneKey, isWarehouse = false) {
+    const key = `${toneKey}:${isWarehouse ? 1 : 0}`;
+    let m = hansaFacadeMats.get(key);
+    if (m) return m;
+    const hex = HANSA_TONES[toneKey] ?? HANSA_TONES.brick;
+    m = new THREE.MeshStandardMaterial({
+      color: hex,
+      map: getHansaFacadeTex(isWarehouse),
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+    hansaFacadeMats.set(key, m);
+    return m;
+  }
+
+  // Stepped gables packed into just 2 merged meshes (wall steps + sandstone caps)
+  function addSteppedGablesLocal(g, w, d, h, roofH, wallM, trimM) {
+    const steps = 4;
+    const thick = 0.28;
+    const wallBoxes = [];
+    const capBoxes = [];
+    for (const sx of [-1, 1]) {
+      const gx = sx * (w / 2 - thick * 0.35);
+      for (let i = 0; i < steps; i++) {
+        const f0 = i / steps;
+        const sw = (d + 0.3) * (1 - f0 * 0.82);
+        const sh = (roofH / steps) + 0.38;
+        const sy = h + f0 * roofH + sh * 0.44;
+        wallBoxes.push({ w: thick, h: sh, d: sw, x: gx, y: sy, z: 0 });
+        capBoxes.push({ w: thick + 0.08, h: 0.1, d: sw + 0.08, x: gx, y: sy + sh / 2 + 0.04, z: 0 });
+      }
+      capBoxes.push({ w: thick + 0.1, h: 0.32, d: 0.55, x: gx, y: h + roofH + 0.32, z: 0 });
+    }
+    addMergedBoxes(g, wallBoxes, wallM, { cast: true, userData: { cutawayRoof: true } });
+    addMergedBoxes(g, capBoxes, trimM, { cast: false, userData: { cutawayRoof: true } });
+  }
+
+  function buildHansaHouse(o, g, opts = {}) {
+    const w = o.w, d = o.d, h = o.h, roofH = o.roofH;
+    const ry = o.ry || 0;
+    const toneKey = HANSA_TONES[o.tone] ? o.tone : 'brick';
+    const wallM = std({ color: HANSA_TONES[toneKey], roughness: 0.92 });
+    const facadeM = hansaFacadeMat(toneKey, !!opts.warehouse);
+    const rMat = opts.copperRoof ? copperMat
+      : (toneKey === 'ochre' || toneKey === 'cream' || toneKey === 'sage') ? terracottaRoofMat
+        : dutchSlateRoofMat;
+
+    if (o.hollow) {
+      buildHollowShell(g, o, wallM, h, 'brick');
+    } else {
+      const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), facadeM);
+      body.position.y = h / 2;
+      body.castShadow = true; body.receiveShadow = true;
+      g.add(body);
+    }
+    addRoofLocal(g, w, d, roofH, h, wallM, rMat);
+    if (opts.steppedGables !== false) addSteppedGablesLocal(g, w, d, h, roofH, wallM, sandstoneMat);
+    if (opts.warehouse) {
+      // Projecting Hanseatic timber hoist beams merged cleanly
+      const beams = [], grips = [];
+      for (const sx of [-1, 1]) {
+        beams.push({ w: 1.75, h: 0.18, d: 0.18, x: sx * (w / 2 + 0.8), y: h + roofH * 0.72, z: 0 });
+        grips.push({ w: 0.24, h: 0.24, d: 0.24, x: sx * (w / 2 + 1.6), y: h + roofH * 0.72, z: 0 });
+        grips.push({ w: 0.06, h: 1.5, d: 0.06, x: sx * (w / 2 + 1.55), y: h + roofH * 0.72 - 0.8, z: 0 });
+      }
+      addMergedBoxes(g, beams, darkWoodMat, { cast: false, userData: { cutawayRoof: true } });
+      addMergedBoxes(g, grips, climbGuideMat, { cast: false, userData: { cutawayRoof: true } });
+    }
+    if (opts.cupola) {
+      const baseTop = h + roofH;
+      addCyl(g, 1.35, 1.45, 1.6, sandstoneMat, 0, baseTop + 0.7, 0, 8).userData.cutawayRoof = true;
+      addCyl(g, 0.95, 1.05, 1.4, darkGlassMat, 0, baseTop + 1.9, 0, 8).userData.cutawayRoof = true;
+      addCone(g, 1.45, 2.2, copperMat, 0, baseTop + 3.55, 0, 8).userData.cutawayRoof = true;
+      addCyl(g, 0.05, 0.09, 1.8, goldMat, 0, baseTop + 5.2, 0, 6).userData.cutawayRoof = true;
+    }
+    if (opts.onionDome) {
+      const baseTop = h + roofH;
+      addCyl(g, 1.15, 1.25, 1.8, wallM, 0, baseTop + 0.8, 0, 10).userData.cutawayRoof = true;
+      const bulb = addSphere(g, 1.45, copperMat, 0, baseTop + 2.45, 0, 10);
+      bulb.scale.set(1, 0.92, 1);
+      bulb.userData.cutawayRoof = true;
+      addCone(g, 1.15, 1.7, copperDarkMat, 0, baseTop + 3.65, 0, 10).userData.cutawayRoof = true;
+      addCyl(g, 0.05, 0.07, 1.35, goldMat, 0, baseTop + 4.9, 0, 6).userData.cutawayRoof = true;
+      addMergedBoxes(g, [
+        { w: 0.62, h: 0.09, d: 0.09, x: 0, y: baseTop + 5.05, z: 0 },
+        { w: 0.42, h: 0.08, d: 0.08, x: 0, y: baseTop + 4.65, z: 0, rz: 0.35 },
+      ], goldMat, { cast: false, userData: { cutawayRoof: true } });
+    }
+    addClimbGuidesLocal(g, w, d, h);
+    if (!o.hollow) ctx.addCollider(o.x, o.z, w, d, h, 0, ry);
+    ctx.buildingProfiles.push({
+      x: o.x, z: o.z, w, d,
+      roofW: w + ROOF_OVERHANG * 2, roofD: d + ROOF_OVERHANG * 2,
+      wallH: g.position.y + h, roofH, ry, hollow: !!o.hollow,
+    });
+    ctx.minimapRects.push({ x: o.x, z: o.z, w, d, ry, color: opts.copperRoof ? '#4e8070' : (HANSA_MINIMAP[toneKey] || '#a05544') });
+  }
+
+  function buildQuayWall(o, g) {
+    const len = o.len ?? 12, h = o.h ?? 1.2, thick = o.thick ?? 1.4;
+    const ry = wallAngle(o);
+    g.rotation.y = ry;
+    const stoneM = styleWall('stone2');
+    const subDepth = 2.6;
+    const totH = h + subDepth;
+    addBox(g, len, totH, thick, stoneM, 0, h - totH / 2, 0);
+    addBox(g, len, 0.2, thick + 0.16, stoneDarkMat, 0, h + 0.06, 0, { cast: false });
+    if (o.bollards !== false) {
+      const nB = Math.max(2, Math.floor(len / 6.5) + 1);
+      const bSpecs = [];
+      for (let i = 0; i < nB; i++) {
+        const bx = -len / 2 + 1.0 + (len - 2.0) * (nB === 1 ? 0.5 : i / (nB - 1));
+        bSpecs.push({ w: 0.34, h: 0.55, d: 0.34, x: bx, y: h + 0.32, z: 0 });
+      }
+      addMergedBoxes(g, bSpecs, ironMat, { cast: false });
+    }
+    const c = ctx.addCollider(o.x, o.z, len, thick, h + 0.16, -subDepth, ry);
+    c.navFloor = h <= 0.55;
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: len, d: thick, ry, color: '#7a7770' });
   }
 
   // ============================================================ MEDIEVAL CATALOG BUILDERS
@@ -705,8 +1025,8 @@ export function createCatalog(ctx) {
   // ---------- fortifications ----------
   function buildPalisadeWall(o, g) {
     const len = o.len ?? 10, h = o.h ?? 2.2, thick = 0.58;
-    const alongZ = o.axis === 'z';
-    if (alongZ) g.rotation.y = Math.PI / 2;
+    const ry = wallAngle(o);
+    g.rotation.y = ry;
     const n = Math.max(2, Math.floor(len / 0.72));
     const step = len / n;
     for (let i = 0; i < n; i++) {
@@ -718,28 +1038,30 @@ export function createCatalog(ctx) {
     addBox(g, len, 0.12, 0.12, darkWoodMat, 0, h * 0.32, thick * 0.45);
     addBox(g, len, 0.12, 0.12, darkWoodMat, 0, h * 0.32, -thick * 0.45);
     addBox(g, len * 0.94, 0.08, 0.12, climbGuideMat, 0, h + 0.04, 0, { cast: false });
-    ctx.addCollider(o.x, o.z, alongZ ? thick : len, alongZ ? len : thick, h + 0.05);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: alongZ ? thick : len, d: alongZ ? len : thick, color: '#80694b' });
+    ctx.addCollider(o.x, o.z, len, thick, h + 0.05, 0, ry);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: len, d: thick, ry, color: '#80694b' });
   }
 
   function buildPalisadeGate(o, g) {
-    snapQuarter(o, g);
+    const ry = o.ry || 0;
+    g.rotation.y = ry;
     for (const sx of [-1.8, 1.8]) {
       addCyl(g, 0.24, 0.3, 3.4, poleWoodMat, sx, 1.7, 0, 8);
       addCone(g, 0.26, 0.45, poleWoodMat, sx, 3.63, 0, 8);
       for (let y = 0.8; y < 2.4; y += 0.55) addBox(g, 0.18, 0.12, 0.18, climbGuideMat, sx, y, 0, { cast: false });
-      addQuarterCollider(o, sx, 0, 0.62, 0.62, 3.45);
+      addLocalObbCollider(o, sx, 0, 0.62, 0.62, 3.45, 0);
     }
     addBox(g, 4.6, 0.36, 0.48, darkWoodMat, 0, 2.95, 0);
     addBox(g, 4.82, 0.1, 0.12, poleWoodMat, 0, 3.22, 0, { cast: false });
     addBox(g, 3.6, 0.48, 0.12, woodPropMat, 0, 3.25, 0.04);
     addBox(g, 4.4, 0.08, 0.14, climbGuideMat, 0, 3.53, 0, { cast: false });
-    addQuarterCollider(o, 0, 0, 4.6, 0.5, 3.3, 2.76);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: 4.6, d: 0.6, color: '#80694b' });
+    addLocalObbCollider(o, 0, 0, 4.6, 0.5, 3.3, 2.76);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 4.6, d: 0.6, ry, color: '#80694b' });
   }
 
   function buildGatehouse(o, g) {
-    snapQuarter(o, g);
+    const ry = o.ry || 0;
+    g.rotation.y = ry;
     const H = o.h ?? 6.4;
     const towerX = 2.4, towerW = 1.8, towerD = 2.6;
     const gapW = towerX * 2 - towerW;
@@ -752,7 +1074,7 @@ export function createCatalog(ctx) {
       for (let y = 0.7; y < H - 0.4; y += 0.65) {
         addBox(g, 0.2, 0.13, 0.1, climbGuideMat, sx + (y % 1.3 < 0.65 ? 0.14 : -0.14), y, towerD / 2 + 0.06, { cast: false });
       }
-      addQuarterCollider(o, sx, 0, towerW, towerD, H + 0.2);
+      addLocalObbCollider(o, sx, 0, towerW, towerD, H + 0.2, 0);
     }
     // central arch overhead: walk under (clearance 3.15 m), walk across top
     const overH = H - 3.15;
@@ -763,8 +1085,8 @@ export function createCatalog(ctx) {
     for (let x = -gapW / 2 + 0.35; x <= gapW / 2 - 0.35; x += 0.5) {
       addBox(g, 0.06, 0.45, 0.08, ironMat, x, 3.05, 0.86, { cast: false });
     }
-    addQuarterCollider(o, 0, 0, gapW, 1.9, H + 0.14, 3.15);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: towerX * 2 + towerW, d: towerD, color: '#74726b' });
+    addLocalObbCollider(o, 0, 0, gapW, 1.9, H + 0.14, 3.15);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: towerX * 2 + towerW, d: towerD, ry, color: '#74726b' });
   }
 
   function buildRoundTower(o, g) {
@@ -803,7 +1125,8 @@ export function createCatalog(ctx) {
   }
 
   function buildDrawbridge(o, g) {
-    snapQuarter(o, g);
+    const ry = o.ry || 0;
+    g.rotation.y = ry;
     const len = o.len ?? 4.2, width = o.width ?? 2.6;
     for (let i = 0; i < 7; i++) {
       const z = -len / 2 + (i + 0.5) * (len / 7);
@@ -814,8 +1137,79 @@ export function createCatalog(ctx) {
       addCyl(g, 0.09, 0.12, 1.8, poleWoodMat, sx, 0.9, -len / 2 + 0.25, 7);
       addBeam(g, sx, 1.65, -len / 2 + 0.25, sx * 0.95, 0.35, len / 2 - 0.1, 0.07, ironMat);
     }
-    ctx.addCollider(o.x, o.z, width, len, 0.24);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: width, d: len, color: '#7b6244' });
+    const c = addLocalObbCollider(o, 0, 0, width, len, 0.24, 0);
+    c.navFloor = true;
+    c.bridgeDeck = true;
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: width, d: len, ry, color: '#7b6244' });
+  }
+
+  // Timber harbor pier or river canal bridge deck with pilings descending into
+  // the water/riverbed and walkable deck collision. Local X runs along `len`.
+  function buildPier(o, g) {
+    const ry = o.ry || 0;
+    g.rotation.y = ry;
+    const len = o.len ?? 8.0, width = o.width ?? 2.8, deckY = o.h ?? 0.22;
+    const deck = addBox(g, len, 0.22, width, woodPropMat, 0, deckY - 0.11, 0);
+    ctx.addGroundPick(deck);
+    const darkParts = [];
+    const pileParts = [];
+    for (const sz of [-width / 2 + 0.12, width / 2 - 0.12]) {
+      darkParts.push({ w: len, h: 0.12, d: 0.14, x: 0, y: deckY + 0.06, z: sz });
+    }
+    const nPairs = Math.max(2, Math.min(10, Math.round(len / 4.2) + 1));
+    const pileH = 3.2;
+    for (let i = 0; i < nPairs; i++) {
+      const px = -len / 2 + 0.4 + (len - 0.8) * (nPairs === 1 ? 0.5 : i / (nPairs - 1));
+      for (const sz of [-width / 2 + 0.16, width / 2 - 0.16]) {
+        const isEnd = i === 0 || i === nPairs - 1;
+        const postTop = deckY + (o.rails ? 0.78 : (isEnd ? 0.58 : 0.26));
+        const hTot = postTop + pileH;
+        pileParts.push({ w: 0.24, h: hTot, d: 0.24, x: px, y: postTop - hTot / 2, z: sz });
+      }
+      darkParts.push({ w: 0.2, h: 0.18, d: width - 0.1, x: px, y: deckY - 0.28, z: 0 });
+    }
+    if (o.rails) {
+      for (const sz of [-width / 2 + 0.16, width / 2 - 0.16]) {
+        darkParts.push({ w: len - 0.4, h: 0.09, d: 0.09, x: 0, y: deckY + 0.72, z: sz });
+        darkParts.push({ w: len - 0.4, h: 0.07, d: 0.07, x: 0, y: deckY + 0.38, z: sz });
+      }
+    }
+    addMergedBoxes(g, darkParts, darkWoodMat, { cast: false });
+    addMergedBoxes(g, pileParts, poleWoodMat, { cast: true });
+    const c = ctx.addCollider(o.x, o.z, len, width, deckY, deckY - 0.28, ry);
+    c.navFloor = true;
+    c.bridgeDeck = true;
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: len, d: width, ry, color: '#9c7b53' });
+  }
+
+  const foliageDarkMat = std({ color: 0x3b5932, roughness: 0.96 });
+  const foliageMidMat = std({ color: 0x4b6e3b, roughness: 0.96 });
+  const foliageLightMat = std({ color: 0x5d8244, roughness: 0.96 });
+  const pineDarkMat = std({ color: 0x2c4730, roughness: 0.96 });
+  const pineMidMat = std({ color: 0x385a3a, roughness: 0.96 });
+
+  function buildTree(o, g) {
+    const s = o.s ?? 1;
+    g.scale.setScalar(s);
+    const trunkH = 2.6;
+    addCyl(g, 0.22, 0.34, trunkH, poleWoodMat, 0, trunkH / 2, 0, 7);
+    addSphere(g, 1.55, foliageMidMat, 0, 3.65, 0, 8);
+    addSphere(g, 1.18, foliageDarkMat, -0.78, 3.2, 0.52, 7);
+    addSphere(g, 1.15, foliageLightMat, 0.75, 3.45, -0.45, 7);
+    addSphere(g, 1.05, foliageLightMat, 0.15, 4.55, 0.2, 7);
+    ctx.addCircle(o.x, o.z, 0.38 * s, 2.2 * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 2.2 * s, d: 2.2 * s, color: '#476b39' });
+  }
+
+  function buildPine(o, g) {
+    const s = o.s ?? 1;
+    g.scale.setScalar(s);
+    addCyl(g, 0.16, 0.26, 2.2, poleWoodMat, 0, 1.1, 0, 7);
+    addCone(g, 1.55, 2.4, pineDarkMat, 0, 2.8, 0, 7);
+    addCone(g, 1.25, 2.2, pineMidMat, 0, 4.1, 0, 7);
+    addCone(g, 0.85, 1.8, foliageMidMat, 0, 5.25, 0, 7);
+    ctx.addCircle(o.x, o.z, 0.32 * s, 2.0 * s);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: 1.8 * s, d: 1.8 * s, color: '#355739' });
   }
 
   function buildBarricade(o, g) {
@@ -835,8 +1229,8 @@ export function createCatalog(ctx) {
 
   function buildRuinedWall(o, g) {
     const len = o.len ?? 6, h = o.h ?? 2.2, thick = 0.72;
-    const alongZ = o.axis === 'z';
-    if (alongZ) g.rotation.y = Math.PI / 2;
+    const ry = wallAngle(o);
+    g.rotation.y = ry;
     const stoneM = styleWall('stone');
     const segs = Math.max(2, Math.round(len / 1.7));
     let maxH = 0;
@@ -850,8 +1244,8 @@ export function createCatalog(ctx) {
       addBox(g, sw * 0.8, 0.15, thick + 0.08, stoneDarkMat, x, sh + 0.07, 0, { cast: false });
     }
     maxH = Math.max(maxH, 0.8);
-    ctx.addCollider(o.x, o.z, alongZ ? thick : len * 0.72, alongZ ? len * 0.72 : thick, maxH);
-    ctx.minimapRects.push({ x: o.x, z: o.z, w: alongZ ? thick : len, d: alongZ ? len : thick, color: '#736f68' });
+    ctx.addCollider(o.x, o.z, len * 0.72, thick, maxH, 0, ry);
+    ctx.minimapRects.push({ x: o.x, z: o.z, w: len, d: thick, ry, color: '#736f68' });
   }
 
   // ---------- civic / market / yard ----------
@@ -1947,6 +2341,16 @@ export function createCatalog(ctx) {
             monument: leaf('buildings.wonder.monument', 'Wonder — great cathedral-monument', { w: 18, d: 14, h: 8.5, roofH: 4.2 }, churchBuilder('church')),
           },
         },
+        renaissance: {
+          label: 'Hanseatic / Baltic (1600s-1700s)',
+          children: {
+            canalHouse: leaf('buildings.renaissance.canalHouse', 'Hanseatic stepped-gable canal house', { w: 9.5, d: 5.5, h: 7.4, roofH: 2.6, tone: 'brick' }, (o, g) => buildHansaHouse(o, g, { steppedGables: true })),
+            warehouse: leaf('buildings.renaissance.warehouse', 'Hanseatic harbor warehouse (Pakhuis / Speicher)', { w: 11.0, d: 7.5, h: 8.6, roofH: 2.8, tone: 'brick' }, (o, g) => buildHansaHouse(o, g, { steppedGables: true, warehouse: true })),
+            weighHouse: leaf('buildings.renaissance.weighHouse', 'Weigh House / Hanseatic Kontor (copper cupola)', { w: 13.0, d: 10.0, h: 6.6, roofH: 2.8, tone: 'brick' }, (o, g) => buildHansaHouse(o, g, { steppedGables: true, cupola: true })),
+            palaceWing: leaf('buildings.renaissance.palaceWing', 'Baltic Renaissance citadel palace wing (copper roof)', { w: 16.0, d: 9.0, h: 7.6, roofH: 3.2, tone: 'brick' }, (o, g) => buildHansaHouse(o, g, { steppedGables: true, copperRoof: true })),
+            onionChapel: leaf('buildings.renaissance.onionChapel', 'Baltic / Russian trading chapel (onion dome)', { w: 7.8, d: 7.8, h: 5.4, roofH: 1.8, tone: 'cream' }, (o, g) => buildHansaHouse(o, g, { steppedGables: false, onionDome: true })),
+          },
+        },
       },
     },
     structures: {
@@ -1963,6 +2367,8 @@ export function createCatalog(ctx) {
             roundTower: leaf('structures.fortification.roundTower', 'Stone round tower (flat top)', { r: 2.1, h: 6.5 }, buildRoundTower),
             watchtower: leaf('structures.fortification.watchtower', 'Wooden watchtower (flat platform)', { h: 4.6 }, buildWatchtower),
             drawbridge: leaf('structures.fortification.drawbridge', 'Drawbridge deck with chains', { len: 4.2, width: 2.6 }, buildDrawbridge),
+            pier: leaf('structures.fortification.pier', 'Timber pier / canal bridge deck', { len: 8.0, width: 2.8, h: 0.22, rails: false }, buildPier),
+            quayWall: leaf('structures.fortification.quayWall', 'Stone harbor / canal quay embankment', { len: 12.0, h: 1.1, thick: 1.4, bollards: true }, buildQuayWall),
             barricade: leaf('structures.fortification.barricade', 'Cheval-de-frise barricade', { len: 3.2 }, buildBarricade),
             ruinedWall: leaf('structures.fortification.ruinedWall', 'Ruined stone wall run', { len: 6, h: 2.2, axis: 'x' }, buildRuinedWall),
           },
@@ -2147,6 +2553,13 @@ export function createCatalog(ctx) {
             bedroll: leaf('props.camp.bedroll', 'Bedroll & pack', {}, buildBedroll),
           },
         },
+        nature: {
+          label: 'Nature & Trees',
+          children: {
+            tree: leaf('props.nature.tree', 'Oak / park tree', { s: 1 }, buildTree),
+            pine: leaf('props.nature.pine', 'Coastal pine tree', { s: 1 }, buildPine),
+          },
+        },
       },
     },
     traversal: {
@@ -2154,6 +2567,7 @@ export function createCatalog(ctx) {
       children: {
         tightrope: leaf('traversal.tightrope', 'Tightrope between two roof edges (walk from ends, slow-hang from middle)', { from: [0, 3.2, 0], to: [0, 3.0, 4] }, buildTightrope),
         flag: leaf('traversal.flag', 'Flag pole + swingable banner', { poleH: 4.8, color: 0xc23b32 }, buildFlag),
+        ledge: leaf('traversal.ledge', 'Custom climbable ledge / handhold or no-climb damage strip', { from: [0, 3.2, 0], to: [4, 3.2, 0], flip: false, mantle: true, block: false, visible: true }, buildLedge),
       },
     },
     pickups: {

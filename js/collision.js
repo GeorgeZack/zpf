@@ -56,8 +56,8 @@ export function colliderCirclePush(c, px, pz, radius) {
   return { nx: w.x, nz: w.z, pen };
 }
 
-// 2D segment (world space) vs OBB; returns entry t in [0,1] or null.
-export function segmentColliderT(x1, z1, x2, z2, c) {
+// 2D segment (world space) vs OBB; returns { tmin, tmax } in [0,1] or null.
+export function segmentColliderRange(x1, z1, x2, z2, c) {
   const a = colliderLocalPoint(c, x1, z1);
   const b = colliderLocalPoint(c, x2, z2);
   const dx = b.lx - a.lx, dz = b.lz - a.lz;
@@ -78,7 +78,13 @@ export function segmentColliderT(x1, z1, x2, z2, c) {
     tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
     if (tmin > tmax) return null;
   }
-  return tmin;
+  return { tmin, tmax };
+}
+
+// 2D segment (world space) vs OBB; returns entry t in [0,1] or null.
+export function segmentColliderT(x1, z1, x2, z2, c) {
+  const r = segmentColliderRange(x1, z1, x2, z2, c);
+  return r ? r.tmin : null;
 }
 
 export function colliderAabbExtents(c, w, d) {

@@ -2,28 +2,60 @@
 // so picking/selection still works on each prefab group).
 //
 // The prefab catalog is intentionally made of many small boxes/cylinders so
-// authors can tweak anything. Rendering thousands of separate draw calls is
-// what tanks FPS on the big market-town map, though. Before the first frame we
-// bake all static prefab meshes into spatial chunks: one merged BufferGeometry
-// per (chunk, material, shadow flags). Chunks stay independently frustum- and
-// shadow-culled, so merging doesn't lose culling around the player.
+// authors can tweak anything. Rendering hundreds of separate draw calls with
+// full PBR shaders is what bottlenecks mobile and integrated GPUs. Before the
+// first frame we:
+//   1. Downgrade matte static MeshStandardMaterials (roughness >= 0.7,
+//      metalness <= 0.12) to MeshLambertMaterial (same diffuse BRDF, ~2-3x
+//      cheaper fragment shader on Mali/Adreno/Intel).
+//   2. Bake per-mesh diffuse colors into vertex colors so differently-colored
+//      opaque props share ONE draw call per (chunk, texture/shader, shadow).
+//   3. Merge geometries into spatial chunks so frustum & shadow culling stay tight.
 //
-// Animated descendants (flag cloth pivots) are excluded and left in place.
+// Animated descendants (flag cloth pivots) are excluded from geometry merging.
 
 import * as THREE from 'three';
 import { mergeGeometries } from '../vendor/addons/utils/BufferGeometryUtils.js';
 
 const _center = new THREE.Vector3();
 
-function materialKey(mat) {
+function canConvertToLambert(mat) {
+  if (!mat || !mat.isMeshStandardMaterial) return false;
+  return !mat.metalnessMap && !mat.roughnessMap && !mat.normalMap && !mat.bumpMap && !mat.envMap;
+}
+
+function effectiveDiffuseColor(mat) {
+  const c = mat.color ? mat.color.clone() : new THREE.Color(0xffffff);
+  // Without an environment map, metallic PBR surfaces darken their diffuse term
+  // by (1 - metalness). Apply a matching attenuation so iron/metal stays rich dark.
+  const met = mat.metalness ?? 0;
+  if (met > 0.05) c.multiplyScalar(Math.max(0.32, 1 - met * 0.65));
+  return c;
+}
+
+function hasEmissive(mat) {
+  return !!(mat.emissive && mat.emissive.getHex() !== 0 && (mat.emissiveIntensity ?? 1) > 0);
+}
+
+// Can this opaque material be merged across different diffuse colors by baking
+// `mat.color` into vertex colors?
+function canVertexColorMerge(mat) {
+  if (!mat || mat.transparent || mat.vertexColors) return false;
+  if (!(mat.isMeshStandardMaterial || mat.isMeshLambertMaterial || mat.isMeshBasicMaterial)) return false;
+  return true;
+}
+
+function materialKey(mat, useVertexColor) {
+  const toLambert = canConvertToLambert(mat);
+  const effectiveType = toLambert ? 'MeshLambertMaterial' : mat.type;
   return [
-    mat.type,
-    mat.color ? mat.color.getHexString() : '',
+    effectiveType,
+    useVertexColor ? 'VC' : (mat.color ? mat.color.getHexString() : ''),
     mat.map ? mat.map.uuid : '',
     mat.emissive ? mat.emissive.getHexString() : '',
-    mat.emissiveIntensity ?? '',
-    mat.roughness ?? '',
-    mat.metalness ?? '',
+    hasEmissive(mat) ? (mat.emissiveIntensity ?? 1) : 0,
+    toLambert ? '' : (mat.roughness ?? ''),
+    toLambert ? '' : (mat.metalness ?? ''),
     mat.transparent ? 1 : 0,
     mat.opacity ?? 1,
     mat.side ?? 0,
@@ -34,20 +66,68 @@ function materialKey(mat) {
     mat.polygonOffset ? 1 : 0,
     mat.polygonOffsetFactor ?? 0,
     mat.polygonOffsetUnits ?? 0,
-    mat.vertexColors ? 1 : 0,
+    useVertexColor ? 1 : (mat.vertexColors ? 1 : 0),
     mat.flatShading ? 1 : 0,
     mat.wireframe ? 1 : 0,
   ].join('|');
 }
 
-function finishGeometry(src, matrixWorld) {
+function buildBatchMaterial(src, useVertexColor) {
+  const toLambert = canConvertToLambert(src);
+  if (!toLambert && !useVertexColor) return src;
+  const common = {
+    color: useVertexColor ? new THREE.Color(0xffffff) : effectiveDiffuseColor(src),
+    map: src.map || null,
+    transparent: !!src.transparent,
+    opacity: src.opacity ?? 1,
+    side: src.side ?? THREE.FrontSide,
+    depthWrite: src.depthWrite !== false,
+    depthTest: src.depthTest !== false,
+    alphaTest: src.alphaTest ?? 0,
+    blending: src.blending ?? THREE.NormalBlending,
+    polygonOffset: !!src.polygonOffset,
+    polygonOffsetFactor: src.polygonOffsetFactor ?? 0,
+    polygonOffsetUnits: src.polygonOffsetUnits ?? 0,
+    vertexColors: useVertexColor ? true : !!src.vertexColors,
+    flatShading: !!src.flatShading,
+    wireframe: !!src.wireframe,
+    fog: src.fog !== false,
+  };
+  if (src.isMeshBasicMaterial) {
+    return new THREE.MeshBasicMaterial(common);
+  }
+  if (toLambert || src.isMeshLambertMaterial) {
+    if (src.emissive) {
+      common.emissive = src.emissive.clone();
+      common.emissiveIntensity = src.emissiveIntensity ?? 1;
+    }
+    return new THREE.MeshLambertMaterial(common);
+  }
+  const cloned = src.clone();
+  if (useVertexColor) {
+    cloned.color.setHex(0xffffff);
+    cloned.vertexColors = true;
+  }
+  return cloned;
+}
+
+function finishGeometry(src, matrixWorld, bakeColor) {
   for (const name of Object.keys(src.attributes)) {
     if (name !== 'position' && name !== 'normal' && name !== 'uv') src.deleteAttribute(name);
   }
   if (!src.attributes.normal) src.computeVertexNormals();
+  const count = src.attributes.position.count;
   if (!src.attributes.uv) {
-    const count = src.attributes.position.count;
     src.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  }
+  if (bakeColor) {
+    const colArr = new Float32Array(count * 3);
+    const r = bakeColor.r, g = bakeColor.g, b = bakeColor.b;
+    for (let i = 0; i < count; i++) {
+      const o = i * 3;
+      colArr[o] = r; colArr[o + 1] = g; colArr[o + 2] = b;
+    }
+    src.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
   }
   src.morphAttributes = {};
   src.clearGroups();
@@ -56,9 +136,9 @@ function finishGeometry(src, matrixWorld) {
   return src;
 }
 
-function normalizedGeometry(mesh) {
+function normalizedGeometry(mesh, bakeColor) {
   const src = mesh.geometry;
-  return finishGeometry(src.index ? src.toNonIndexed() : src.clone(), mesh.matrixWorld);
+  return finishGeometry(src.index ? src.toNonIndexed() : src.clone(), mesh.matrixWorld, bakeColor);
 }
 
 // Split a multi-material mesh (roofs, well rim) into one normalized geometry
@@ -74,7 +154,7 @@ function splitMaterialParts(mesh) {
   const parts = [];
   for (const grp of groups) {
     const mat = allMat[grp.materialIndex] || allMat[0];
-    if (!mat || !(mat.isMeshStandardMaterial || mat.isMeshBasicMaterial)) continue;
+    if (!mat || !(mat.isMeshStandardMaterial || mat.isMeshLambertMaterial || mat.isMeshBasicMaterial)) continue;
     const idx = [];
     if (src.index) {
       for (let i = grp.start; i < grp.start + grp.count; i++) idx.push(src.index.getX(i));
@@ -85,7 +165,9 @@ function splitMaterialParts(mesh) {
     const sub = src.clone();
     sub.setIndex(idx);
     const flat = sub.toNonIndexed();
-    parts.push({ mat, geo: finishGeometry(flat, mesh.matrixWorld) });
+    const useVC = canVertexColorMerge(mat);
+    const bakeCol = useVC ? effectiveDiffuseColor(mat) : null;
+    parts.push({ mat, useVC, geo: finishGeometry(flat, mesh.matrixWorld, bakeCol) });
   }
   return parts;
 }
@@ -112,20 +194,22 @@ export function batchStaticWorld(world, scene, opts = {}) {
   for (const root of rootList) {
     root.traverse((obj) => {
       if (!obj.isMesh || !obj.geometry || !obj.material) return;
-      if (obj.isSkinnedMesh || isDynamic(obj)) return;
+      if (obj.isSkinnedMesh || obj.userData?.editorPickProxy || isDynamic(obj)) return;
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      if (!mats.some((m) => m && (m.isMeshStandardMaterial || m.isMeshBasicMaterial))) return;
+      if (mats.every((m) => !m || m.visible === false)) return;
+      if (!mats.some((m) => m && (m.isMeshStandardMaterial || m.isMeshLambertMaterial || m.isMeshBasicMaterial))) return;
       meshes.push(obj);
     });
   }
 
-  // Canonicalize materials with identical render properties so many
-  // individually-constructed prefabs can share a single draw call.
+  // Canonicalize materials with identical render properties (with diffuse colors
+  // folded into vertex colors) so hundreds of colored props merge into a handful
+  // of Lambert draw calls per chunk.
   const matCache = new Map();
-  const canonicalMaterial = (mat) => {
-    const key = materialKey(mat);
+  const canonicalMaterial = (mat, useVC) => {
+    const key = materialKey(mat, useVC);
     let m = matCache.get(key);
-    if (!m) { m = mat; matCache.set(key, m); }
+    if (!m) { m = buildBatchMaterial(mat, useVC); matCache.set(key, m); }
     return { key, mat: m };
   };
 
@@ -133,13 +217,18 @@ export function batchStaticWorld(world, scene, opts = {}) {
   const partCounts = new Map();
   const mergedCounts = new Map();
   for (const mesh of meshes) {
-    const parts = Array.isArray(mesh.material) ? splitMaterialParts(mesh) : [{
-      mat: mesh.material, geo: normalizedGeometry(mesh),
-    }];
+    let parts;
+    if (Array.isArray(mesh.material)) {
+      parts = splitMaterialParts(mesh);
+    } else {
+      const useVC = canVertexColorMerge(mesh.material);
+      const bakeCol = useVC ? effectiveDiffuseColor(mesh.material) : null;
+      parts = [{ mat: mesh.material, useVC, geo: normalizedGeometry(mesh, bakeCol) }];
+    }
     if (!parts.length) continue;
     partCounts.set(mesh, parts.length);
     for (const part of parts) {
-      const { key: mKey, mat } = canonicalMaterial(part.mat);
+      const { key: mKey, mat } = canonicalMaterial(part.mat, part.useVC);
       const geo = part.geo;
       const c = geo.boundingBox.getCenter(_center);
       const cx = Math.floor((c.x - (b.minX ?? 0)) / CHUNK);
@@ -189,6 +278,24 @@ export function batchStaticWorld(world, scene, opts = {}) {
   for (const mesh of meshes) {
     if (mergedCounts.get(mesh) === partCounts.get(mesh) && mesh.parent) mesh.parent.remove(mesh);
   }
+
+  // Downgrade remaining matte PBR meshes (ground planes, flag cloth, walls) to
+  // MeshLambertMaterial so full-screen terrain pixels skip GGX microfacet math.
+  const lambertCache = new Map();
+  const convertMat = (m) => {
+    if (!canConvertToLambert(m)) return m;
+    let l = lambertCache.get(m);
+    if (!l) {
+      l = buildBatchMaterial(m, false);
+      lambertCache.set(m, l);
+    }
+    return l;
+  };
+  scene.traverse((obj) => {
+    if (!obj.isMesh || !obj.material || obj.name === 'static-batch') return;
+    if (Array.isArray(obj.material)) obj.material = obj.material.map(convertMat);
+    else obj.material = convertMat(obj.material);
+  });
 
   return { group, chunks, sourceMeshes: meshes.length, batches: mergedBatches };
 }

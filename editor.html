@@ -77,6 +77,7 @@
         <button id="lintBtn" title="Validate map (spawns, overlaps, reachability, tunnels)">Validate</button>
         <span class="bar-sep"></span>
         <label class="toggle" title="Show grid (G)"><input type="checkbox" id="gridToggle" checked><span>Grid</span></label>
+        <label class="toggle" title="Show climbable ledges &amp; restricted faces (L)"><input type="checkbox" id="ledgesToggle"><span>Ledges</span></label>
         <label class="toggle" title="Snap moves to grid"><input type="checkbox" id="snapToggle" checked><span>Snap</span></label>
         <select id="gridSizeSelect" title="Grid size">
           <option value="0.25">0.25 m</option>
@@ -101,9 +102,11 @@
           <button id="draw_wall" class="tool active" data-draw="wall" title="Axis-aligned climbable wall run">Wall</button>
           <button id="draw_fence" class="tool" data-draw="fence" title="Axis-aligned fence run">Fence</button>
           <button id="draw_tightrope" class="tool" data-draw="tightrope" title="Tightrope between two surfaces">Tightrope</button>
+          <button id="draw_ledge" class="tool" data-draw="ledge" title="Draw a custom climbable ledge / handhold">Ledge</button>
+          <button id="draw_noclmb" class="tool" data-draw="noclmb" title="Draw a red damaged / no-climb strip that disables climbing on walls or eaves">No-Climb</button>
           <button id="draw_paintline" class="tool" data-draw="paintline" title="Straight textured road/strip using the paint brush">Paint road</button>
         </div>
-        <div class="hint">Left-drag start → end. Wall/fence snap to the dominant axis; tightrope endpoints snap to the surface below; paint road uses the Paint brush texture/size/opacity.</div>
+        <div class="hint">Left-drag start → end. Wall/fence snap to axis; tightrope &amp; ledge/no-climb snap to the surface height below; toggle Ledges (L) to inspect climbable edges (cyan) and blocked faces (red).</div>
       </div>
 
       <div id="scatterPanel" class="floating-panel hidden scatter-panel">

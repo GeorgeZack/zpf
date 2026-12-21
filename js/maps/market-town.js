@@ -42,7 +42,10 @@ export const MARKET_TOWN = {
   revision: 2,
 
   bounds: { minX: -88, maxX: 88, minZ: -78, maxZ: 80 },
-  playerSpawn: { x: 0, z: 41.5, yaw: 0 },
+  // Start perched on the South Gate cottage rooftop (y ≈ 4.4 m) with tightropes
+  // leading West and East, looking out over the Market Square below.
+  playerSpawn: { x: 8.5, z: 40.5, yaw: 0.18 },
+  defaultZombies: 1000,
 
   // Flat 1 m heightfield covering the expanded bounds. Required for the
   // modular tunnel cutouts under the city (world.js drapes ground over it).

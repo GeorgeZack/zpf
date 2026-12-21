@@ -46,10 +46,12 @@ export function buildVillage(scene, opts = {}) {
   const minimapRects = [];
   const ropes = [];            // tightropes {a,b,length,u}
   const flags = [];            // {x,z,baseY,poleH,anchor,clothPivot,clothMesh,...}
+  const ledges = [];           // custom climb ledges & no-climb damage blockers
   const pickupsXZ = [];
   const instances = [];        // {prefab, group, options}
   const groundPickExtra = [];  // walkable meshes registered by prefabs (floors, tunnel decks)
   let currentBaseY = 0;
+  let currentNoClimb = null;
 
   // ---------- heightfield terrain ----------
   const terrain = (map.terrain && Array.isArray(map.terrain.heights)
@@ -96,6 +98,51 @@ export function buildVillage(scene, opts = {}) {
     worldRoot.add(g);
   }
 
+  // ---------- 2D spatial hash (O(1) lookups for large 1:1 kilometre maps) ----------
+  const SPATIAL_CELL = 16;
+  function makeSpatialHash() {
+    const mapCells = new Map();
+    let stamp = 0;
+    const keyOf = (ix, iz) => ((ix + 32768) << 16) | ((iz + 32768) & 0xffff);
+    return {
+      insert(item, minX, minZ, maxX, maxZ) {
+        const ix0 = Math.floor(minX / SPATIAL_CELL), ix1 = Math.floor(maxX / SPATIAL_CELL);
+        const iz0 = Math.floor(minZ / SPATIAL_CELL), iz1 = Math.floor(maxZ / SPATIAL_CELL);
+        for (let iz = iz0; iz <= iz1; iz++) {
+          for (let ix = ix0; ix <= ix1; ix++) {
+            const k = keyOf(ix, iz);
+            let arr = mapCells.get(k);
+            if (!arr) { arr = []; mapCells.set(k, arr); }
+            arr.push(item);
+          }
+        }
+      },
+      query(minX, minZ, maxX, maxZ, out = []) {
+        out.length = 0;
+        stamp++;
+        const ix0 = Math.floor(minX / SPATIAL_CELL), ix1 = Math.floor(maxX / SPATIAL_CELL);
+        const iz0 = Math.floor(minZ / SPATIAL_CELL), iz1 = Math.floor(maxZ / SPATIAL_CELL);
+        for (let iz = iz0; iz <= iz1; iz++) {
+          for (let ix = ix0; ix <= ix1; ix++) {
+            const arr = mapCells.get(keyOf(ix, iz));
+            if (!arr) continue;
+            for (let i = 0; i < arr.length; i++) {
+              const it = arr[i];
+              if (it._qStamp === stamp) continue;
+              it._qStamp = stamp;
+              out.push(it);
+            }
+          }
+        }
+        return out;
+      },
+    };
+  }
+  const colliderHash = makeSpatialHash();
+  const circleHash = makeSpatialHash();
+  const profileHash = makeSpatialHash();
+  const _qCol = [], _qCir = [], _qProf = [];
+
   // ---------- builder context (world-space registration helpers) ----------
   const addCollider = (x, z, w, d, topY = Infinity, minY = 0, ry = 0) => {
     const hw = w / 2, hd = d / 2;
@@ -108,14 +155,21 @@ export function buildVillage(scene, opts = {}) {
       minX: x - ex, maxX: x + ex, minZ: z - ez, maxZ: z + ez,
       topY: Number.isFinite(topY) ? topY + by : topY,
       minY: (minY || 0) + by,
+      noClimb: currentNoClimb ? [...currentNoClimb] : null,
     };
     colliders.push(c);
+    colliderHash.insert(c, c.minX, c.minZ, c.maxX, c.maxZ);
     return c;
   };
   const addCircle = (x, z, r, topY = Infinity) => {
     const by = currentBaseY || 0;
-    const c = { x, z, r, topY: Number.isFinite(topY) ? topY + by : topY };
+    const c = {
+      x, z, r,
+      topY: Number.isFinite(topY) ? topY + by : topY,
+      noClimb: currentNoClimb ? [...currentNoClimb] : null,
+    };
     circles.push(c);
+    circleHash.insert(c, x - r, z - r, x + r, z + r);
     return c;
   };
 
@@ -123,7 +177,9 @@ export function buildVillage(scene, opts = {}) {
   // Used by roof-aware prefabs (flags / tightrope anchors) to find their base.
   function surfaceHeightAt(x, z) {
     let g = rawTerrainHeightAt(x, z);
-    for (const pr of buildingProfiles) {
+    const profs = profileHash.query(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _qProf);
+    for (let i = 0; i < profs.length; i++) {
+      const pr = profs[i];
       const ry = pr.ry || 0;
       const dx = x - pr.x, dz = z - pr.z;
       const c = Math.cos(ry), s = Math.sin(ry);
@@ -134,10 +190,14 @@ export function buildVillage(scene, opts = {}) {
         g = Math.max(g, pr.wallH + pr.roofH * t);
       }
     }
-    for (const c of colliders) {
+    const cols = colliderHash.query(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _qCol);
+    for (let i = 0; i < cols.length; i++) {
+      const c = cols[i];
       if (Number.isFinite(c.topY) && pointInCollider(c, x, z)) g = Math.max(g, c.topY);
     }
-    for (const c of circles) {
+    const cirs = circleHash.query(x - 0.5, z - 0.5, x + 0.5, z + 0.5, _qCir);
+    for (let i = 0; i < cirs.length; i++) {
+      const c = cirs[i];
       if (Number.isFinite(c.topY)) {
         const dx = x - c.x, dz = z - c.z;
         if (dx * dx + dz * dz < c.r * c.r) g = Math.max(g, c.topY);
@@ -148,7 +208,7 @@ export function buildVillage(scene, opts = {}) {
 
   const ctx = {
     scene, rand, roots,
-    colliders, circles, buildingProfiles, minimapRects, ropes, flags, pickupsXZ, instances,
+    colliders, circles, buildingProfiles, minimapRects, ropes, flags, ledges, pickupsXZ, instances,
     addCollider, addCircle, surfaceHeightAt,
     addTerrainOpening(x, z, w, d, ry = 0) {
       terrainOpenings.push({ cx: x, cz: z, hw: w / 2, hd: d / 2, ry, cos: Math.cos(ry), sin: Math.sin(ry) });
@@ -165,6 +225,7 @@ export function buildVillage(scene, opts = {}) {
       return line;
     },
     addFlag(flag) { flags.push(flag); return flag; },
+    addLedge(ledge) { ledges.push(ledge); return ledge; },
     addPickup(x, z) { pickupsXZ.push({ x, z }); },
   };
 
@@ -195,12 +256,26 @@ export function buildVillage(scene, opts = {}) {
       ? (Number.isFinite(o.elev) ? o.elev : rawTerrainHeightAt(o.x ?? 0, o.z ?? 0))
       : 0;
     currentBaseY = elev;
+    currentNoClimb = obj.climbable === false
+      ? ['all']
+      : (Array.isArray(obj.noClimb) && obj.noClimb.length ? obj.noClimb : null);
+    const profStart = buildingProfiles.length;
     g.position.set(o.x ?? 0, elev, o.z ?? 0);
     g.rotation.y = o.ry ?? 0;
     g.userData = { prefab: obj.prefab, category: cat, options: o, mapIndex: i };
     (roots[cat] || roots.props).add(g);
     def.build(o, g);
+    for (let pi = profStart; pi < buildingProfiles.length; pi++) {
+      const pr = buildingProfiles[pi];
+      if (currentNoClimb) pr.noClimb = [...currentNoClimb];
+      const ry = pr.ry || 0;
+      const rw = (pr.roofW ?? pr.w) / 2, rd = (pr.roofD ?? pr.d) / 2;
+      const ex = Math.abs(Math.cos(ry)) * rw + Math.abs(Math.sin(ry)) * rd;
+      const ez = Math.abs(Math.sin(ry)) * rw + Math.abs(Math.cos(ry)) * rd;
+      profileHash.insert(pr, pr.x - ex, pr.z - ez, pr.x + ex, pr.z + ez);
+    }
     currentBaseY = 0;
+    currentNoClimb = null;
     instances.push({ prefab: obj.prefab, group: g, options: o, mapIndex: i });
   }
 
@@ -306,25 +381,33 @@ export function buildVillage(scene, opts = {}) {
     // never slice through descending tunnels or underground spaces.
     let minHedge = 0;
     for (const v of terrain.heights) if (Number.isFinite(v) && v < minHedge) minHedge = v;
-    const outerY = Math.min(-0.05, minHedge - 0.2);
-    const addOuterStrip = (x0, z0, x1, z1) => {
+    const hasWater = !!(map.water && Number.isFinite(map.water.y));
+    const seaEast = hasWater && map.water.seaEast;
+    const outerY = hasWater ? -0.05 : Math.min(-0.05, minHedge - 0.2);
+    const addOuterStrip = (x0, z0, x1, z1, yLevel = outerY, texKind = 'grass') => {
       const sw = x1 - x0, sd = z1 - z0;
       if (sw <= 0.01 || sd <= 0.01) return;
-      const tex = grassTexture();
+      const tex = texKind === 'dirt' ? dirtTexture() : grassTexture();
       tex.repeat.set(Math.max(1, sw / 2.1), Math.max(1, sd / 2.1));
       const m = new THREE.Mesh(new THREE.PlaneGeometry(sw, sd), std({ map: tex, roughness: 1 }));
       m.rotation.x = -Math.PI / 2;
-      m.position.set((x0 + x1) / 2, outerY, (z0 + z1) / 2);
+      m.position.set((x0 + x1) / 2, yLevel, (z0 + z1) / 2);
       m.receiveShadow = true;
       m.name = 'ground-outer';
       scene.add(m);
       groundPickMeshes.push(m);
     };
-    const FAR = 320;
-    addOuterStrip(-FAR, -FAR, FAR, b.minZ);           // north
-    addOuterStrip(-FAR, b.maxZ, FAR, FAR);            // south
-    addOuterStrip(-FAR, b.minZ, b.minX, b.maxZ);      // west
-    addOuterStrip(b.maxX, b.minZ, FAR, b.maxZ);       // east
+    const maxExt = Math.max(Math.abs(b.minX), Math.abs(b.maxX), Math.abs(b.minZ), Math.abs(b.maxZ));
+    const FAR = Math.max(320, maxExt + 360);
+    const landMaxX = seaEast ? b.maxX : FAR;
+    addOuterStrip(-FAR, -FAR, landMaxX, b.minZ);           // north
+    addOuterStrip(-FAR, b.maxZ, landMaxX, FAR);            // south
+    addOuterStrip(-FAR, b.minZ, b.minX, b.maxZ);           // west
+    if (seaEast) {
+      addOuterStrip(b.maxX, -FAR, FAR, FAR, Math.min(map.water.y - 1.4, -2.2), 'dirt'); // seabed east
+    } else {
+      addOuterStrip(b.maxX, b.minZ, FAR, b.maxZ);          // east
+    }
 
     // Grass terrain sheet covering the whole map bounds (also fills spaces
     // between cobbled town/overlay pieces).
@@ -476,6 +559,192 @@ export function buildVillage(scene, opts = {}) {
     }
     paint = { canvas, texture, material, mesh, rect };
   }
+  // ---------- crisp draped vector roads & district ground shapes ----------
+  // Stays razor-sharp at 1:1 kilometre scale (world-space tiled UVs instead of
+  // stretching a single 1024 px paint canvas over multiple kilometres).
+  if (map.groundShapes) {
+    const gs = map.groundShapes;
+    const shapeMatCache = new Map();
+    const shapeMat = (texName) => {
+      if (shapeMatCache.has(texName)) return shapeMatCache.get(texName);
+      let t;
+      if (texName === 'dirt') t = cloneTex(dirtTexture(), 1, 1);
+      else if (texName === 'grass') t = cloneTex(grassTexture(), 1, 1);
+      else t = cloneTex(groundTexture(), 1, 1);
+      const m = std({ map: t, roughness: 1, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+      shapeMatCache.set(texName, m);
+      return m;
+    };
+    const tileMOf = (texName) => (texName === 'dirt' ? 2.8 : texName === 'grass' ? 2.1 : 2.2);
+
+    // 1) Draped polygon districts (e.g. cobble city core, market squares, parks)
+    if (Array.isArray(gs.polygons) && gs.polygons.length) {
+      const byTex = new Map();
+      for (const poly of gs.polygons) {
+        if (!Array.isArray(poly.pts) || poly.pts.length < 3) continue;
+        const tex = poly.tex || 'cobble';
+        if (!byTex.has(tex)) byTex.set(tex, { pos: [], uv: [], idx: [], base: 0 });
+        const acc = byTex.get(tex);
+        const yOff = poly.yOff ?? 0.03;
+        const tileM = tileMOf(tex);
+        const contour = poly.pts.map(([x, z]) => new THREE.Vector2(x, z));
+        const tris = THREE.ShapeUtils.triangulateShape(contour, []);
+        // Subdivide large triangles so they conform smoothly to sloped terrain
+        const pushVert = (wx, wz) => {
+          const id = acc.base++;
+          acc.pos.push(wx, rawTerrainHeightAt(wx, wz) + yOff, wz);
+          acc.uv.push(wx / tileM, wz / tileM);
+          return id;
+        };
+        const emitTri = (ax, az, bx, bz, cx, cz, depth) => {
+          const maxEdge = Math.max(
+            Math.hypot(bx - ax, bz - az),
+            Math.hypot(cx - bx, cz - bz),
+            Math.hypot(ax - cx, az - cz),
+          );
+          if (terrain && depth < 4 && maxEdge > 18) {
+            const abx = (ax + bx) * 0.5, abz = (az + bz) * 0.5;
+            const bcx = (bx + cx) * 0.5, bcz = (bz + cz) * 0.5;
+            const cax = (cx + ax) * 0.5, caz = (cz + az) * 0.5;
+            emitTri(ax, az, abx, abz, cax, caz, depth + 1);
+            emitTri(abx, abz, bx, bz, bcx, bcz, depth + 1);
+            emitTri(cax, caz, bcx, bcz, cx, cz, depth + 1);
+            emitTri(abx, abz, bcx, bcz, cax, caz, depth + 1);
+            return;
+          }
+          const i0 = pushVert(ax, az), i1 = pushVert(bx, bz), i2 = pushVert(cx, cz);
+          // Ensure upward normal (+Y)
+          const crossY = (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
+          if (crossY < 0) acc.idx.push(i0, i2, i1);
+          else acc.idx.push(i0, i1, i2);
+        };
+        for (const [a, b, c] of tris) {
+          const pa = contour[a], pb = contour[b], pc = contour[c];
+          emitTri(pa.x, pa.y, pb.x, pb.y, pc.x, pc.y, 0);
+        }
+      }
+      for (const [tex, acc] of byTex.entries()) {
+        if (!acc.idx.length) continue;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(acc.pos, 3));
+        geo.setAttribute('uv', new THREE.Float32BufferAttribute(acc.uv, 2));
+        geo.setIndex(acc.idx);
+        geo.computeVertexNormals();
+        geo.computeBoundingSphere();
+        const mesh = new THREE.Mesh(geo, shapeMat(tex));
+        mesh.receiveShadow = true;
+        mesh.name = `ground-poly-${tex}`;
+        scene.add(mesh);
+        groundPickMeshes.push(mesh);
+      }
+    }
+
+    // 2) Draped road ribbons (crisp cobble/dirt avenues following exact polylines)
+    if (Array.isArray(gs.ribbons) && gs.ribbons.length) {
+      const byTex = new Map();
+      for (const rib of gs.ribbons) {
+        if (!Array.isArray(rib.pts) || rib.pts.length < 2) continue;
+        const tex = rib.tex || 'dirt';
+        if (!byTex.has(tex)) byTex.set(tex, { pos: [], uv: [], idx: [], base: 0 });
+        const acc = byTex.get(tex);
+        const hw = (rib.width ?? 4.5) * 0.5;
+        const yOff = rib.yOff ?? 0.055;
+        const tileM = tileMOf(tex);
+        const pts = rib.pts;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const [ax, az] = pts[i], [bx, bz] = pts[i + 1];
+          const dx = bx - ax, dz = bz - az;
+          const len = Math.hypot(dx, dz);
+          if (len < 0.2) continue;
+          const nx = -dz / len, nz = dx / len;
+          const segs = Math.max(1, Math.ceil(len / 6));
+          for (let s = 0; s < segs; s++) {
+            const t0 = s / segs, t1 = (s + 1) / segs;
+            const x0 = ax + dx * t0, z0 = az + dz * t0;
+            const x1 = ax + dx * t1, z1 = az + dz * t1;
+            const v0x = x0 - nx * hw, v0z = z0 - nz * hw;
+            const v1x = x0 + nx * hw, v1z = z0 + nz * hw;
+            const v2x = x1 - nx * hw, v2z = z1 - nz * hw;
+            const v3x = x1 + nx * hw, v3z = z1 + nz * hw;
+            const h0 = rawTerrainHeightAt(v0x, v0z);
+            const h1 = rawTerrainHeightAt(v1x, v1z);
+            const h2 = rawTerrainHeightAt(v2x, v2z);
+            const h3 = rawTerrainHeightAt(v3x, v3z);
+            // Skip submerged road segments over rivers/sea (bridges span them)
+            if (Math.min(h0, h1, h2, h3) < -0.55) continue;
+            const bIdx = acc.base;
+            acc.base += 4;
+            acc.pos.push(
+              v0x, h0 + yOff, v0z,
+              v1x, h1 + yOff, v1z,
+              v2x, h2 + yOff, v2z,
+              v3x, h3 + yOff, v3z,
+            );
+            acc.uv.push(
+              v0x / tileM, v0z / tileM,
+              v1x / tileM, v1z / tileM,
+              v2x / tileM, v2z / tileM,
+              v3x / tileM, v3z / tileM,
+            );
+            acc.idx.push(bIdx, bIdx + 2, bIdx + 1, bIdx + 1, bIdx + 2, bIdx + 3);
+          }
+        }
+      }
+      for (const [tex, acc] of byTex.entries()) {
+        if (!acc.idx.length) continue;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(acc.pos, 3));
+        geo.setAttribute('uv', new THREE.Float32BufferAttribute(acc.uv, 2));
+        geo.setIndex(acc.idx);
+        geo.computeVertexNormals();
+        geo.computeBoundingSphere();
+        const mesh = new THREE.Mesh(geo, shapeMat(tex));
+        mesh.receiveShadow = true;
+        mesh.renderOrder = 1;
+        mesh.name = `ground-roads-${tex}`;
+        scene.add(mesh);
+        groundPickMeshes.push(mesh);
+      }
+    }
+  }
+
+  // ---------- optional water plane (coastal harbors, rivers, canals) ----------
+  let water = null;
+  if (map.water && Number.isFinite(map.water.y)) {
+    const wCfg = map.water;
+    const b = map.bounds;
+    const maxExtW = Math.max(Math.abs(b.minX), Math.abs(b.maxX), Math.abs(b.minZ), Math.abs(b.maxZ));
+    const FAR_W = Math.max(320, maxExtW + 360);
+    const waterMat = new THREE.MeshStandardMaterial({
+      color: wCfg.color ?? 0x2b5d70,
+      roughness: 0.24,
+      metalness: 0.12,
+      transparent: true,
+      opacity: wCfg.opacity ?? 0.85,
+      depthWrite: false,
+    });
+    const addWaterPlane = (x0, z0, x1, z1, name) => {
+      const pw = x1 - x0, pd = z1 - z0;
+      if (pw <= 0.1 || pd <= 0.1) return null;
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(pw, pd), waterMat);
+      m.rotation.x = -Math.PI / 2;
+      m.position.set((x0 + x1) / 2, wCfg.y, (z0 + z1) / 2);
+      m.receiveShadow = true;
+      m.renderOrder = 2;
+      m.name = name;
+      scene.add(m);
+      return m;
+    };
+    const meshes = [];
+    const mainW = addWaterPlane(b.minX, b.minZ, b.maxX, b.maxZ, 'world-water');
+    if (mainW) meshes.push(mainW);
+    if (wCfg.seaEast) {
+      const eastW = addWaterPlane(b.maxX, -FAR_W, FAR_W, FAR_W, 'world-water-east');
+      if (eastW) meshes.push(eastW);
+    }
+    water = { y: wCfg.y, color: wCfg.color ?? 0x2b5d70, meshes };
+  }
+
   for (const m of groundPickExtra) groundPickMeshes.push(m);
 
   // ---------- grapple solids: every standable box/cylinder top + roof ridges ----------
@@ -509,6 +778,7 @@ export function buildVillage(scene, opts = {}) {
     pickupsXZ,
     ropes,
     flags,
+    ledges,
     instances,
     roots,
     paint,
@@ -522,11 +792,17 @@ export function buildVillage(scene, opts = {}) {
     terrainOpenings,
     terrainMeshes: terrainMeshes.map(e => e.mesh),
     updateTerrainMeshes,
+    water,
     groundPickMeshes,
+    queryColliders: (minX, minZ, maxX, maxZ, out) => colliderHash.query(minX, minZ, maxX, maxZ, out),
+    queryCircles: (minX, minZ, maxX, maxZ, out) => circleHash.query(minX, minZ, maxX, maxZ, out),
+    queryProfiles: (minX, minZ, maxX, maxZ, out) => profileHash.query(minX, minZ, maxX, maxZ, out),
+    fogFar: map.fogFar || null,
     mapName: map.name,
     mapId,
     bounds: map.bounds,
     playerSpawn: map.playerSpawn,
+    defaultZombies: map.defaultZombies || 0,
     zombieSpawns: map.zombieSpawns,
   };
 }
