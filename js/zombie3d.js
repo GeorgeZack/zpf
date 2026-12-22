@@ -106,8 +106,15 @@ export async function createZombie3DSystem(scene, opts = {}) {
 
   function buildMeshes(zCap) {
     for (const m of lodMeshes) scene.remove(m);
+    // LOD0 and LOD1 emit at most their per-frame budgets, so never allocate
+    // capacity for all zombies on every tier (saves ~4x buffer memory/upload).
+    const zombieCaps = [
+      Math.max(1, Math.min(zCap, maxLod0Zombies)),
+      Math.max(1, Math.min(zCap, maxLod1Zombies)),
+      zCap,
+    ];
     lodMeshes = geometries.map((geo, li) => {
-      const cap = zCap * LOD_SPECS[li].parts;
+      const cap = zombieCaps[li] * LOD_SPECS[li].parts;
       lodPartCaps[li] = cap;
       const m = new THREE.InstancedMesh(geo, material, cap);
       m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -116,7 +123,8 @@ export async function createZombie3DSystem(scene, opts = {}) {
       m.count = 0;
       m.frustumCulled = false;
       m.castShadow = false;
-      m.receiveShadow = true;
+      // Far silhouettes skip the shadow-receive sample.
+      m.receiveShadow = li < 2;
       scene.add(m);
       return m;
     });
@@ -146,22 +154,35 @@ export async function createZombie3DSystem(scene, opts = {}) {
   const _mat = new THREE.Matrix4();
   const _midFoot = new THREE.Vector3();
 
+  function writeColor(mesh, idx, color) {
+    const arr = mesh.instanceColor.array;
+    const o = idx * 3;
+    arr[o] = color.r; arr[o + 1] = color.g; arr[o + 2] = color.b;
+  }
+
   function emitPart(mesh, idx, pos, quat, scale, color) {
     _mat.compose(pos, quat, scale);
-    mesh.setMatrixAt(idx, _mat);
-    mesh.setColorAt(idx, color);
+    _mat.toArray(mesh.instanceMatrix.array, idx * 16);
+    writeColor(mesh, idx, color);
   }
 
   function emitLimb(mesh, idx, pA, pB, rx, rz, color, pad = 1.15) {
     computeLimbSegment(pA, pB, rx, rz, _pos, _quat, _scale, pad);
     _mat.compose(_pos, _quat, _scale);
-    mesh.setMatrixAt(idx, _mat);
-    mesh.setColorAt(idx, color);
+    _mat.toArray(mesh.instanceMatrix.array, idx * 16);
+    writeColor(mesh, idx, color);
+  }
+
+  function chooseLod(distSq = 0) {
+    let li = distSq < lodDistSq0 ? 0 : (distSq < lodDistSq1 ? 1 : 2);
+    if (li === 0 && lodCounts[0] >= maxLod0Zombies) li = 1;
+    if (li === 1 && lodCounts[1] >= maxLod1Zombies) li = 2;
+    return li;
   }
 
   // Pushes an articulated humanoid skeleton into the appropriate LOD InstancedMesh.
-  function pushHumanoid(skel, colors, distSq = 0) {
-    let li = distSq < lodDistSq0 ? 0 : (distSq < lodDistSq1 ? 1 : 2);
+  function pushHumanoid(skel, colors, distSq = 0, forcedLod = -1) {
+    let li = forcedLod >= 0 ? forcedLod : chooseLod(distSq);
     if (li === 0 && lodCounts[0] >= maxLod0Zombies) li = 1;
     if (li === 1 && lodCounts[1] >= maxLod1Zombies) li = 2;
     const need = LOD_SPECS[li].parts;
@@ -232,8 +253,20 @@ export async function createZombie3DSystem(scene, opts = {}) {
       m.count = n;
       m.visible = n > 0;
       if (n > 0) {
-        m.instanceMatrix.needsUpdate = true;
-        if (m.instanceColor) m.instanceColor.needsUpdate = true;
+        const mat = m.instanceMatrix;
+        if (mat.clearUpdateRanges) {
+          mat.clearUpdateRanges();
+          mat.addUpdateRange(0, n * 16);
+        }
+        mat.needsUpdate = true;
+        const col = m.instanceColor;
+        if (col) {
+          if (col.clearUpdateRanges) {
+            col.clearUpdateRanges();
+            col.addUpdateRange(0, n * 3);
+          }
+          col.needsUpdate = true;
+        }
       }
     }
   }
@@ -264,6 +297,7 @@ export async function createZombie3DSystem(scene, opts = {}) {
     setLodDistances,
     ensureCapacity,
     beginFrame,
+    chooseLod,
     pushHumanoid,
     endFrame,
     hide,

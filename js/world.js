@@ -59,21 +59,42 @@ export function buildVillage(scene, opts = {}) {
   const terrain = (map.terrain && Array.isArray(map.terrain.heights)
     && map.terrain.nx > 1 && map.terrain.nz > 1) ? map.terrain : null;
   const terrainOpenings = [];
+  // Uniform heightfields (e.g. flat market-town) skip interpolation entirely.
+  let terrainFlat = !!terrain;
+  let terrainFlatY = 0;
+  if (terrain) {
+    const h = terrain.heights;
+    terrainFlatY = Number.isFinite(h[0]) ? h[0] : 0;
+    for (let i = 1; i < h.length; i++) {
+      const v = Number.isFinite(h[i]) ? h[i] : 0;
+      if (v !== terrainFlatY) { terrainFlat = false; break; }
+    }
+  }
   function rawTerrainHeightAt(x, z) {
     if (!terrain) return 0;
+    if (terrainFlat) return terrainFlatY;
     const cell = terrain.cell || 1;
-    const fx = Math.max(0, Math.min(terrain.nx - 1, (x - terrain.minX) / cell));
-    const fz = Math.max(0, Math.min(terrain.nz - 1, (z - terrain.minZ) / cell));
-    const ix = Math.floor(fx), iz = Math.floor(fz);
-    const ix1 = Math.min(terrain.nx - 1, ix + 1), iz1 = Math.min(terrain.nz - 1, iz + 1);
+    const nx = terrain.nx, nz = terrain.nz;
+    let fx = (x - terrain.minX) / cell;
+    let fz = (z - terrain.minZ) / cell;
+    if (fx < 0) fx = 0; else if (fx > nx - 1) fx = nx - 1;
+    if (fz < 0) fz = 0; else if (fz > nz - 1) fz = nz - 1;
+    const ix = fx | 0, iz = fz | 0;
+    const ix1 = ix + 1 < nx ? ix + 1 : nx - 1;
+    const iz1 = iz + 1 < nz ? iz + 1 : nz - 1;
     const tx = fx - ix, tz = fz - iz;
     const h = terrain.heights;
-    const at = (a, b) => { const v = h[b * terrain.nx + a]; return Number.isFinite(v) ? v : 0; };
-    const h00 = at(ix, iz), h10 = at(ix1, iz), h01 = at(ix, iz1), h11 = at(ix1, iz1);
-    return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
+    const r0 = iz * nx, r1 = iz1 * nx;
+    let h00 = h[r0 + ix], h10 = h[r0 + ix1], h01 = h[r1 + ix], h11 = h[r1 + ix1];
+    if (!Number.isFinite(h00)) h00 = 0;
+    if (!Number.isFinite(h10)) h10 = 0;
+    if (!Number.isFinite(h01)) h01 = 0;
+    if (!Number.isFinite(h11)) h11 = 0;
+    return (h00 + (h10 - h00) * tx) * (1 - tz) + (h01 + (h11 - h01) * tx) * tz;
   }
   function pointInTerrainOpening(x, z) {
-    for (const op of terrainOpenings) {
+    for (let i = 0; i < terrainOpenings.length; i++) {
+      const op = terrainOpenings[i];
       const dx = x - op.cx, dz = z - op.cz;
       const lx = dx * op.cos - dz * op.sin;
       const lz = dx * op.sin + dz * op.cos;
@@ -84,8 +105,8 @@ export function buildVillage(scene, opts = {}) {
   // Public terrain sampler: returns null inside a tunnel/terrain opening.
   function terrainHeightAt(x, z) {
     if (!terrain) return 0;
-    if (pointInTerrainOpening(x, z)) return null;
-    return rawTerrainHeightAt(x, z);
+    if (terrainOpenings.length && pointInTerrainOpening(x, z)) return null;
+    return terrainFlat ? terrainFlatY : rawTerrainHeightAt(x, z);
   }
 
   // ---------- scene hierarchy: World -> category roots -> prefab instance groups

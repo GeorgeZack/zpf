@@ -234,3 +234,123 @@ export function orientFromDir(dir, outQuat) {
   if (_segVec.y < -0.9999) outQuat.set(1, 0, 0, 0);
   else outQuat.setFromUnitVectors(_up, _segVec);
 }
+
+// ---------------------------------------------------------------------------
+// LOD-specific skeleton solvers. LOD0 uses the full 17-joint FK; LOD1 only
+// needs shoulder/hip + hand/foot endpoints for 6 full-limb parts; LOD2 only
+// needs feet midpoint, neck, head and head orientation for 2 parts. Avoiding
+// unused joints/quaternions here cuts crowd animation CPU substantially.
+// ---------------------------------------------------------------------------
+export function solveHumanoidLOD(out, lod, x, y, z, yaw, scale, buildW, pose) {
+  if (lod >= 2) return solveHumanoidLOD2(out, x, y, z, yaw, scale, buildW, pose);
+  if (lod === 1) return solveHumanoidLOD1(out, x, y, z, yaw, scale, buildW, pose);
+  return solveHumanoidFK(out, x, y, z, yaw, scale, buildW, pose);
+}
+
+function solveHumanoidLOD2(out, x, y, z, yaw, scale, buildW, pose) {
+  const sc = scale || 1;
+  const bw = buildW || 1;
+  const sqY = THREE.MathUtils.clamp(1 + (pose.squash || 0), 0.78, 1.24);
+  out.scale = sc; out.buildW = bw;
+  const yr = yaw || 0;
+  const cy = Math.cos(yr), sy = Math.sin(yr);
+  const px = (pose.pelvisX || 0) * sc;
+  const py = (pose.pelvisY ?? RIG_DIMS.pelvisY) * sc * sqY;
+  const pz = (pose.pelvisZ || 0) * sc;
+  const wx = x + px * cy + pz * sy;
+  const wy = y + py;
+  const wz = z - px * sy + pz * cy;
+  const pitch = ((pose.pelvisPitch || 0) * 0.45 + (pose.spinePitch || 0) * 0.65);
+  const sp = Math.sin(pitch), cp = Math.cos(pitch);
+  const back = 0.64 * sc * sqY;
+  const chestBack = back * 0.55;
+  out.pelvis.set(wx, wy, wz);
+  out.spineBase.set(wx, wy, wz);
+  out.chest.set(wx + sy * sp * chestBack, wy + cp * chestBack, wz + cy * sp * chestBack);
+  out.neck.set(wx + sy * sp * back, wy + cp * back, wz + cy * sp * back);
+  const hp = pitch + (pose.headPitch || 0) * 0.8;
+  const hx = sy * Math.sin(hp), hz = cy * Math.sin(hp), hy = Math.cos(hp);
+  const hOff = 0.22 * sc;
+  out.head.set(out.neck.x + hx * hOff, out.neck.y + hy * hOff, out.neck.z + hz * hOff);
+  _euler.set(hp, yr, (pose.headRoll || 0) * 0.5, 'YXZ');
+  out.headQ.setFromEuler(_euler);
+  out.pelvisQ.copy(out.headQ);
+  out.spineQ.copy(out.headQ);
+  const hwid = RIG_DIMS.hipX * bw * sc * 0.85;
+  const fy = y + 0.06 * sc;
+  out.footL.set(x + cy * hwid, fy, z - sy * hwid);
+  out.footR.set(x - cy * hwid, fy, z + sy * hwid);
+  return out;
+}
+
+function solveHumanoidLOD1(out, x, y, z, yaw, scale, buildW, pose) {
+  const sc = scale || 1;
+  const bw = buildW || 1;
+  const sqY = THREE.MathUtils.clamp(1 + (pose.squash || 0), 0.78, 1.24);
+  out.scale = sc; out.buildW = bw;
+  _euler.set(0, yaw || 0, 0, 'YXZ');
+  _rootQ.setFromEuler(_euler);
+  _euler.set(pose.pelvisPitch || 0, pose.pelvisYaw || 0, pose.pelvisRoll || 0, 'YXZ');
+  _tmpQ.setFromEuler(_euler);
+  out.pelvisQ.copy(_rootQ).multiply(_tmpQ);
+  _v.set((pose.pelvisX || 0) * sc, (pose.pelvisY ?? RIG_DIMS.pelvisY) * sc * sqY, (pose.pelvisZ || 0) * sc).applyQuaternion(_rootQ);
+  out.pelvis.set(x + _v.x, y + _v.y, z + _v.z);
+  _v.set(0, RIG_DIMS.spineBaseY * sc * sqY, 0).applyQuaternion(out.pelvisQ);
+  out.spineBase.copy(out.pelvis).add(_v);
+  _euler.set(pose.spinePitch || 0, pose.spineYaw || 0, pose.spineRoll || 0, 'YXZ');
+  _tmpQ.setFromEuler(_euler);
+  out.spineQ.copy(out.pelvisQ).multiply(_tmpQ);
+  _v.set(0, RIG_DIMS.chestY * sc * sqY, 0).applyQuaternion(out.spineQ);
+  out.chest.copy(out.spineBase).add(_v);
+  _v.set(0, RIG_DIMS.neckY * sc * sqY, 0).applyQuaternion(out.spineQ);
+  out.neck.copy(out.spineBase).add(_v);
+  _euler.set(pose.headPitch || 0, pose.headYaw || 0, pose.headRoll || 0, 'YXZ');
+  _tmpQ.setFromEuler(_euler);
+  out.headQ.copy(out.spineQ).multiply(_tmpQ);
+  _v.set(0, RIG_DIMS.headOffY * sc, RIG_DIMS.headOffZ * sc).applyQuaternion(out.headQ);
+  out.head.copy(out.neck).add(_v);
+
+  const shX = RIG_DIMS.shoulderX * bw * sc;
+  const shY = RIG_DIMS.shoulderY * sc * sqY;
+  _v.set(shX, shY, 0).applyQuaternion(out.spineQ);
+  out.shL.copy(out.spineBase).add(_v);
+  _v.set(-shX, shY, 0).applyQuaternion(out.spineQ);
+  out.shR.copy(out.spineBase).add(_v);
+
+  const hipX = RIG_DIMS.hipX * bw * sc;
+  const hipY = RIG_DIMS.hipY * sc;
+  _v.set(hipX, hipY, 0).applyQuaternion(out.pelvisQ);
+  out.hipL.copy(out.pelvis).add(_v);
+  _v.set(-hipX, hipY, 0).applyQuaternion(out.pelvisQ);
+  out.hipR.copy(out.pelvis).add(_v);
+
+  // Straight-arm / straight-leg endpoints (LOD1 renders each full limb as one part).
+  const ua = RIG_DIMS.upperArm * sc, fa = RIG_DIMS.foreArm * sc;
+  for (const side of [1, -1]) {
+    const pitch = side > 0 ? (pose.armLPitch || 0) : (pose.armRPitch || 0);
+    const roll = side > 0 ? (pose.armLRoll || 0) : (pose.armRRoll || 0);
+    const bend = side > 0 ? (pose.armLElbow || 0) : (pose.armRElbow || 0);
+    const cr = Math.cos(roll), sr = Math.sin(roll);
+    _dir.set(side * sr, -Math.cos(pitch) * cr, Math.sin(pitch) * cr).applyQuaternion(out.spineQ);
+    const sh = side > 0 ? out.shL : out.shR;
+    const hand = side > 0 ? out.handL : out.handR;
+    hand.copy(sh).addScaledVector(_dir, ua + fa * (0.72 + 0.28 * Math.cos(bend)));
+  }
+  _euler.set(pose.legFramePitch || 0, (pose.pelvisYaw || 0) * 0.35, (pose.pelvisRoll || 0) * 0.45, 'YXZ');
+  _tmpQ.setFromEuler(_euler);
+  _legQ.copy(_rootQ).multiply(_tmpQ);
+  const th = RIG_DIMS.thigh * sc, sh = RIG_DIMS.shin * sc;
+  for (const side of [1, -1]) {
+    const pitch = side > 0 ? (pose.legLPitch || 0) : (pose.legRPitch || 0);
+    const roll = side > 0 ? (pose.legLRoll || 0) : (pose.legRRoll || 0);
+    const knee = side > 0 ? (pose.legLKnee || 0) : (pose.legRKnee || 0);
+    const p2 = pitch - Math.max(0, knee) * 0.58;
+    const r2 = roll * 0.65;
+    const cr = Math.cos(r2), sr = Math.sin(r2);
+    _dir.set(side * sr, -Math.cos(p2) * cr, Math.sin(p2) * cr).applyQuaternion(_legQ);
+    const hip = side > 0 ? out.hipL : out.hipR;
+    const foot = side > 0 ? out.footL : out.footR;
+    foot.copy(hip).addScaledVector(_dir, th + sh * 0.88);
+  }
+  return out;
+}

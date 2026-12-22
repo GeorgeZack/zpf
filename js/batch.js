@@ -282,6 +282,75 @@ export function batchStaticWorld(world, scene, opts = {}) {
     if (mergedCounts.get(mesh) === partCounts.get(mesh) && mesh.parent) mesh.parent.remove(mesh);
   }
 
+  // Dynamic roots (toppleable pole groups and flag cloth pivots) stay separate
+  // for transforms, but each group can still be collapsed from 5-12 child
+  // meshes down to 1-2 merged meshes (per material/shadow config). This cuts
+  // hundreds of individual draw calls on market-town/ghost-coast.
+  const dynamicMergeRoots = new Set();
+  const clothPivots = new Set();
+  for (const f of world.flags || []) if (f.clothPivot) clothPivots.add(f.clothPivot);
+  for (const p of world.poles || []) if (p.group) dynamicMergeRoots.add(p.group);
+  for (const cp of clothPivots) dynamicMergeRoots.add(cp);
+  const _invRoot = new THREE.Matrix4();
+  const _localMeshMatrix = new THREE.Matrix4();
+  let dynamicMerged = 0;
+  for (const root of dynamicMergeRoots) {
+    root.updateWorldMatrix(true, true);
+    _invRoot.copy(root.matrixWorld).invert();
+    const skipSet = clothPivots.has(root) ? null : clothPivots;
+    const source = [];
+    root.traverse((obj) => {
+      if (!obj.isMesh || obj.isSkinnedMesh || !obj.geometry || !obj.material) return;
+      if (obj.userData?.editorPickProxy) return;
+      if (skipSet) {
+        for (let p = obj.parent; p && p !== root; p = p.parent) {
+          if (skipSet.has(p)) return;
+        }
+      }
+      source.push(obj);
+    });
+    if (source.length < 2) continue;
+    const localBatches = new Map();
+    for (const mesh of source) {
+      let parts;
+      if (Array.isArray(mesh.material)) {
+        parts = splitMaterialParts(mesh);
+      } else {
+        const useVC = canVertexColorMerge(mesh.material);
+        const bakeCol = useVC ? effectiveDiffuseColor(mesh.material) : null;
+        parts = [{ mat: mesh.material, useVC, geo: normalizedGeometry(mesh, bakeCol) }];
+      }
+      if (!parts || !parts.length) continue;
+      for (const part of parts) {
+        part.geo.applyMatrix4(_invRoot);
+        const { key: mKey, mat } = canonicalMaterial(part.mat, part.useVC);
+        const key = `${mKey}|${mesh.castShadow ? 1 : 0}${mesh.receiveShadow ? 1 : 0}|${mesh.renderOrder || 0}`;
+        let b = localBatches.get(key);
+        if (!b) {
+          b = { mat, geos: [], castShadow: !!mesh.castShadow, receiveShadow: !!mesh.receiveShadow, renderOrder: mesh.renderOrder || 0 };
+          localBatches.set(key, b);
+        }
+        b.geos.push(part.geo);
+      }
+    }
+    if (!localBatches.size) continue;
+    for (const b of localBatches.values()) {
+      const merged = mergeGeometries(b.geos, false);
+      for (const g of b.geos) g.dispose();
+      if (!merged) continue;
+      merged.computeBoundingSphere();
+      merged.computeBoundingBox();
+      const mergedMesh = new THREE.Mesh(merged, b.mat);
+      mergedMesh.name = 'dynamic-group-merged';
+      mergedMesh.castShadow = b.castShadow;
+      mergedMesh.receiveShadow = b.receiveShadow;
+      mergedMesh.renderOrder = b.renderOrder;
+      root.add(mergedMesh);
+      dynamicMerged++;
+    }
+    for (const mesh of source) if (mesh.parent) mesh.parent.remove(mesh);
+  }
+
   // Downgrade remaining matte PBR meshes (ground planes, flag cloth, walls) to
   // MeshLambertMaterial so full-screen terrain pixels skip GGX microfacet math.
   const lambertCache = new Map();
@@ -300,5 +369,5 @@ export function batchStaticWorld(world, scene, opts = {}) {
     else obj.material = convertMat(obj.material);
   });
 
-  return { group, chunks, sourceMeshes: meshes.length, batches: mergedBatches };
+  return { group, chunks, sourceMeshes: meshes.length, batches: mergedBatches, dynamicMerged };
 }

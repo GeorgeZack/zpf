@@ -3,7 +3,7 @@ import { buildVillage } from './world.js';
 import { batchStaticWorld } from './batch.js';
 import { fistTexture, kickFootTexture, glowMaterial } from './sprites.js';
 import { createZombie3DSystem, makeZombieColors } from './zombie3d.js';
-import { RIG_DIMS, createHumanoidSkeleton, createPoseParams, solveHumanoidFK, solveTwoBoneMid, computeLimbSegment, orientFromDir } from './rig.js';
+import { RIG_DIMS, createHumanoidSkeleton, createPoseParams, solveHumanoidFK, solveHumanoidLOD, solveTwoBoneMid, computeLimbSegment, orientFromDir } from './rig.js';
 import { mulberry32 } from './textures.js';
 import { Sfx } from './audio.js';
 import { colliderLocalPoint, colliderLocalToWorldPoint, colliderLocalToWorldDir, pointInCollider, colliderCirclePush, segmentColliderT, segmentColliderRange } from './collision.js';
@@ -214,15 +214,22 @@ let skyRadius = 160;
 // Building roof profiles store local dimensions (ridge along local X, slope
 // along local Z) plus an optional quarter-turn ry. These helpers convert
 // between world XZ and a profile's local roof space.
+function roofBasis(pr) {
+  if (pr._roofC === undefined) {
+    const ry = pr.ry || 0;
+    pr._roofC = Math.cos(ry);
+    pr._roofS = Math.sin(ry);
+  }
+}
 function roofLocalPoint(pr, x, z) {
-  const ry = pr.ry || 0;
+  roofBasis(pr);
   const dx = x - pr.x, dz = z - pr.z;
-  const c = Math.cos(ry), s = Math.sin(ry);
+  const c = pr._roofC, s = pr._roofS;
   return { lx: dx * c - dz * s, lz: dx * s + dz * c };
 }
 function roofWorldPoint(pr, lx, lz) {
-  const ry = pr.ry || 0;
-  const c = Math.cos(ry), s = Math.sin(ry);
+  roofBasis(pr);
+  const c = pr._roofC, s = pr._roofS;
   return { x: pr.x + lx * c + lz * s, z: pr.z - lx * s + lz * c };
 }
 
@@ -1603,9 +1610,13 @@ function groundHeightAt(x, z, feetY = Infinity) {
   const ci = navCellIndex(nav, x, z);
   const profiles = ci >= 0 ? nav.profileCells[ci] : world.buildingProfiles;
   if (profiles) {
-    for (const pr of profiles) {
+    for (let pi = 0; pi < profiles.length; pi++) {
+      const pr = profiles[pi];
+      roofBasis(pr);
       const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
-      const { lx, lz } = roofLocalPoint(pr, x, z);
+      const dx = x - pr.x, dz = z - pr.z;
+      const lx = dx * pr._roofC - dz * pr._roofS;
+      const lz = dx * pr._roofS + dz * pr._roofC;
       if (Math.abs(lx) < hw && Math.abs(lz) < hd) {
         const t = Math.max(0, 1 - Math.abs(lz) / hd);
         const roofY = pr.wallH + pr.roofH * t;
@@ -1646,7 +1657,10 @@ function ceilingHeightAt(x, z, feetY) {
     const pr = profs[i];
     if (!pr.hollow) continue;
     const hw = pr.w / 2 - 0.18, hd = pr.d / 2 - 0.18;
-    const { lx, lz } = roofLocalPoint(pr, x, z);
+    roofBasis(pr);
+    const dx = x - pr.x, dz = z - pr.z;
+    const lx = dx * pr._roofC - dz * pr._roofS;
+    const lz = dx * pr._roofS + dz * pr._roofC;
     if (Math.abs(lx) > hw || Math.abs(lz) > hd) continue;
     const rhd = (pr.roofD ?? pr.d) / 2;
     const t = Math.max(0, 1 - Math.abs(lz) / rhd);
@@ -1806,9 +1820,14 @@ function segmentRectT(x1, z1, x2, z2, r) {
   return tmin;
 }
 
+// Scratch storage for LOS tests (no per-call allocations on the hot path).
+const _losRange = { tmin: 0, tmax: 0 };
+const _losRoofBox = { cx: 0, cz: 0, hw: 0, hd: 0, cos: 1, sin: 0 };
+const _losResult = { t: 0, x: 0, y: 0, z: 0 };
+
 // 3D line-of-sight trace against walls/crates (colliders), barrels/stalls/wells
 // (circles), and sloped roof ridges (buildingProfiles). Returns null when clear,
-// or `{ t, x, y, z }` at the earliest 3D cover intersection point.
+// or a shared `{ t, x, y, z }` scratch result at the earliest cover hit.
 function losTrace(x1, z1, x2, z2, y1 = 0, y2 = y1, eyeH1 = 1.45, eyeH2 = 1.45) {
   const g = ensureNavGrid();
   const ix0 = Math.max(0, Math.floor((Math.min(x1, x2) - g.minX) / g.cell));
@@ -1833,7 +1852,7 @@ function losTrace(x1, z1, x2, z2, y1 = 0, y2 = y1, eyeH1 = 1.45, eyeH2 = 1.45) {
           const ctop = Number.isFinite(c.topY) ? c.topY : Infinity;
           if (ctop <= minEye - 0.12) continue;
           if (cmin >= maxEye + 0.12) continue;
-          const hit = segmentColliderRange(x1, z1, x2, z2, c);
+          const hit = segmentColliderRange(x1, z1, x2, z2, c, _losRange);
           if (!hit || hit.tmin >= bestT) continue;
           const yA = eye1 + dy * hit.tmin;
           const yB = eye1 + dy * hit.tmax;
@@ -1872,16 +1891,19 @@ function losTrace(x1, z1, x2, z2, y1 = 0, y2 = y1, eyeH1 = 1.45, eyeH2 = 1.45) {
           const topPeak = pr.wallH + pr.roofH;
           if (topPeak <= minEye - 0.05 || pr.wallH >= maxEye + 0.05) continue;
           const rw = (pr.roofW ?? pr.w) / 2, rd = (pr.roofD ?? pr.d) / 2;
-          const ry = pr.ry || 0;
-          const box = { cx: pr.x, cz: pr.z, hw: rw, hd: rd, cos: Math.cos(ry), sin: Math.sin(ry) };
-          const hit = segmentColliderRange(x1, z1, x2, z2, box);
+          roofBasis(pr);
+          _losRoofBox.cx = pr.x; _losRoofBox.cz = pr.z;
+          _losRoofBox.hw = rw; _losRoofBox.hd = rd;
+          _losRoofBox.cos = pr._roofC; _losRoofBox.sin = pr._roofS;
+          const hit = segmentColliderRange(x1, z1, x2, z2, _losRoofBox, _losRange);
           if (!hit || hit.tmin >= bestT) continue;
           const steps = 4;
           for (let s = 0; s <= steps; s++) {
             const t = hit.tmin + (hit.tmax - hit.tmin) * (s / steps);
             if (t >= bestT) break;
             const px = x1 + dx * t, pz = z1 + dz * t, py = eye1 + dy * t;
-            const { lz } = roofLocalPoint(pr, px, pz);
+            const ldx = px - pr.x, ldz = pz - pr.z;
+            const lz = ldx * pr._roofS + ldz * pr._roofC;
             const roofY = pr.wallH + pr.roofH * Math.max(0, 1 - Math.abs(lz) / rd);
             if (py > pr.wallH - 0.05 && py < roofY - 0.04) {
               bestT = t;
@@ -1893,7 +1915,11 @@ function losTrace(x1, z1, x2, z2, y1 = 0, y2 = y1, eyeH1 = 1.45, eyeH2 = 1.45) {
     }
   }
   if (!Number.isFinite(bestT)) return null;
-  return { t: bestT, x: x1 + dx * bestT, y: eye1 + dy * bestT, z: z1 + dz * bestT };
+  _losResult.t = bestT;
+  _losResult.x = x1 + dx * bestT;
+  _losResult.y = eye1 + dy * bestT;
+  _losResult.z = z1 + dz * bestT;
+  return _losResult;
 }
 
 function hasLOS(x1, z1, x2, z2, y1 = 0, y2 = y1, eyeH1 = 1.45, eyeH2 = 1.45) {
@@ -2615,20 +2641,59 @@ function updatePoles(dt) {
     const onPole = isPlayerOnPole(p);
     let crowd = 0, pushX = 0, pushZ = 0, climbers = 0;
     let climbCand = null, climbCandD2 = 1.95 * 1.95;
-    for (const z of zombies) {
-      if (!z || z.dead) continue;
-      if (z.poleClimb && z.poleClimb.pole === p) { climbers++; continue; }
-      if (z.ladderRole || z.bridgeRole || z.hop || z.ropeCrawl) continue;
-      if (Math.abs((z.y || 0) - p.baseY) > 1.35) continue;
-      const dx = z.x - p.x, dz = z.z - p.z;
-      const d2 = dx * dx + dz * dz;
-      if (d2 < 2.65 * 2.65 && (z.state === 'aggressive' || (z.pack && z.pack.horde))) {
-        crowd++;
-        const d = Math.sqrt(d2) || 1;
-        pushX += (-dx / d);
-        pushZ += (-dz / d);
-        if (onPole && !z.isCrawler && (z.poleCd || 0) <= 0 && z.painT <= 0 && d2 < climbCandD2) {
-          climbCandD2 = d2; climbCand = z;
+    // Count pole-climbers only when it matters (nearby crowd is queried spatially).
+    if (onPole) {
+      for (const z of zombies) {
+        if (z && !z.dead && z.poleClimb && z.poleClimb.pole === p) climbers++;
+      }
+    }
+    const PUSH_R = 2.65, PUSH_R2 = PUSH_R * PUSH_R;
+    if (sepHead && sepNext && sepCols > 0 && sepRows > 0) {
+      const invCell = 1 / ZOMBIE_SEP_CELL;
+      const pcx = Math.floor((p.x - bounds.minX) * invCell);
+      const pcz = Math.floor((p.z - bounds.minZ) * invCell);
+      const cellReach = Math.ceil(PUSH_R * invCell);
+      for (let dzCell = -cellReach; dzCell <= cellReach; dzCell++) {
+        const iz = pcz + dzCell;
+        if (iz < 0 || iz >= sepRows) continue;
+        for (let dxCell = -cellReach; dxCell <= cellReach; dxCell++) {
+          const ix = pcx + dxCell;
+          if (ix < 0 || ix >= sepCols) continue;
+          for (let zi = sepHead[iz * sepCols + ix]; zi !== -1; zi = sepNext[zi]) {
+            const z = zombies[zi];
+            if (!z || z.dead) continue;
+            if (z.ladderRole || z.bridgeRole || z.hop || z.ropeCrawl || z.poleClimb) continue;
+            if (Math.abs((z.y || 0) - p.baseY) > 1.35) continue;
+            const dx = z.x - p.x, dz = z.z - p.z;
+            const d2 = dx * dx + dz * dz;
+            if (d2 >= PUSH_R2) continue;
+            if (z.state !== 'aggressive' && !(z.pack && z.pack.horde)) continue;
+            crowd++;
+            const d = Math.sqrt(d2) || 1;
+            pushX += (-dx / d);
+            pushZ += (-dz / d);
+            if (onPole && !z.isCrawler && (z.poleCd || 0) <= 0 && z.painT <= 0 && d2 < climbCandD2) {
+              climbCandD2 = d2; climbCand = z;
+            }
+          }
+        }
+      }
+    } else {
+      for (const z of zombies) {
+        if (!z || z.dead) continue;
+        if (z.poleClimb && z.poleClimb.pole === p) { climbers++; continue; }
+        if (z.ladderRole || z.bridgeRole || z.hop || z.ropeCrawl) continue;
+        if (Math.abs((z.y || 0) - p.baseY) > 1.35) continue;
+        const dx = z.x - p.x, dz = z.z - p.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < PUSH_R2 && (z.state === 'aggressive' || (z.pack && z.pack.horde))) {
+          crowd++;
+          const d = Math.sqrt(d2) || 1;
+          pushX += (-dx / d);
+          pushZ += (-dz / d);
+          if (onPole && !z.isCrawler && (z.poleCd || 0) <= 0 && z.painT <= 0 && d2 < climbCandD2) {
+            climbCandD2 = d2; climbCand = z;
+          }
         }
       }
     }
@@ -2776,46 +2841,83 @@ function doWallJump() {
   burst(player.pos.x + wallRun.nx * 0.3, player.pos.y + 0.2, player.pos.z + wallRun.nz * 0.3, 6, [0x9a8a72, 0x7d6c56], 1.2, 0.4, 3, 0.6);
 }
 
-// Herb pickups: glowing bundles stashed on roofs and wall tops
+// Herb pickups: glowing bundles stashed on roofs and wall tops.
+// Instanced core mesh + one Points glow batch keeps all pickups at 2 draw calls.
 const pickups = [];
+let pickupCoreMesh = null, pickupGlowPoints = null, pickupGlowPos = null, pickupDummy = null;
 {
   const coreGeo = new THREE.SphereGeometry(0.13, 10, 8);
   const coreMat = new THREE.MeshStandardMaterial({ color: 0x7dd87d, emissive: 0x2e8f2e, emissiveIntensity: 1.4, roughness: 0.4 });
-  const glowMat = glowMaterial('rgba(140,255,140,0.55)');
+  const glowSrc = glowMaterial('rgba(140,255,140,0.55)');
+  const n = world.pickupsXZ.length;
+  pickupCoreMesh = new THREE.InstancedMesh(coreGeo, coreMat, Math.max(1, n));
+  pickupCoreMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  pickupCoreMesh.frustumCulled = false;
+  pickupCoreMesh.count = n;
+  pickupCoreMesh.visible = n > 0;
+  scene.add(pickupCoreMesh);
+  pickupGlowPos = new Float32Array(Math.max(1, n) * 3);
+  const glowGeo = new THREE.BufferGeometry();
+  glowGeo.setAttribute('position', new THREE.BufferAttribute(pickupGlowPos, 3).setUsage(THREE.DynamicDrawUsage));
+  const glowMat = new THREE.PointsMaterial({
+    map: glowSrc.map, size: 1.6, sizeAttenuation: true, transparent: true,
+    opacity: 0.75, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+  });
+  pickupGlowPoints = new THREE.Points(glowGeo, glowMat);
+  pickupGlowPoints.frustumCulled = false;
+  pickupGlowPoints.visible = n > 0;
+  scene.add(pickupGlowPoints);
+  pickupDummy = new THREE.Object3D();
   for (const xz of world.pickupsXZ) {
     const y = groundHeightAt(xz.x, xz.z) + 0.55;
-    const grp = new THREE.Group();
-    grp.position.set(xz.x, y, xz.z);
-    scene.add(grp);
-    const core = new THREE.Mesh(coreGeo, coreMat);
-    grp.add(core);
-    const glow = new THREE.Sprite(glowMat);
-    glow.scale.set(1.5, 1.5, 1);
-    grp.add(glow);
-    pickups.push({ grp, core, x: xz.x, z: xz.z, y, taken: false, seed: rand() * 10 });
+    pickups.push({ x: xz.x, z: xz.z, y, taken: false, seed: rand() * 10, rot: rand() * 6 });
   }
 }
 
+function syncPickupInstances(dt = 0) {
+  if (!pickupCoreMesh) return;
+  const arr = pickupCoreMesh.instanceMatrix.array;
+  for (let i = 0; i < pickups.length; i++) {
+    const pk = pickups[i];
+    const active = !pk.taken;
+    if (active) {
+      pk.rot += dt * 2;
+      pk.curY = pk.y + Math.sin(elapsed * 2 + pk.seed) * 0.09;
+    }
+    pickupDummy.position.set(pk.x, active ? pk.curY : -999, pk.z);
+    pickupDummy.rotation.set(0, pk.rot, 0);
+    pickupDummy.scale.setScalar(active ? 1 : 0);
+    pickupDummy.updateMatrix();
+    pickupDummy.matrix.toArray(arr, i * 16);
+    const o = i * 3;
+    pickupGlowPos[o] = pk.x;
+    pickupGlowPos[o + 1] = active ? pk.curY : -999;
+    pickupGlowPos[o + 2] = pk.z;
+  }
+  pickupCoreMesh.instanceMatrix.needsUpdate = true;
+  pickupGlowPoints.geometry.attributes.position.needsUpdate = true;
+}
+
 function respawnPickups() {
-  for (const pk of pickups) { pk.taken = false; pk.grp.visible = true; }
+  for (const pk of pickups) pk.taken = false;
+  syncPickupInstances(0);
 }
 
 function updatePickups(dt) {
-  for (const pk of pickups) {
+  for (let i = 0; i < pickups.length; i++) {
+    const pk = pickups[i];
     if (pk.taken) continue;
-    pk.grp.position.y = pk.y + Math.sin(elapsed * 2 + pk.seed) * 0.09;
-    pk.core.rotation.y += dt * 2;
     if (mode !== 'playing') continue;
     const dx = player.pos.x - pk.x, dz = player.pos.z - pk.z;
     if (dx * dx + dz * dz < 1.21 && Math.abs((player.pos.y + 1) - pk.y) < 1.5) {
       pk.taken = true;
-      pk.grp.visible = false;
       hp = Math.min(100, hp + 30);
       burst(pk.x, pk.y, pk.z, 12, [0x7dd87d, 0xd8e88a, 0x4da84d], 1.6, 0.6, 2, 1.4);
       sfx.pickup();
       updateHUD(true);
     }
   }
+  syncPickupInstances(dt);
 }
 
 // ---------------------------------------------------------------- zombies
@@ -2993,7 +3095,7 @@ function makeRagNode(v, vx, vy, vz, r, invM) {
   return { x: v.x, y: v.y, z: v.z, vx, vy, vz, r, invM };
 }
 
-function solveZombieLiveSkeleton(z, dt, outSkel) {
+function solveZombieLiveSkeleton(z, dt, outSkel, lod = 0) {
   const rig = z._rig;
   const sc = z.scale || 1.04;
   const bw = z.buildW || 1.0;
@@ -3053,7 +3155,7 @@ function solveZombieLiveSkeleton(z, dt, outSkel) {
     p.armLElbow = 0.95 - atk * 0.55;
     p.armRElbow = 0.95 - atk * 0.55;
     rig.pose = 'poleClimb';
-    return solveHumanoidFK(outSkel, z.x, z.y || 0, z.z, yaw, sc, bw, p);
+    return solveHumanoidLOD(outSkel, lod, z.x, z.y || 0, z.z, yaw, sc, bw, p);
   }
 
   // Dedicated tightrope shuffle pose: arms spread wide wobbling for balance, creeping along rope.
@@ -3088,7 +3190,7 @@ function solveZombieLiveSkeleton(z, dt, outSkel) {
     p.armLElbow = 0.22;
     p.armRElbow = 0.22;
     rig.pose = 'rope';
-    return solveHumanoidFK(outSkel, z.x, z.y || 0, z.z, yaw, sc, bw, p);
+    return solveHumanoidLOD(outSkel, lod, z.x, z.y || 0, z.z, yaw, sc, bw, p);
   }
 
   // Dedicated clumsy shambler gap-lunge pose: heavy forward reach & stumble across a narrow crack.
@@ -3125,7 +3227,7 @@ function solveZombieLiveSkeleton(z, dt, outSkel) {
     p.armLElbow = 0.32 + 0.34 * landPrep;
     p.armRElbow = 0.36 + 0.34 * landPrep;
     rig.pose = 'hop';
-    return solveHumanoidFK(outSkel, z.x, z.y || 0, z.z, yaw, sc, bw, p);
+    return solveHumanoidLOD(outSkel, lod, z.x, z.y || 0, z.z, yaw, sc, bw, p);
   }
 
   // Dedicated living ant-bridge suspended span pose: horizontal catenary body chain
@@ -3167,7 +3269,7 @@ function solveZombieLiveSkeleton(z, dt, outSkel) {
     p.legLKnee = locked ? 0.24 : THREE.MathUtils.lerp(1.1, 0.30, archBlend) + Math.max(0, Math.sin(crawlT)) * 0.35;
     p.legRKnee = locked ? 0.24 : THREE.MathUtils.lerp(1.1, 0.30, archBlend) + Math.max(0, -Math.sin(crawlT)) * 0.35;
     rig.pose = 'bridge';
-    return solveHumanoidFK(outSkel, z.x, z.y || 0, z.z, yaw, sc, bw, p);
+    return solveHumanoidLOD(outSkel, lod, z.x, z.y || 0, z.z, yaw, sc, bw, p);
   }
 
   // Dedicated bridge-crossing scramble pose: heavy hunched crawl over teammates' backs.
@@ -3202,7 +3304,7 @@ function solveZombieLiveSkeleton(z, dt, outSkel) {
     p.armLElbow = 0.68 + Math.max(0, sC) * 0.42;
     p.armRElbow = 0.68 + Math.max(0, -sC) * 0.42;
     rig.pose = 'bridgeCross';
-    return solveHumanoidFK(outSkel, z.x, z.y || 0, z.z, yaw, sc, bw, p);
+    return solveHumanoidLOD(outSkel, lod, z.x, z.y || 0, z.z, yaw, sc, bw, p);
   }
 
   // Pose target weights
@@ -3469,7 +3571,7 @@ function solveZombieLiveSkeleton(z, dt, outSkel) {
   else if (moveSpd > 0.25) rig.pose = 'walk';
   else rig.pose = 'stand';
 
-  return solveHumanoidFK(outSkel, z.x, z.y || 0, z.z, yaw, sc, bw, p);
+  return solveHumanoidLOD(outSkel, lod, z.x, z.y || 0, z.z, yaw, sc, bw, p);
 }
 
 function initZombieRagdoll(z, dirX = 0, dirZ = 0, knock = 3.6) {
@@ -3677,7 +3779,7 @@ function ragdollToSkeleton(rg, out) {
   return out;
 }
 
-function pushZombie3DInstance(z, distSq = 0, dt = 0.016) {
+function pushZombie3DInstance(z, distSq = 0, dt = 0.016, lod = 0) {
   const flashMix = z.flashT > 0 ? Math.min(1, z.flashT / 0.14) : 0;
   let cols = z.colorPalette;
   if (flashMix > 0) {
@@ -3691,12 +3793,12 @@ function pushZombie3DInstance(z, distSq = 0, dt = 0.016) {
   if (z.dead) {
     if (!z._ragdoll) initZombieRagdoll(z, z._lastHitX || 0, z._lastHitZ || 0, z._lastHitKnock || 2.5);
     ragdollToSkeleton(z._ragdoll, _zSkel);
-    zombie3D.pushHumanoid(_zSkel, cols, distSq);
+    zombie3D.pushHumanoid(_zSkel, cols, distSq, lod);
     return;
   }
 
-  solveZombieLiveSkeleton(z, dt, _zSkel);
-  zombie3D.pushHumanoid(_zSkel, cols, distSq);
+  solveZombieLiveSkeleton(z, dt, _zSkel, lod);
+  zombie3D.pushHumanoid(_zSkel, cols, distSq, lod);
 }
 
 function syncZombieBatches(dt = 0.016) {
@@ -3722,7 +3824,8 @@ function syncZombieBatches(dt = 0.016) {
     if (d2 > cullR2) continue;
     _zSphere.center.set(z.x, ry + 0.95, z.z);
     if (!_zFrustum.intersectsSphere(_zSphere)) continue;
-    pushZombie3DInstance(z, d2, dt);
+    const lod = zombie3D.chooseLod(d2);
+    pushZombie3DInstance(z, d2, dt, lod);
     count3D++;
   }
   zombie3D.endFrame();
@@ -3735,7 +3838,9 @@ let flowHeapI = null, flowHeapC = null;
 const flowFieldCache = new Map();
 const FLOW_FIELD_CACHE_MAX = 24;
 const FLOW_COMPUTE_BUDGET_PER_FRAME = 3;
+const FLOW_TIME_BUDGET_MS = 2.4; // hard per-frame ms cap for Dijkstra refreshes
 let flowComputesLeft = FLOW_COMPUTE_BUDGET_PER_FRAME;
+let flowBudgetEnd = 0;
 // Lone aggressive zombies all path toward the player through this shared
 // field (not a pack; just reuse one Dijkstra field for solo movement).
 const soloFlow = {
@@ -4141,8 +4246,11 @@ function createHorde(opts = {}) {
 // Roof surface height for a building profile at world (x,z), or -Infinity
 // outside its roof footprint (including the eave overhang).
 function roofSurfaceYAt(pr, x, z) {
+  roofBasis(pr);
   const hw = (pr.roofW ?? pr.w) / 2, hd = (pr.roofD ?? pr.d) / 2;
-  const { lx, lz } = roofLocalPoint(pr, x, z);
+  const dx = x - pr.x, dz = z - pr.z;
+  const lx = dx * pr._roofC - dz * pr._roofS;
+  const lz = dx * pr._roofS + dz * pr._roofC;
   if (Math.abs(lx) > hw + 1e-4 || Math.abs(lz) > hd + 1e-4) return -Infinity;
   return pr.wallH + pr.roofH * Math.max(0, 1 - Math.abs(lz) / hd);
 }
@@ -4481,6 +4589,7 @@ function buildOpenAirSpireSlots(cx, cz, baseY, targetY) {
   return { layers, slotPositions, rowTotals };
 }
 
+let ladderScanStamp = 0, bridgeScanStamp = 0;
 function updateHordeLadders(dt) {
   for (const h of hordes) {
     if (!h.ladders) h.ladders = h.ladder ? [h.ladder] : [];
@@ -4499,7 +4608,8 @@ function updateHordeLadders(dt) {
     h.ladderAssignT = Math.max(0, (h.ladderAssignT || 0) - dt);
 
     // 1) Update all existing pyramids belonging to this horde.
-    const validSet = new Set(h.ladders);
+    const validStamp = ++ladderScanStamp;
+    for (let li = 0; li < h.ladders.length; li++) h.ladders[li]._scanStamp = validStamp;
     // Clean any zombie holding a stale ladder reference not in h.ladders.
     let sharedRoofCount = 0;
     const primaryPr = h.ladders.length ? h.ladders[0].profile : null;
@@ -4508,7 +4618,7 @@ function updateHordeLadders(dt) {
     for (const pk of h.packs) {
       for (const z of pk.zombies) {
         if (!z || z.dead) continue;
-        if (z.ladderRole && !validSet.has(z.ladderH)) {
+        if (z.ladderRole && (!z.ladderH || z.ladderH._scanStamp !== validStamp)) {
           releaseLadderRole(z, false, false);
         }
         if (primaryPr && !z.ladderRole && z.y > primaryCutoff) {
@@ -4629,7 +4739,9 @@ function updateHordeLadders(dt) {
           }
         }
         // Count locked slots per tier for strict bottom-up tier gating.
-        const rowLocked = new Int32Array(ly.layers);
+        let rowLocked = ly._rowLocked;
+        if (!rowLocked || rowLocked.length < ly.layers) rowLocked = ly._rowLocked = new Int32Array(LADDER_PYRAMID_MAX_LAYERS);
+        else rowLocked.fill(0, 0, ly.layers);
         let totalLocked = 0;
         let totalClaimed = 0;
         for (let i = 0; i < ly.baseSlots.length; i++) {
@@ -5190,10 +5302,11 @@ function updateHordeBridges(dt) {
     const tz = h.sawPlayer ? player.pos.z : h.lastSeenZ;
     const ty = h.sawPlayer ? player.pos.y : h.lastSeenY;
     const targetPr = ty > 1.8 ? findRoofProfileAt(tx, tz, ty) : null;
-    const validSet = new Set(h.bridges);
+    const validStamp = ++bridgeScanStamp;
+    for (let bi = 0; bi < h.bridges.length; bi++) h.bridges[bi]._scanStamp = validStamp;
     for (const pk of h.packs) {
       for (const z of pk.zombies) {
-        if (z && !z.dead && z.bridgeRole && !validSet.has(z.bridgeH)) {
+        if (z && !z.dead && z.bridgeRole && (!z.bridgeH || z.bridgeH._scanStamp !== validStamp)) {
           releaseBridgeRole(z, true);
         }
       }
@@ -5270,7 +5383,9 @@ function updateHordeBridges(dt) {
           }
         }
 
-        const colLocked = new Int32Array(br.cols);
+        let colLocked = br._colLocked;
+        if (!colLocked || colLocked.length !== br.cols) colLocked = br._colLocked = new Int32Array(br.cols);
+        else colLocked.fill(0);
         let totalLocked = 0;
         for (let i = 0; i < br.spanSlots.length; i++) {
           const s = br.spanSlots[i];
@@ -5796,6 +5911,7 @@ function computeFlowField(sw, tx, tz, targetY = 0) {
     return true;
   }
   if (flowComputesLeft <= 0) return false;
+  if (flowBudgetEnd > 0 && performance.now() >= flowBudgetEnd) return false;
   flowComputesLeft--;
   if (flowFieldCache.size >= FLOW_FIELD_CACHE_MAX) {
     flowFieldCache.delete(flowFieldCache.keys().next().value);
@@ -5982,49 +6098,32 @@ function flowDistBilinearWin(dist, lfx, lfz, wcols, wrows, wx0, wz0, cols, block
   return wsum > 0.05 ? sum / wsum : Infinity;
 }
 
+const _flowDirScratch = { x: 0, z: 0 };
 function sampleFlowDir(sw, x, z, y = 0) {
   if (!sw || !sw.flowField || !flowGrid) return null;
   const g = flowGrid;
   const f = sw.flowField;
   const { cell, minX, minZ, cols, blocked, n0 } = g;
-  const { wx0, wz0, wcols, wrows, wn0, dist, dirX: arrX, dirZ: arrZ } = f;
+  const { wx0, wz0, wcols, wrows, wn0, dirX: arrX, dirZ: arrZ } = f;
   const layer = y < -0.9 ? 1 : 0;
   const baseW = layer * wn0;
   const baseG = layer * n0;
   const lfx = (x - minX) / cell - 0.5 - wx0;
   const lfz = (z - minZ) / cell - 0.5 - wz0;
+  const out = _flowDirScratch;
 
-  // Outside the local Dijkstra window on huge maps: steer smoothly toward the goal
-  // until the pack enters the 140 m exact obstacle-avoidance window.
+  // Outside the local Dijkstra window on huge maps: steer smoothly toward the goal.
   if (lfx < 0 || lfz < 0 || lfx > wcols - 1 || lfz > wrows - 1) {
     if (Number.isFinite(sw.flowTargetX) && Number.isFinite(sw.flowTargetZ)) {
       const dx = sw.flowTargetX - x, dz = sw.flowTargetZ - z;
       const l = Math.hypot(dx, dz);
-      if (l > 0.5) return { x: dx / l, z: dz / l };
+      if (l > 0.5) { out.x = dx / l; out.z = dz / l; return out; }
     }
     return null;
   }
 
-  // Smooth steering: sample the gradient of the Dijkstra distance field.
-  const dC = flowDistBilinearWin(dist, lfx, lfz, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
-  if (Number.isFinite(dC)) {
-    const e = 0.45;
-    const dL = flowDistBilinearWin(dist, lfx - e, lfz, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
-    const dR = flowDistBilinearWin(dist, lfx + e, lfz, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
-    const dD = flowDistBilinearWin(dist, lfx, lfz - e, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
-    const dU = flowDistBilinearWin(dist, lfx, lfz + e, wcols, wrows, wx0, wz0, cols, blocked, baseW, baseG);
-    let gx = 0, gz = 0;
-    if (Number.isFinite(dL) && Number.isFinite(dR)) gx = dL - dR;
-    else if (Number.isFinite(dR)) gx = dC - dR;
-    else if (Number.isFinite(dL)) gx = dL - dC;
-    if (Number.isFinite(dD) && Number.isFinite(dU)) gz = dD - dU;
-    else if (Number.isFinite(dU)) gz = dC - dU;
-    else if (Number.isFinite(dD)) gz = dD - dC;
-    const gl = Math.hypot(gx, gz);
-    if (gl > 0.015) return { x: gx / gl, z: gz / gl };
-  }
-
-  // Fallback: bilinear 8-way direction near the goal/edge.
+  // Bilinear blend of the precomputed direction grid (4 cell reads instead of
+  // five distance-bilinear gradient samples).
   const ix0 = Math.floor(lfx), iz0 = Math.floor(lfz);
   const tx = lfx - ix0, tz = lfz - iz0;
   let vx = 0, vz = 0, wsum = 0;
@@ -6043,18 +6142,20 @@ function sampleFlowDir(sw, x, z, y = 0) {
   }
   if (wsum > 0.05) {
     const l = Math.hypot(vx, vz);
-    if (l > 0.05) return { x: vx / l, z: vz / l };
+    if (l > 0.05) { out.x = vx / l; out.z = vz / l; return out; }
   }
   const lix = Math.floor((x - minX) / cell) - wx0, liz = Math.floor((z - minZ) / cell) - wz0;
   if (lix < 0 || liz < 0 || lix >= wcols || liz >= wrows) return null;
   const wi = baseW + liz * wcols + lix;
-  if (!blocked[baseG + (wz0 + liz) * cols + (wx0 + lix)] && (arrX[wi] || arrZ[wi])) return { x: arrX[wi], z: arrZ[wi] };
+  if (!blocked[baseG + (wz0 + liz) * cols + (wx0 + lix)] && (arrX[wi] || arrZ[wi])) {
+    out.x = arrX[wi]; out.z = arrZ[wi]; return out;
+  }
   for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
     const jx = lix + dx, jz = liz + dz;
     if (jx < 0 || jz < 0 || jx >= wcols || jz >= wrows) continue;
     if (blocked[baseG + (wz0 + jz) * cols + (wx0 + jx)]) continue;
     const j = baseW + jz * wcols + jx;
-    if (arrX[j] || arrZ[j]) return { x: arrX[j], z: arrZ[j] };
+    if (arrX[j] || arrZ[j]) { out.x = arrX[j]; out.z = arrZ[j]; return out; }
   }
   return null;
 }
@@ -6087,6 +6188,7 @@ function updatePackCentroid(pk) {
     spd += Math.hypot(z.vx || 0, z.vz || 0);
     n++;
   }
+  pk._frameAlive = n;
   if (!n) return 0;
   pk.cx = sx / n; pk.cy = sy / n; pk.cz = sz / n;
   pk.vx = vx / n; pk.vz = vz / n; pk.avgSpeed = spd / n;
@@ -6122,8 +6224,9 @@ function updateHordeCentroid(h) {
 // Idle packs and loners naturally turn toward and merge into large excited
 // movement, so a single chasing pack snowballs nearby packs into a horde.
 const commotionSources = [];
+let commotionCount = 0;
 function rebuildCommotionSources() {
-  commotionSources.length = 0;
+  commotionCount = 0;
   for (const h of hordes) {
     if (h.dissipating) continue;
     const alive = hordeAliveCount(h);
@@ -6142,13 +6245,13 @@ function rebuildCommotionSources() {
     const dirX = vl > 0.35 ? h.vx / vl : (h.sweepDirX || 0);
     const dirZ = vl > 0.35 ? h.vz / vl : (h.sweepDirZ || 0);
     h.commotion = strength;
-    commotionSources.push({
-      kind: 'horde', source: h, hunting,
-      x: h.cx, y: h.cy, z: h.cz, dirX, dirZ,
-      strength, radius, alive,
-      lastSeenX: h.lastSeenX, lastSeenY: h.lastSeenY, lastSeenZ: h.lastSeenZ,
-      lastVelX: h.lastVelX || 0, lastVelZ: h.lastVelZ || 0,
-    });
+    const src = commotionSources[commotionCount] || (commotionSources[commotionCount] = {});
+    commotionCount++;
+    src.kind = 'horde'; src.source = h; src.hunting = hunting;
+    src.x = h.cx; src.y = h.cy; src.z = h.cz; src.dirX = dirX; src.dirZ = dirZ;
+    src.strength = strength; src.radius = radius; src.alive = alive;
+    src.lastSeenX = h.lastSeenX; src.lastSeenY = h.lastSeenY; src.lastSeenZ = h.lastSeenZ;
+    src.lastVelX = h.lastVelX || 0; src.lastVelZ = h.lastVelZ || 0;
   }
   for (const pk of packs) {
     if (pk.horde) continue;
@@ -6170,20 +6273,22 @@ function rebuildCommotionSources() {
       if (ll > 0.2) { dirX = lx / ll; dirZ = lz / ll; }
     }
     pk.commotion = strength;
-    commotionSources.push({
-      kind: 'pack', source: pk, hunting: aggro,
-      x: pk.cx, y: pk.cy, z: pk.cz, dirX, dirZ,
-      strength, radius, alive,
-      lastSeenX: pk.lastSeenX, lastSeenY: pk.lastSeenY, lastSeenZ: pk.lastSeenZ,
-      lastVelX: pk.lastVelX || 0, lastVelZ: pk.lastVelZ || 0,
-    });
+    const src = commotionSources[commotionCount] || (commotionSources[commotionCount] = {});
+    commotionCount++;
+    src.kind = 'pack'; src.source = pk; src.hunting = aggro;
+    src.x = pk.cx; src.y = pk.cy; src.z = pk.cz; src.dirX = dirX; src.dirZ = dirZ;
+    src.strength = strength; src.radius = radius; src.alive = alive;
+    src.lastSeenX = pk.lastSeenX; src.lastSeenY = pk.lastSeenY; src.lastSeenZ = pk.lastSeenZ;
+    src.lastVelX = pk.lastVelX || 0; src.lastVelZ = pk.lastVelZ || 0;
   }
 }
 
+const _commotionHit = { src: null, dist: 0, pull: 0 };
 function findStrongestCommotion(x, y, z, ignoreSource = null, allowSweepingHorde = true) {
   let best = null, bestScore = 0, bestDist = Infinity;
   const under = y < -0.9;
-  for (const src of commotionSources) {
+  for (let ci = 0; ci < commotionCount; ci++) {
+    const src = commotionSources[ci];
     if (src.source === ignoreSource) continue;
     if (!allowSweepingHorde && src.kind === 'horde' && !src.hunting) continue;
     if ((src.y < -0.9) !== under) continue;
@@ -6194,7 +6299,8 @@ function findStrongestCommotion(x, y, z, ignoreSource = null, allowSweepingHorde
     if (score > bestScore) { bestScore = score; best = src; bestDist = d; }
   }
   if (!best) return null;
-  return { src: best, dist: bestDist, pull: Math.min(1, bestScore * 0.7) };
+  _commotionHit.src = best; _commotionHit.dist = bestDist; _commotionHit.pull = Math.min(1, bestScore * 0.7);
+  return _commotionHit;
 }
 
 function assignPackSlots(pk) {
@@ -6394,6 +6500,7 @@ function getHordeLaneGoal(h, laneIdx) {
   return { x: pt.x, y: wp.y || 0, z: pt.z };
 }
 
+const _steerScratch = { x: 0, z: 0, ptx: 0, ptz: 0 };
 function steerTowardGoal(z, carrier, goalX, goalZ, isPackMember = false) {
   let dx = 0, dz = 0;
   const flow = carrier ? sampleFlowDir(carrier, z.x, z.z, z.y || 0) : null;
@@ -6424,7 +6531,8 @@ function steerTowardGoal(z, carrier, goalX, goalZ, isPackMember = false) {
     const ll = Math.hypot(lx, lz);
     if (ll > 0.001) { dx = lx / ll; dz = lz / ll; }
   }
-  return { x: dx, z: dz, ptx, ptz };
+  _steerScratch.x = dx; _steerScratch.z = dz; _steerScratch.ptx = ptx; _steerScratch.ptz = ptz;
+  return _steerScratch;
 }
 
 // Directional, short-sighted zombie vision: zombies look forward in a cone
@@ -6472,8 +6580,14 @@ function zombieCanSeePlayer(z, visRange, isAlert = false) {
   return { saw: false, dist };
 }
 
-function updateSightDebug() {
+let sightDebugT = 0;
+function updateSightDebug(dt = 0.016) {
   if (!debugSight && !debugInfoOn) return;
+  if (!debugSight) {
+    sightDebugT -= dt;
+    if (sightDebugT > 0) return;
+    sightDebugT = 0.25;
+  }
   if (TEST_MODE && !testBaitActive) {
     sightStats.watching = 0; sightStats.broken = 0; sightStats.chasing = 0;
     if (debugSight) {
@@ -6623,11 +6737,11 @@ function updateFlowCarrier(carrier, tx, tz, targetY, dt) {
     carrier.aimZ += (tz - carrier.aimZ) * ak;
   }
   carrier.flowTimer -= dt;
-  const moved = !carrier.flowReady || Math.hypot(carrier.aimX - carrier.flowTargetX, carrier.aimZ - carrier.flowTargetZ) > 0.85;
+  const moved = !carrier.flowReady || Math.hypot(carrier.aimX - carrier.flowTargetX, carrier.aimZ - carrier.flowTargetZ) > 1.15;
   if (!carrier.flowReady || (carrier.flowTimer <= 0 && moved)) {
     if (computeFlowField(carrier, carrier.aimX, carrier.aimZ, targetY)) {
       carrier.flowTargetX = carrier.aimX; carrier.flowTargetZ = carrier.aimZ;
-      carrier.flowTimer = 0.40; carrier.flowReady = true;
+      carrier.flowTimer = 0.65; carrier.flowReady = true;
     }
   }
 }
@@ -6796,7 +6910,8 @@ function updatePacksAndHordes(dt) {
   // 2) Update Independent Packs (not part of a horde)
   for (const pk of packs) {
     if (pk.horde) continue;
-    const alive = updatePackCentroid(pk);
+    const alive = pk._frameAlive ?? updatePackCentroid(pk);
+    pk._frameAlive = undefined;
     if (!alive) continue;
     pk.stateT += dt;
     pk.alertT = Math.max(0, pk.alertT - dt);
@@ -8160,6 +8275,7 @@ function initDirectorPopulation() {
   updateHUD(true);
 }
 
+let dirScanT = 0, dirAlive = 0, dirLoners = 0, dirCloseAggro = 0, dirHuntingHordes = 0;
 function updateDirector(dt) {
   if (TEST_MODE) return;
   const cfg = getDirectorConfig();
@@ -8168,16 +8284,26 @@ function updateDirector(dt) {
   director.herbRespawnT -= dt;
 
   // Measure live combat pressure & decay intensity when safe/quiet.
-  let alive = 0, loners = 0, closeAggro = 0, huntingHordes = 0;
-  for (const z of zombies) {
-    if (z.dead) continue;
-    alive++;
-    if (!z.pack) loners++;
-    if (z.state === 'aggressive' && Math.hypot(z.x - player.pos.x, z.z - player.pos.z) < 18) closeAggro++;
+  dirScanT -= dt;
+  if (dirScanT <= 0) {
+    dirScanT = 0.2;
+    let alive = 0, loners = 0, closeAggro = 0, huntingHordes = 0;
+    const px = player.pos.x, pz = player.pos.z;
+    for (const z of zombies) {
+      if (z.dead) continue;
+      alive++;
+      if (!z.pack) loners++;
+      if (z.state === 'aggressive') {
+        const dx = z.x - px, dz = z.z - pz;
+        if (dx * dx + dz * dz < 324) closeAggro++;
+      }
+    }
+    for (const h of hordes) {
+      if (h.mode === 'hunting' || h.mode === 'searching') huntingHordes++;
+    }
+    dirAlive = alive; dirLoners = loners; dirCloseAggro = closeAggro; dirHuntingHordes = huntingHordes;
   }
-  for (const h of hordes) {
-    if (h.mode === 'hunting' || h.mode === 'searching') huntingHordes++;
-  }
+  const alive = dirAlive, loners = dirLoners, closeAggro = dirCloseAggro, huntingHordes = dirHuntingHordes;
   const pressure = Math.min(1, closeAggro * 0.045 + huntingHordes * 0.35 + soundLevel * 0.12);
   if (pressure > director.intensity) {
     director.intensity = Math.min(1, director.intensity + (pressure - director.intensity) * Math.min(1, dt * 0.45));
@@ -9910,12 +10036,11 @@ function updateHUD(force = false) {
 }
 
 let minimapT = 0;
-function drawMinimap(dt = 0.1) {
-  if (!minimapOn) return;
-  minimapT -= dt;
-  if (minimapT > 0) return;
-  minimapT = 0.083;
-  const w = minimapCanvas.width, h = minimapCanvas.height;
+let minimapBg = null;
+function buildMinimapBackground(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d');
   const b = world.bounds;
   const bw = b.maxX - b.minX, bd = b.maxZ - b.minZ;
   const pad = 6;
@@ -9923,38 +10048,55 @@ function drawMinimap(dt = 0.1) {
   const ox = (w - bw * s) / 2, oz = (h - bd * s) / 2;
   const mx = (x) => ox + (x - b.minX) * s;
   const mz = (z) => oz + (z - b.minZ) * s;
-  mctx.clearRect(0, 0, w, h);
-  mctx.fillStyle = 'rgba(18,14,10,0.82)';
-  mctx.fillRect(0, 0, w, h);
-  mctx.fillStyle = '#241d18';
-  mctx.fillRect(mx(b.minX), mz(b.minZ), bw * s, bd * s);
+  g.fillStyle = 'rgba(18,14,10,0.82)';
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = '#241d18';
+  g.fillRect(mx(b.minX), mz(b.minZ), bw * s, bd * s);
   if (world.water && world.rawTerrainHeightAt) {
-    mctx.fillStyle = '#1f4455';
+    g.fillStyle = '#1f4455';
     const step = Math.max(2, Math.ceil(Math.max(bw, bd) / 68));
     for (let wz = b.minZ; wz < b.maxZ; wz += step) {
       for (let wx = b.minX; wx < b.maxX; wx += step) {
         if (world.rawTerrainHeightAt(wx + step * 0.5, wz + step * 0.5) < world.water.y) {
-          mctx.fillRect(mx(wx), mz(wz), Math.ceil(step * s) + 0.5, Math.ceil(step * s) + 0.5);
+          g.fillRect(mx(wx), mz(wz), Math.ceil(step * s) + 0.5, Math.ceil(step * s) + 0.5);
         }
       }
     }
   }
   for (const r of world.minimapRects) {
-    mctx.fillStyle = r.color;
+    g.fillStyle = r.color;
     const rw = Math.max(2, r.w * s);
     const rd = Math.max(2, r.d * s);
     if (r.ry) {
-      mctx.save();
-      mctx.translate(mx(r.x), mz(r.z));
-      mctx.rotate(-r.ry);
-      mctx.fillRect(-rw / 2, -rd / 2, rw, rd);
-      mctx.restore();
+      g.save();
+      g.translate(mx(r.x), mz(r.z));
+      g.rotate(-r.ry);
+      g.fillRect(-rw / 2, -rd / 2, rw, rd);
+      g.restore();
     } else {
-      mctx.fillRect(mx(r.x) - rw / 2, mz(r.z) - rd / 2, rw, rd);
+      g.fillRect(mx(r.x) - rw / 2, mz(r.z) - rd / 2, rw, rd);
     }
   }
-  mctx.fillStyle = '#ffb054';
-  for (const t of world.torches) { mctx.beginPath(); mctx.arc(mx(t.x), mz(t.z), 1.4, 0, 7); mctx.fill(); }
+  g.fillStyle = '#ffb054';
+  for (const t of world.torches) { g.beginPath(); g.arc(mx(t.x), mz(t.z), 1.4, 0, 7); g.fill(); }
+  return c;
+}
+function drawMinimap(dt = 0.1) {
+  if (!minimapOn) return;
+  minimapT -= dt;
+  if (minimapT > 0) return;
+  minimapT = 0.083;
+  const w = minimapCanvas.width, h = minimapCanvas.height;
+  if (!minimapBg) minimapBg = buildMinimapBackground(w, h);
+  mctx.clearRect(0, 0, w, h);
+  mctx.drawImage(minimapBg, 0, 0);
+  const b = world.bounds;
+  const bw = b.maxX - b.minX, bd = b.maxZ - b.minZ;
+  const pad = 6;
+  const s = Math.min((w - pad * 2) / bw, (h - pad * 2) / bd);
+  const ox = (w - bw * s) / 2, oz = (h - bd * s) / 2;
+  const mx = (x) => ox + (x - b.minX) * s;
+  const mz = (z) => oz + (z - b.minZ) * s;
   // Faint horde rings so sweeping/hunting virus swells read clearly on the minimap.
   for (const hr of hordes) {
     if (hordeAliveCount(hr) === 0) continue;
@@ -10523,10 +10665,13 @@ function updateAllZombies(dt) {
     if (!z.ladderRole && !z.bridgeRole && !z.hop && !z.ropeCrawl && !z.poleClimb && z.painT <= 0 && z.attackTimer <= 0 && z.flashT <= 0) {
       const cdx = z.x - camX, cdz = z.z - camZ;
       const cd2 = cdx * cdx + cdz * cdz;
-      const pd2 = TEST_MODE ? 1e9 : ((z.x - px) * (z.x - px) + (z.z - pz) * (z.z - pz));
+      const pdx = z.x - px, pdz = z.z - pz;
+      const pd2 = pdx * pdx + pdz * pdz;
       if (cd2 > nearCamD2 && pd2 > nearPlayerD2) {
-        const st = z.pack ? z.pack.state : z.state;
-        if (cd2 > midCamD2 && st === 'idle') stride = 3;
+        // Far from both camera and player: run at 20 Hz (idle) or 30 Hz.
+        // TEST_MODE now uses the same slicing as gameplay so 1,000-zombie
+        // observation runs don't force every brain through 60 Hz.
+        if (cd2 > midCamD2 && pd2 > nearPlayerD2) stride = 3;
         else stride = 2;
       }
     }
@@ -10550,6 +10695,7 @@ function animate() {
   elapsed += dt;
 
   flowComputesLeft = FLOW_COMPUTE_BUDGET_PER_FRAME;
+  flowBudgetEnd = performance.now() + FLOW_TIME_BUDGET_MS;
   hudPollT = Math.max(0, hudPollT - dt);
 
   if (TEST_MODE) {
@@ -10628,11 +10774,13 @@ function animate() {
 
   updateTorches(dt);
   updateFlagsVisual(dt);
-  updatePoles(dt);
+  // Pole crowd simulation needs the per-frame zombie separation grid; only
+  // active gameplay/test frames need it (menu/pause/death freeze poles).
+  if (TEST_MODE || mode === 'playing') updatePoles(dt);
   updatePlayerRig(dt);
   updateParticles(dt);
   syncZombieBatches(dt);
-  updateSightDebug();
+  updateSightDebug(dt);
 
   // Sky dome follows the camera; key light + shadow frustum follow the player
   // on demand (re-baked only when anchor moves >= 1.5 m, avoiding 45+ static
@@ -10667,6 +10815,7 @@ function animate() {
   renderer.render(scene, camera);
   updateAdaptiveDpr(rawDt);
   updateDebugInfo(rawDt);
+  flowBudgetEnd = 0;
 }
 animate();
 

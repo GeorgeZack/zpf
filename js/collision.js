@@ -24,16 +24,21 @@ export function colliderWorldToLocalDir(c, x, z) {
 }
 
 export function pointInCollider(c, x, z, pad = 0) {
-  const { lx, lz } = colliderLocalPoint(c, x, z);
+  const dx = x - c.cx, dz = z - c.cz;
+  const cos = c.cos ?? 1, sin = c.sin ?? 0;
+  const lx = dx * cos - dz * sin, lz = dx * sin + dz * cos;
   return Math.abs(lx) <= c.hw + pad && Math.abs(lz) <= c.hd + pad;
 }
 
 // Circle (px,pz,radius) versus OBB collider. Returns null or a world-space
 // push-out vector { nx, nz, pen } that moves the circle out of the box.
 export function colliderCirclePush(c, px, pz, radius) {
-  const { lx, lz } = colliderLocalPoint(c, px, pz);
-  const clx = Math.max(-c.hw, Math.min(c.hw, lx));
-  const clz = Math.max(-c.hd, Math.min(c.hd, lz));
+  const dx = px - c.cx, dz = pz - c.cz;
+  const cos = c.cos ?? 1, sin = c.sin ?? 0;
+  const lx = dx * cos - dz * sin, lz = dx * sin + dz * cos;
+  let clx = lx, clz = lz;
+  if (clx < -c.hw) clx = -c.hw; else if (clx > c.hw) clx = c.hw;
+  if (clz < -c.hd) clz = -c.hd; else if (clz > c.hd) clz = c.hd;
   let dlx = lx - clx, dlz = lz - clz;
   const d2 = dlx * dlx + dlz * dlz;
   if (d2 >= radius * radius) return null;
@@ -52,38 +57,48 @@ export function colliderCirclePush(c, px, pz, radius) {
       nlx = 0; nlz = lz >= 0 ? 1 : -1; pen = pzFace + radius;
     }
   }
-  const w = colliderLocalToWorldDir(c, nlx, nlz);
-  return { nx: w.x, nz: w.z, pen };
+  return { nx: nlx * cos + nlz * sin, nz: -nlx * sin + nlz * cos, pen };
 }
 
 // 2D segment (world space) vs OBB; returns { tmin, tmax } in [0,1] or null.
-export function segmentColliderRange(x1, z1, x2, z2, c) {
-  const a = colliderLocalPoint(c, x1, z1);
-  const b = colliderLocalPoint(c, x2, z2);
-  const dx = b.lx - a.lx, dz = b.lz - a.lz;
+// Optional `out` avoids per-call allocation in LOS scans.
+export function segmentColliderRange(x1, z1, x2, z2, c, out = null) {
+  const cos = c.cos ?? 1, sin = c.sin ?? 0;
+  const adx = x1 - c.cx, adz = z1 - c.cz;
+  const alx = adx * cos - adz * sin, alz = adx * sin + adz * cos;
+  const bdx = x2 - c.cx, bdz = z2 - c.cz;
+  const blx = bdx * cos - bdz * sin, blz = bdx * sin + bdz * cos;
+  const dx = blx - alx, dz = blz - alz;
   let tmin = 0, tmax = 1;
   if (Math.abs(dx) < 1e-9) {
-    if (a.lx < -c.hw || a.lx > c.hw) return null;
+    if (alx < -c.hw || alx > c.hw) return null;
   } else {
-    let t1 = (-c.hw - a.lx) / dx, t2 = (c.hw - a.lx) / dx;
+    const inv = 1 / dx;
+    let t1 = (-c.hw - alx) * inv, t2 = (c.hw - alx) * inv;
     if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-    tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
     if (tmin > tmax) return null;
   }
   if (Math.abs(dz) < 1e-9) {
-    if (a.lz < -c.hd || a.lz > c.hd) return null;
+    if (alz < -c.hd || alz > c.hd) return null;
   } else {
-    let t1 = (-c.hd - a.lz) / dz, t2 = (c.hd - a.lz) / dz;
+    const inv = 1 / dz;
+    let t1 = (-c.hd - alz) * inv, t2 = (c.hd - alz) * inv;
     if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-    tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
     if (tmin > tmax) return null;
   }
-  return { tmin, tmax };
+  const res = out || { tmin: 0, tmax: 0 };
+  res.tmin = tmin; res.tmax = tmax;
+  return res;
 }
 
+const _segRangeScratch = { tmin: 0, tmax: 0 };
 // 2D segment (world space) vs OBB; returns entry t in [0,1] or null.
 export function segmentColliderT(x1, z1, x2, z2, c) {
-  const r = segmentColliderRange(x1, z1, x2, z2, c);
+  const r = segmentColliderRange(x1, z1, x2, z2, c, _segRangeScratch);
   return r ? r.tmin : null;
 }
 
