@@ -1137,13 +1137,30 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 // ---------------------------------------------------------------- keyboard
+function isTypingTarget(el) {
+  if (!el || !el.tagName) return false;
+  const tag = el.tagName;
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const t = (el.type || 'text').toLowerCase();
+    return !['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'color', 'file'].includes(t);
+  }
+  return false;
+}
+function wasdKeyFromEvent(e) {
+  if (e.code === 'KeyW') return 'w';
+  if (e.code === 'KeyA') return 'a';
+  if (e.code === 'KeyS') return 's';
+  if (e.code === 'KeyD') return 'd';
+  const k = (e.key || '').toLowerCase();
+  return ['w', 'a', 's', 'd'].includes(k) ? k : null;
+}
 window.addEventListener('keydown', (e) => {
-  const tag = (e.target && e.target.tagName) || '';
-  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const typing = isTypingTarget(e.target);
   if (e.code === 'Space' && !typing) { spaceHeld = true; e.preventDefault(); return; }
   if (e.key === 'Escape') {
     if (!$('helpModal').classList.contains('hidden')) { $('helpModal').classList.add('hidden'); return; }
-    if (typing) { e.target.blur(); return; }
+    if (typing || (e.target && e.target.tagName === 'SELECT')) { e.target.blur(); return; }
     if (gradeState) { gradeState = null; renderDirty = true; }
     return;
   }
@@ -1171,10 +1188,17 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'f' || e.key === 'F') { fitView(); return; }
   if (e.key === 'g' || e.key === 'G') { showGrid = !showGrid; $('chkGrid').checked = showGrid; renderDirty = true; return; }
   if (e.key === 'c' || e.key === 'C') { showContours = !showContours; $('chkContours').checked = showContours; renderDirty = true; return; }
-  if (!mod && ['w', 'a', 's', 'd'].includes(e.key.toLowerCase())) { moveKeys.add(e.key.toLowerCase()); e.preventDefault(); }
+  const wasd = !mod ? wasdKeyFromEvent(e) : null;
+  if (wasd) {
+    if (e.target && e.target.tagName === 'SELECT') e.target.blur();
+    moveKeys.add(wasd);
+    e.preventDefault();
+  }
 });
 window.addEventListener('keyup', (e) => {
   if (e.code === 'Space') spaceHeld = false;
+  const wasd = wasdKeyFromEvent(e);
+  if (wasd) moveKeys.delete(wasd);
   moveKeys.delete((e.key || '').toLowerCase());
 });
 window.addEventListener('blur', () => { spaceHeld = false; moveKeys.clear(); });

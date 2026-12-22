@@ -89,6 +89,10 @@ export async function createZombie3DSystem(scene, opts = {}) {
   const lodDists = opts.lodDists || (mobile ? [18, 42] : [25, 58]);
   let lodDistSq0 = lodDists[0] * lodDists[0];
   let lodDistSq1 = lodDists[1] * lodDists[1];
+  // Per-frame LOD budgets keep dense close-up hordes (e.g. 500+ zombies in one alley)
+  // well within laptop triangle budgets while keeping the closest zombies full 11-part.
+  const maxLod0Zombies = opts.maxLod0 || (mobile ? 60 : 120);
+  const maxLod1Zombies = opts.maxLod1 || (mobile ? 160 : 260);
 
   const material = new THREE.MeshLambertMaterial({ color: 0xffffff });
   const geometries = LOD_SPECS.map((sp) => new THREE.SphereGeometry(1, sp.w, sp.h));
@@ -157,7 +161,9 @@ export async function createZombie3DSystem(scene, opts = {}) {
 
   // Pushes an articulated humanoid skeleton into the appropriate LOD InstancedMesh.
   function pushHumanoid(skel, colors, distSq = 0) {
-    const li = distSq < lodDistSq0 ? 0 : (distSq < lodDistSq1 ? 1 : 2);
+    let li = distSq < lodDistSq0 ? 0 : (distSq < lodDistSq1 ? 1 : 2);
+    if (li === 0 && lodCounts[0] >= maxLod0Zombies) li = 1;
+    if (li === 1 && lodCounts[1] >= maxLod1Zombies) li = 2;
     const need = LOD_SPECS[li].parts;
     const idx = lodPartCounts[li];
     if (idx + need > lodPartCaps[li]) return;

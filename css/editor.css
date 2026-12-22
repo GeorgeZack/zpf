@@ -351,3 +351,96 @@ select option { background: #20252e; color: var(--text); }
 .layer-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; }
 .layer-grid .toggle { font-size: 11px; }
 .floating-panel { top: 96px; }
+
+#playWorldBtn.has-neighbors {
+  border-color: rgba(82, 255, 154, 0.55);
+  color: #b7ffda;
+  background: linear-gradient(180deg, rgba(35, 76, 62, 0.85), rgba(24, 52, 44, 0.85));
+}
+#playWorldBtn.has-neighbors:hover {
+  border-color: rgba(110, 255, 178, 0.85);
+  background: linear-gradient(180deg, rgba(44, 96, 78, 0.92), rgba(30, 66, 55, 0.92));
+}
+.neighbor-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(99, 210, 255, 0.16);
+}
+.neighbor-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.neighbor-id {
+  color: #d6ecff;
+  font-weight: 600;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.neighbor-meta {
+  color: var(--muted);
+  font-size: 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.neighbor-row button { height: 22px; padding: 0 7px; font-size: 10px; flex-shrink: 0; }
+.neighbor-add-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 8px;
+}
+.neighbor-add-grid .wide { grid-column: 1 / -1; }
+
+.draw-style-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.draw-style-row.hidden { display: none; }
+.draw-style-row select { flex: 1; }
+.path-node-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+.path-node-row {
+  display: grid;
+  grid-template-columns: 20px 1fr 1fr 78px 22px;
+  gap: 3px;
+  align-items: center;
+  font-size: 10.5px;
+}
+.path-node-idx {
+  color: #8fd3ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-align: center;
+}
+.path-node-row input,
+.path-node-row select {
+  width: 100%;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
+  font-size: 10.5px;
+}
+.path-node-row button {
+  height: 22px;
+  padding: 0;
+  font-size: 10px;
+}

@@ -182,6 +182,9 @@ export function batchStaticWorld(world, scene, opts = {}) {
   for (const f of world.flags || []) {
     if (f.clothPivot) dynamicRoots.add(f.clothPivot);
   }
+  for (const p of world.poles || []) {
+    if (p.group) dynamicRoots.add(p.group);
+  }
   const isDynamic = (obj) => {
     for (let o = obj; o; o = o.parent) if (dynamicRoots.has(o)) return true;
     return false;

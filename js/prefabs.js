@@ -21,6 +21,110 @@
 import * as THREE from 'three';
 import { woodTexture, makeCanvas } from './textures.js';
 
+// Wall path styles & smart node types (shared between prefabs.js runtime builder
+// and editor UI). Every style shares the exact same polyline node model
+// `points: [[x, z, nodeType?], ...]` so authors can draw a footprint once,
+// swap architectural patterns at will, and customize corners/ends/towers.
+export const WALL_PATH_STYLES = {
+  stone:      { label: 'Stone wall',        h: 2.3, thick: 0.7,  color: '#6e6a64' },
+  battlement: { label: 'Castle battlement', h: 3.4, thick: 1.05, color: '#78746c' },
+  palisade:   { label: 'Palisade wall',     h: 2.2, thick: 0.58, color: '#80694b' },
+  ruined:     { label: 'Ruined stone wall', h: 2.2, thick: 0.72, color: '#736f68' },
+  quay:       { label: 'Harbor / canal quay', h: 1.1, thick: 1.4, color: '#7a7770' },
+  fence:      { label: 'Wooden fence',      h: 0.95, thick: 0.22, color: '#7d6346' },
+  barricade:  { label: 'Barricade (spikes)', h: 1.15, thick: 1.0, color: '#7c6244' },
+};
+
+export const WALL_NODE_TYPES = {
+  auto:     'Auto',
+  outer:    'Outer corner',
+  inner:    'Inner corner',
+  end:      'End cap',
+  tower:    'Corner turret',
+  buttress: 'Buttress pier',
+  flush:    'Flush seam',
+};
+
+// Classify every vertex along a polyline into geometric roles (end / outer /
+// inner / straight) plus its outward bisector / tangent angle for clean
+// corner-piece orientation.
+export function classifyWallPathNodes(points, closed = false) {
+  const n = Array.isArray(points) ? points.length : 0;
+  const out = [];
+  if (n < 2) return out;
+  const isClosed = !!closed && n >= 3;
+
+  const segDir = (a, b) => {
+    const dx = b[0] - a[0], dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    return len > 1e-4 ? { x: dx / len, z: dz / len, len } : { x: 1, z: 0, len: 0 };
+  };
+
+  for (let i = 0; i < n; i++) {
+    const rawOverride = typeof points[i]?.[2] === 'string' && WALL_NODE_TYPES[points[i][2]] ? points[i][2] : 'auto';
+    const hasIn = isClosed || i > 0;
+    const hasOut = isClosed || i < n - 1;
+    const uIn = hasIn ? segDir(points[(i - 1 + n) % n], points[i]) : null;
+    const uOut = hasOut ? segDir(points[i], points[(i + 1) % n]) : null;
+
+    let autoKind = 'end';
+    let dirX = 1, dirZ = 0; // local +X tangent / outward-pointing end direction
+    let outX = 0, outZ = 1; // local +Z outward normal (right-hand side of path)
+    let bendAngle = 0;
+
+    if (!hasIn && uOut) {
+      // Open start cap: tangent points along wall, end-face points backward (-uOut)
+      autoKind = 'end';
+      dirX = -uOut.x; dirZ = -uOut.z;
+      outX = -uOut.z; outZ = uOut.x;
+    } else if (!hasOut && uIn) {
+      // Open end cap: end-face points forward (+uIn)
+      autoKind = 'end';
+      dirX = uIn.x; dirZ = uIn.z;
+      outX = -uIn.z; outZ = uIn.x;
+    } else if (uIn && uOut) {
+      const dot = Math.max(-1, Math.min(1, uIn.x * uOut.x + uIn.z * uOut.z));
+      const cross = uIn.x * uOut.z - uIn.z * uOut.x;
+      bendAngle = Math.acos(dot);
+      // Right-hand outward normals of incoming & outgoing segments
+      const nInX = -uIn.z, nInZ = uIn.x;
+      const nOutX = -uOut.z, nOutZ = uOut.x;
+      let bx = nInX + nOutX, bz = nInZ + nOutZ;
+      const bl = Math.hypot(bx, bz);
+      if (bl > 1e-4) { bx /= bl; bz /= bl; }
+      else { bx = nInX; bz = nInZ; }
+      outX = bx; outZ = bz;
+      // Tangent perpendicular to bisector (pointing roughly along wall flow)
+      dirX = bz; dirZ = -bx;
+
+      if (bendAngle < 0.24) {
+        autoKind = 'straight';
+      } else if (cross < 0) {
+        // Right-hand (+Z) face wraps around the outside of this bend
+        autoKind = 'outer';
+      } else {
+        // Right-hand (+Z) face forms an inside pocket at this bend
+        autoKind = 'inner';
+      }
+    }
+
+    const kind = rawOverride === 'auto' ? autoKind : rawOverride;
+    const ry = -Math.atan2(dirZ, dirX);
+    out.push({
+      index: i,
+      autoKind,
+      override: rawOverride,
+      kind,
+      isStart: !isClosed && i === 0,
+      isEnd: !isClosed && i === n - 1,
+      dirX, dirZ, outX, outZ,
+      bendAngle,
+      ry,
+    });
+  }
+  return out;
+}
+
 // Cache solid-colour materials per catalog build. Prefabs create hundreds of
 // same-coloured boxes/cylinders; sharing the material lets the runtime
 // static batcher merge them into a handful of draw calls. Textured/object
@@ -625,6 +729,8 @@ export function createCatalog(ctx) {
     // purple grip bands mark the climbable pole
     [0.75, 1.25, 1.75, 2.25].forEach(y => addBox(g, 0.17, 0.09, 0.17, climbGuideMat, 0, y, 0, { cast: false }));
     ctx.addCollider(o.x, o.z, 0.5, 0.5, 3.0);
+    const col = ctx.colliders[ctx.colliders.length - 1];
+    ctx.addPole?.({ x: o.x, z: o.z, baseY: col?.minY || 0, h: 3.0, r: 0.25, kind: 'lamp', group: g, collider: col });
   }
 
   // ============================================================ PROPS
@@ -768,13 +874,15 @@ export function createCatalog(ctx) {
     addBox(pivot, 0.14, 1.15, 0.07, climbGuideMat, 1.92, -0.68, 0, { cast: false }); // purple grab edge
 
     ctx.addCollider(x, z, 0.55, 0.55, baseY + H, baseY);
-    ctx.addFlag({
+    const col = ctx.colliders[ctx.colliders.length - 1];
+    const flagObj = ctx.addFlag({
       x, z, baseY, poleH: H,
       anchor: { x, y: baseY + H - 0.35, z },
       clothPivot: pivot, clothMesh: cloth,
       clothOffset: { x: 1.15, y: -0.68, z: 0 },
       yaw: o.ry || 0, group: g,
     });
+    ctx.addPole?.({ x, z, baseY, h: H, r: 0.28, kind: 'flag', group: g, collider: col, flag: flagObj });
     ctx.minimapRects.push({ x, z, w: 0.6, d: 0.6, color: '#c23b32' });
   }
 
@@ -1248,6 +1356,574 @@ export function createCatalog(ctx) {
     ctx.minimapRects.push({ x: o.x, z: o.z, w: len, d: thick, ry, color: '#736f68' });
   }
 
+  // Deterministic lightweight hash for procedural variation along path nodes so
+  // editing one vertex never reshuffles the rest of a ruined wall or palisade.
+  function pathHash(a, b, i) {
+    let n = Math.imul(Math.round(a * 17) ^ Math.imul(Math.round(b * 31), 0x45d9f3b) ^ (i * 2654435761), 0x27d4eb2d);
+    n = (n ^ (n >>> 15)) >>> 0;
+    return (n % 10000) / 10000;
+  }
+
+  // ---------- linear wall path (modular repeating bays + smart corner/end nodes) ----------
+  function nodeInsetFor(info, styleKey, thick, cornerPosts) {
+    if (!info) return 0;
+    const k = info.kind;
+    if (k === 'flush') return 0;
+    if (!cornerPosts && info.override === 'auto') return 0;
+    if (k === 'tower') return Math.max(0.75, thick * 0.95);
+    if (styleKey === 'fence' || styleKey === 'barricade') {
+      if (k === 'end') return 0.08;
+      if (k === 'outer' || k === 'inner') return 0.1;
+      return 0;
+    }
+    if (k === 'outer') return thick * 0.42;
+    if (k === 'inner') return thick * 0.34;
+    if (k === 'end') return styleKey === 'ruined' ? thick * 0.2 : thick * 0.36;
+    if (k === 'buttress') return thick * 0.32;
+    return 0; // straight seams stay continuous with pilaster overlay
+  }
+
+  function buildWallPathNode(vg, vx, vz, vy, info, styleKey, h, thick, stoneM, postSkirt, vi) {
+    const kind = info.kind;
+    if (kind === 'flush') return;
+    vg.rotation.y = info.ry;
+
+    // 1) Special override: climbable mini corner turret / watch-redoubt
+    if (kind === 'tower') {
+      if (styleKey === 'palisade' || styleKey === 'fence' || styleKey === 'barricade') {
+        const tw = Math.max(1.85, thick + 1.2);
+        const th = Math.max(h + 1.4, 3.4);
+        const legH = th + postSkirt;
+        for (const sx of [-tw * 0.42, tw * 0.42]) for (const sz of [-tw * 0.42, tw * 0.42]) {
+          addCyl(vg, 0.14, 0.17, legH, poleWoodMat, sx, th - legH / 2, sz, 7);
+          addCone(vg, 0.16, 0.28, poleWoodMat, sx, th + 0.14, sz, 7);
+        }
+        addBox(vg, tw, 0.16, tw, woodPropMat, 0, th - 0.55, 0);
+        const rails = [
+          { w: tw, h: 0.48, d: 0.12, x: 0, y: th - 0.24, z: tw / 2 - 0.06 },
+          { w: tw, h: 0.48, d: 0.12, x: 0, y: th - 0.24, z: -tw / 2 + 0.06 },
+          { w: 0.12, h: 0.48, d: tw, x: tw / 2 - 0.06, y: th - 0.24, z: 0 },
+          { w: 0.12, h: 0.48, d: tw, x: -tw / 2 + 0.06, y: th - 0.24, z: 0 },
+        ];
+        addMergedBoxes(vg, rails, darkWoodMat, { cast: false });
+        // Climb rungs on inner (-Z) face
+        const rungs = [];
+        for (let y = 0.65; y < th - 0.55; y += 0.52) {
+          rungs.push({ w: 0.56, h: 0.11, d: 0.12, x: 0, y, z: -(tw / 2 + 0.04) });
+        }
+        rungs.push({ w: tw * 0.85, h: 0.08, d: 0.14, x: 0, y: th + 0.04, z: 0 });
+        addMergedBoxes(vg, rungs, climbGuideMat, { cast: false });
+        ctx.addCollider(vx, vz, tw, tw, vy + th - 0.45, vy - postSkirt, info.ry);
+        return;
+      }
+      const r = Math.max(1.15, thick * 1.05 + 0.35);
+      const th = styleKey === 'quay' ? h + 1.8 : h + 1.45;
+      const subD = styleKey === 'quay' ? Math.max(2.8, postSkirt) : postSkirt;
+      const bodyH = th + subD;
+      addCyl(vg, r * 0.94, r * 1.04, bodyH, stoneM, 0, th - bodyH / 2, 0, 12);
+      addCyl(vg, r * 1.06, r * 1.08, 0.48, stoneDarkMat, 0, 0.24, 0, 12); // plinth ring
+      addCyl(vg, r * 1.06, r * 1.04, 0.22, stoneDarkMat, 0, th + 0.11, 0, 12); // parapet cornice
+      // Crenellated mini turret crown (6 merlons around rim)
+      const crown = [];
+      for (let k = 0; k < 6; k++) {
+        const a = (k / 6) * Math.PI * 2;
+        crown.push({ w: 0.56, h: 0.52, d: 0.3, x: Math.cos(a) * (r * 0.88), y: th + 0.46, z: Math.sin(a) * (r * 0.88), ry: -a + Math.PI / 2 });
+      }
+      addMergedBoxes(vg, crown, stoneM, { cast: true });
+      const rungs = [];
+      for (let y = 0.75, k = 0; y < th - 0.25; y += 0.6, k++) {
+        rungs.push({ w: 0.24, h: 0.12, d: 0.12, x: k % 2 ? 0.14 : -0.14, y, z: -(r * 0.97) });
+      }
+      addMergedBoxes(vg, rungs, climbGuideMat, { cast: false });
+      ctx.addCircle(vx, vz, r * 1.02, vy + th + 0.22);
+      return;
+    }
+
+    // 2) Straight seam (collinear vertex): subtle inline pilaster / splice only
+    if (kind === 'straight') {
+      if (styleKey === 'stone' || styleKey === 'battlement') {
+        const pw = 0.42, pd = thick + 0.2;
+        const bh = h + postSkirt;
+        addBox(vg, pw, bh, pd, stoneDarkMat, 0, h - bh / 2, 0, { cast: false });
+        addBox(vg, pw + 0.08, 0.24, pd + 0.1, stoneDarkMat, 0, h + 0.12, 0, { cast: false });
+      } else if (styleKey === 'palisade') {
+        const bh = h * 1.05 + postSkirt;
+        addCyl(vg, 0.19, 0.22, bh, poleWoodMat, 0, h * 1.05 - bh / 2, 0, 7);
+        addCone(vg, 0.21, 0.34, poleWoodMat, 0, h * 1.05 + 0.16, 0, 7);
+      } else if (styleKey === 'fence') {
+        const bh = h + 0.06 + postSkirt;
+        addBox(vg, 0.14, bh, 0.14, darkWoodMat, 0, h + 0.06 - bh / 2, 0, { cast: false });
+      }
+      return;
+    }
+
+    // 3) Open endpoint cap (stepped gate-pier / ruined taper / pierhead / braced end-post)
+    if (kind === 'end') {
+      // Local +X points AWAY from the wall run (outward tip), local +Z is right-hand face
+      if (styleKey === 'stone') {
+        const pw = thick + 0.32;
+        const ph = h + 0.34;
+        const bh = ph + postSkirt;
+        const parts = [
+          { w: pw, h: bh, d: pw, x: 0, y: ph - bh / 2, z: 0 },
+          { w: pw + 0.22, h: 0.45 + postSkirt, d: pw + 0.22, x: 0.05, y: 0.45 - (0.45 + postSkirt) / 2, z: 0 },
+        ];
+        addMergedBoxes(vg, parts, stoneM, { cast: true });
+        const caps = [
+          { w: pw + 0.24, h: 0.22, d: pw + 0.24, x: 0, y: ph + 0.11, z: 0 },
+          { w: pw * 0.56, h: 0.26, d: pw * 0.56, x: 0, y: ph + 0.34, z: 0 }, // pyramidal finial cap
+        ];
+        addMergedBoxes(vg, caps, stoneDarkMat, { cast: false });
+        addBox(vg, pw * 0.72, 0.07, pw * 0.72, climbGuideMat, 0, ph + 0.24, 0, { cast: false });
+        ctx.addCollider(vx, vz, pw, pw, vy + ph + 0.22, vy - postSkirt, info.ry);
+      } else if (styleKey === 'battlement') {
+        const pw = thick + 0.42;
+        const ph = h + 0.96;
+        const bh = ph + postSkirt;
+        addBox(vg, pw, bh, pw, stoneM, 0, ph - bh / 2, 0);
+        addBox(vg, pw + 0.26, 0.55 + postSkirt, pw + 0.26, stoneDarkMat, 0.06, 0.55 - (0.55 + postSkirt) / 2, 0, { cast: false });
+        addBox(vg, pw + 0.28, 0.22, pw + 0.28, stoneDarkMat, 0, ph + 0.11, 0, { cast: false });
+        // Flanking outer merlon wrap on the end pier
+        addBox(vg, pw * 0.9, 0.48, 0.34, stoneM, 0.08, ph + 0.44, pw * 0.34);
+        ctx.addCollider(vx, vz, pw, pw, vy + ph + 0.22, vy - postSkirt, info.ry);
+      } else if (styleKey === 'palisade') {
+        const ph = h * 1.18;
+        const bh = ph + postSkirt;
+        addCyl(vg, 0.24, 0.28, bh, poleWoodMat, 0, ph - bh / 2, 0, 8);
+        addCone(vg, 0.26, 0.42, poleWoodMat, 0, ph + 0.2, 0, 8);
+        addCyl(vg, 0.29, 0.29, 0.12, ironMat, 0, h * 0.78, 0, 8); // iron binding collar
+        // Angled timber back-brace strut on inner (-X) side
+        addBeam(vg, -0.1, h * 0.65, -0.1, -0.85, 0.05, -0.65, 0.13, darkWoodMat);
+        ctx.addCircle(vx, vz, 0.32, vy + ph + 0.15);
+      } else if (styleKey === 'ruined') {
+        // Tapered crumbled ruin tail: 3 stepped falling stone blocks + loose rubble
+        const tail = [];
+        const tailCaps = [];
+        for (let k = 0; k < 3; k++) {
+          const sh = h * (0.68 - k * 0.22);
+          const sw = 0.78 - k * 0.12;
+          const x = k * 0.66;
+          const bh = sh + postSkirt;
+          tail.push({ w: sw, h: bh, d: thick * (1 - k * 0.12), x, y: sh - bh / 2, z: (k % 2 ? 0.06 : -0.05) });
+          tailCaps.push({ w: sw * 0.85, h: 0.12, d: thick * 0.9, x, y: sh + 0.05, z: (k % 2 ? 0.06 : -0.05) });
+        }
+        // Fallen rubble stones ahead of the tail
+        tail.push({ w: 0.42, h: 0.26, d: 0.36, x: 2.05, y: 0.13, z: 0.28, ry: 0.5 });
+        tail.push({ w: 0.34, h: 0.2, d: 0.32, x: 1.72, y: 0.1, z: -0.34, ry: -0.4 });
+        addMergedBoxes(vg, tail, stoneM, { cast: true });
+        addMergedBoxes(vg, tailCaps, stoneDarkMat, { cast: false });
+        ctx.addCollider(vx, vz, thick + 0.3, thick, vy + h * 0.65, vy - postSkirt, info.ry);
+      } else if (styleKey === 'quay') {
+        const r = thick * 0.56;
+        const subD = Math.max(2.8, postSkirt);
+        const bh = h + subD;
+        addCyl(vg, r, r * 1.04, bh, stoneM, 0, h - bh / 2, 0, 12);
+        addCyl(vg, r + 0.08, r + 0.08, 0.2, stoneDarkMat, 0, h + 0.06, 0, 12);
+        addCyl(vg, 0.18, 0.21, 0.55, ironMat, 0.12, h + 0.32, 0, 8);
+        ctx.addCircle(vx, vz, r, vy + h + 0.16);
+      } else if (styleKey === 'fence') {
+        const bh = h + 0.16 + postSkirt;
+        addBox(vg, 0.18, bh, 0.18, darkWoodMat, 0, h + 0.16 - bh / 2, 0, { cast: false });
+        addBeam(vg, -0.06, h * 0.72, 0, -0.68, 0.05, 0, 0.07, poleWoodMat);
+      } else if (styleKey === 'barricade') {
+        addCone(vg, 0.11, 0.55, ironMat, 0.22, h * 0.65, 0.15, 5).rotation.z = -Math.PI / 3;
+        addCone(vg, 0.11, 0.55, ironMat, 0.22, h * 0.45, -0.15, 5).rotation.z = -Math.PI / 2.6;
+      }
+      return;
+    }
+
+    // 4) Outer convex corner (bastion quoin / wrap-around battlement / bullnose quay)
+    if (kind === 'outer' || kind === 'buttress') {
+      const isButtress = kind === 'buttress';
+      if (styleKey === 'stone') {
+        const pw = thick + (isButtress ? 0.34 : 0.46);
+        const ph = h + (isButtress ? 0.18 : 0.26);
+        const bh = ph + postSkirt;
+        const parts = [
+          { w: pw, h: bh, d: pw, x: 0, y: ph - bh / 2, z: 0 },
+          // Stepped outer quoin plinth projecting along +Z (outward bisector)
+          { w: pw + 0.22, h: 0.55 + postSkirt, d: pw + 0.28, x: 0, y: 0.55 - (0.55 + postSkirt) / 2, z: 0.08 },
+        ];
+        addMergedBoxes(vg, parts, stoneM, { cast: true });
+        addBox(vg, pw + 0.22, 0.24, pw + 0.22, stoneDarkMat, 0, ph + 0.12, 0, { cast: false });
+        addBox(vg, pw * 0.75, 0.08, pw * 0.75, climbGuideMat, 0, ph + 0.26, 0, { cast: false });
+        ctx.addCollider(vx, vz, pw, pw, vy + ph + 0.24, vy - postSkirt, info.ry);
+      } else if (styleKey === 'battlement') {
+        const pw = thick + (isButtress ? 0.38 : 0.62);
+        const ph = h + 0.22;
+        const bh = ph + postSkirt;
+        const parts = [
+          { w: pw, h: bh, d: pw, x: 0, y: ph - bh / 2, z: 0 },
+          // Heavy corner plinth batter on outer (+Z) corner
+          { w: pw + 0.28, h: 0.75 + postSkirt, d: pw + 0.34, x: 0, y: 0.75 - (0.75 + postSkirt) / 2, z: 0.1 },
+          // Wrap-around outer corner bastion merlon (L-shaped crown on +Z outward face!)
+          { w: pw + 0.08, h: 0.88, d: 0.38, x: 0, y: ph + 0.44, z: pw * 0.5 - 0.16 },
+          { w: 0.36, h: 0.88, d: pw * 0.58, x: -pw * 0.5 + 0.16, y: ph + 0.44, z: pw * 0.16 },
+          { w: 0.36, h: 0.88, d: pw * 0.58, x: pw * 0.5 - 0.16, y: ph + 0.44, z: pw * 0.16 },
+        ];
+        addMergedBoxes(vg, parts, stoneM, { cast: true });
+        const caps = [
+          { w: pw + 0.26, h: 0.2, d: pw + 0.26, x: 0, y: ph + 0.04, z: 0 },
+          { w: pw + 0.16, h: 0.14, d: 0.46, x: 0, y: ph + 0.94, z: pw * 0.5 - 0.16 },
+        ];
+        addMergedBoxes(vg, caps, stoneDarkMat, { cast: false });
+        ctx.addCollider(vx, vz, pw, pw, vy + ph + 0.22, vy - postSkirt, info.ry);
+      } else if (styleKey === 'palisade') {
+        const ph = h * 1.15;
+        const bh = ph + postSkirt;
+        // Central stout king-post + twin outer guard logs
+        addCyl(vg, 0.23, 0.27, bh, poleWoodMat, 0, ph - bh / 2, 0.06, 7);
+        addCone(vg, 0.25, 0.4, poleWoodMat, 0, ph + 0.19, 0.06, 7);
+        for (const sx of [-0.3, 0.3]) {
+          addCyl(vg, 0.15, 0.18, bh * 0.94, poleWoodMat, sx, ph * 0.94 - bh * 0.47, 0.18, 6);
+          addCone(vg, 0.17, 0.3, poleWoodMat, sx, ph * 0.94 + 0.14, 0.18, 6);
+        }
+        addBeam(vg, 0, h * 0.65, -0.08, 0, 0.05, -0.78, 0.13, darkWoodMat);
+        ctx.addCircle(vx, vz, 0.42, vy + ph + 0.15);
+      } else if (styleKey === 'ruined') {
+        const pw = thick + 0.34;
+        const ph = h * (0.68 + pathHash(vx, vz, vi + 91) * 0.32);
+        const bh = ph + postSkirt;
+        const parts = [
+          { w: pw, h: bh, d: pw, x: 0, y: ph - bh / 2, z: 0 },
+          { w: 0.44, h: 0.32, d: 0.38, x: 0.45, y: 0.16, z: pw * 0.65, ry: 0.35 },
+          { w: 0.36, h: 0.24, d: 0.32, x: -0.4, y: 0.12, z: pw * 0.6, ry: -0.5 },
+        ];
+        addMergedBoxes(vg, parts, stoneM, { cast: true });
+        addBox(vg, pw + 0.12, 0.16, pw + 0.12, stoneDarkMat, 0, ph + 0.08, 0, { cast: false });
+        ctx.addCollider(vx, vz, pw, pw, vy + ph + 0.14, vy - postSkirt, info.ry);
+      } else if (styleKey === 'quay') {
+        // Rounded granite corner bullnose pierhead + heavy bollard
+        const r = thick * 0.66;
+        const subD = Math.max(2.8, postSkirt);
+        const bh = h + subD;
+        addCyl(vg, r, r * 1.05, bh, stoneM, 0, h - bh / 2, 0, 12);
+        addCyl(vg, r + 0.08, r + 0.08, 0.2, stoneDarkMat, 0, h + 0.06, 0, 12);
+        addCyl(vg, 0.19, 0.22, 0.58, ironMat, 0, h + 0.34, r * 0.35, 8);
+        ctx.addCircle(vx, vz, r, vy + h + 0.16);
+      } else if (styleKey === 'fence') {
+        const bh = h + 0.14 + postSkirt;
+        addBox(vg, 0.18, bh, 0.18, darkWoodMat, 0, h + 0.14 - bh / 2, 0, { cast: false });
+      } else if (styleKey === 'barricade') {
+        addCyl(vg, 0.18, 0.22, h + 0.2 + postSkirt, poleWoodMat, 0, (h + 0.2 - postSkirt) / 2, 0, 7);
+        for (const a of [-0.5, 0, 0.5]) {
+          addCone(vg, 0.11, 0.52, ironMat, Math.sin(a) * 0.32, h * 0.7, 0.24 + Math.cos(a) * 0.16, 5).rotation.x = Math.PI / 2.2;
+        }
+        ctx.addCircle(vx, vz, 0.45, vy + h);
+      }
+      return;
+    }
+
+    // 5) Inner concave corner (recessed diagonal gusset — seals pocket cleanly without jutting out)
+    if (kind === 'inner') {
+      if (styleKey === 'stone' || styleKey === 'battlement') {
+        const pw = thick + 0.12;
+        const bh = h + postSkirt;
+        // Flush core block rotated to the diagonal bisector so the inside corner has a clean chamfered bevel
+        addBox(vg, pw * 1.15, bh, pw, stoneM, 0, h - bh / 2, -0.05);
+        addBox(vg, pw * 1.15 + 0.18, 0.22, pw + 0.18, stoneDarkMat, 0, h + 0.11, -0.05, { cast: false });
+        // Stepped inner masonry gusset tucked into the concave pocket (+Z side)
+        addBox(vg, pw * 0.65, h * 0.55 + postSkirt, 0.36, stoneDarkMat, 0, h * 0.55 - (h * 0.55 + postSkirt) / 2, pw * 0.46, { cast: false });
+        if (styleKey === 'battlement') {
+          // Single recessed corner merlon on the inner parapet face
+          addBox(vg, 0.85, 0.78, 0.34, stoneM, 0, h + 0.6, pw * 0.35);
+          addBox(vg, 0.92, 0.12, 0.4, stoneDarkMat, 0, h + 1.04, pw * 0.35, { cast: false });
+        }
+        ctx.addCollider(vx, vz, pw * 1.1, pw, vy + h + 0.2, vy - postSkirt, info.ry);
+      } else if (styleKey === 'palisade') {
+        const ph = h * 1.02;
+        const bh = ph + postSkirt;
+        addCyl(vg, 0.2, 0.23, bh, poleWoodMat, 0, ph - bh / 2, 0, 7);
+        addCone(vg, 0.22, 0.32, poleWoodMat, 0, ph + 0.15, 0, 7);
+        // Inner diagonal tie-beam locking both palisade runs together
+        addBox(vg, 0.85, 0.14, 0.14, darkWoodMat, 0, h * 0.35, -0.18, { cast: false });
+        ctx.addCircle(vx, vz, 0.28, vy + ph + 0.1);
+      } else if (styleKey === 'ruined') {
+        const pw = thick + 0.08;
+        const ph = h * 0.48;
+        const bh = ph + postSkirt;
+        addBox(vg, pw, bh, pw, stoneM, 0, ph - bh / 2, 0);
+        addBox(vg, 0.42, 0.24, 0.36, stoneDarkMat, 0, 0.12, pw * 0.48, { cast: false });
+        ctx.addCollider(vx, vz, pw, pw, vy + ph, vy - postSkirt, info.ry);
+      } else if (styleKey === 'quay') {
+        const pw = thick + 0.08;
+        const subD = Math.max(2.8, postSkirt);
+        const bh = h + subD;
+        addBox(vg, pw, bh, pw, stoneM, 0, h - bh / 2, 0);
+        addBox(vg, pw + 0.12, 0.2, pw + 0.12, stoneDarkMat, 0, h + 0.06, 0, { cast: false });
+        ctx.addCollider(vx, vz, pw, pw, vy + h + 0.16, vy - subD, info.ry);
+      } else if (styleKey === 'fence') {
+        const bh = h + 0.08 + postSkirt;
+        addBox(vg, 0.15, bh, 0.15, darkWoodMat, 0, h + 0.08 - bh / 2, 0, { cast: false });
+      } else if (styleKey === 'barricade') {
+        addCyl(vg, 0.15, 0.18, h + postSkirt, darkWoodMat, 0, (h - postSkirt) / 2, 0, 6);
+      }
+    }
+  }
+
+  function buildWallPath(o, g) {
+    const rawPts = Array.isArray(o.points) ? o.points : [];
+    const pts = [];
+    for (const p of rawPts) {
+      if (Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1])) {
+        pts.push(p.length >= 3 ? [p[0], p[1], p[2]] : [p[0], p[1]]);
+      }
+    }
+    if (pts.length < 2) return;
+
+    const styleKey = WALL_PATH_STYLES[o.style] ? o.style : 'stone';
+    const spec = WALL_PATH_STYLES[styleKey];
+    const h = Number.isFinite(o.h) && o.h > 0.2 ? o.h : spec.h;
+    const thick = Number.isFinite(o.thick) && o.thick > 0.1 ? o.thick : spec.thick;
+    const closed = !!o.closed && pts.length >= 3;
+    const cornerPosts = o.cornerPosts !== false;
+    const fixedElev = Number.isFinite(o.elev) ? o.elev : null;
+    const sampleY = (x, z) => (fixedElev !== null ? fixedElev : (ctx.terrainHeightAt ? ctx.terrainHeightAt(x, z) : 0));
+
+    const nodeInfos = classifyWallPathNodes(pts, closed);
+    const segCount = closed ? pts.length : pts.length - 1;
+    const stoneM = styleWall(styleKey === 'battlement' ? 'castle' : 'stone');
+    const vertBaseY = pts.map(([x, z]) => sampleY(x, z));
+
+    // 1) Build modular repeating bays along each trimmed linear segment
+    for (let si = 0; si < segCount; si++) {
+      const idxA = si;
+      const idxB = (si + 1) % pts.length;
+      const a = pts[idxA];
+      const b = pts[idxB];
+      const dx = b[0] - a[0], dz = b[1] - a[1];
+      const fullLen = Math.hypot(dx, dz);
+      if (fullLen < 0.15) continue;
+
+      const ux = dx / fullLen, uz = dz / fullLen;
+      let trimA = nodeInsetFor(nodeInfos[idxA], styleKey, thick, cornerPosts);
+      let trimB = nodeInsetFor(nodeInfos[idxB], styleKey, thick, cornerPosts);
+      const maxTrim = Math.max(0, fullLen - 0.35);
+      if (trimA + trimB > maxTrim) {
+        const k = maxTrim / Math.max(1e-4, trimA + trimB);
+        trimA *= k; trimB *= k;
+      }
+
+      const len = fullLen - trimA - trimB;
+      if (len < 0.12) continue;
+
+      const ax = a[0] + ux * trimA, az = a[1] + uz * trimA;
+      const bx = b[0] - ux * trimB, bz = b[1] - uz * trimB;
+      const mx = (ax + bx) * 0.5;
+      const mz = (az + bz) * 0.5;
+      const ry = -Math.atan2(dz, dx);
+      const yA = sampleY(ax, az), yB = sampleY(bx, bz), yM = sampleY(mx, mz);
+      const segBaseY = fixedElev !== null ? fixedElev : ((yA + yB + yM) / 3);
+      const minGround = Math.min(yA, yB, yM);
+      const skirt = fixedElev !== null ? 0 : Math.max(0, segBaseY - minGround) + 0.45;
+
+      const sg = new THREE.Group();
+      sg.position.set(mx, segBaseY, mz);
+      sg.rotation.y = ry;
+      g.add(sg);
+
+      if (styleKey === 'stone') {
+        const bodyH = h + skirt;
+        const stoneParts = [{ w: len, h: bodyH, d: thick, x: 0, y: h - bodyH / 2, z: 0 }];
+        const darkParts = [
+          // Ground plinth course + beveled top coping
+          { w: len, h: 0.42 + skirt, d: thick + 0.14, x: 0, y: 0.42 - (0.42 + skirt) / 2, z: 0 },
+          { w: len, h: 0.22, d: thick + 0.28, x: 0, y: h + 0.1, z: 0 },
+        ];
+        // Repeating modular pilaster buttresses every ~3.2 m for rhythmic masonry relief
+        const nBays = Math.max(1, Math.round(len / 3.2));
+        for (let k = 1; k < nBays; k++) {
+          const px = -len / 2 + (k / nBays) * len;
+          stoneParts.push({ w: 0.44, h: bodyH - 0.04, d: thick + 0.18, x: px, y: h - bodyH / 2, z: 0 });
+          darkParts.push({ w: 0.52, h: 0.24, d: thick + 0.32, x: px, y: h + 0.11, z: 0 });
+        }
+        addMergedBoxes(sg, stoneParts, stoneM, { cast: true });
+        addMergedBoxes(sg, darkParts, stoneDarkMat, { cast: false });
+        const guides = [{ w: len, h: 0.09, d: 0.24, x: 0, y: h + 0.25, z: 0 }];
+        for (let x = -len / 2 + 1.2, k = 0; x < len / 2 - 0.8; x += 3.2, k++) {
+          const side = k % 2 ? 1 : -1;
+          const gy = 0.75 + (k % 3) * 0.45;
+          if (gy < h - 0.2) {
+            guides.push({ w: 0.38, h: 0.13, d: 0.09, x, y: gy, z: side * (thick / 2 + 0.07), rz: 0.2 * side });
+          }
+        }
+        addMergedBoxes(sg, guides, climbGuideMat, { cast: false });
+        ctx.addCollider(mx, mz, len, thick, segBaseY + h + 0.2, segBaseY - skirt, ry);
+      } else if (styleKey === 'battlement') {
+        const bodyH = h + skirt;
+        const stoneParts = [{ w: len, h: bodyH, d: thick, x: 0, y: h - bodyH / 2, z: 0 }];
+        const darkParts = [
+          // Battered lower plinth + overhanging cornice
+          { w: len, h: 0.62 + skirt, d: thick + 0.2, x: 0, y: 0.62 - (0.62 + skirt) / 2, z: 0.05 },
+          { w: len, h: 0.22, d: thick + 0.28, x: 0, y: h + 0.11, z: 0.04 },
+        ];
+        // Repeating modular stone buttresses & machicolation corbels along outer (+Z) face
+        const nBays = Math.max(1, Math.round(len / 3.6));
+        for (let k = 1; k < nBays; k++) {
+          const px = -len / 2 + (k / nBays) * len;
+          stoneParts.push({ w: 0.52, h: bodyH - 0.15, d: 0.26, x: px, y: h - 0.15 - (bodyH - 0.15) / 2, z: thick / 2 + 0.08 });
+        }
+        // Crenellation bays (merlons + corbel brackets) along outer (+Z) parapet
+        const merlonW = 1.02, gapW = 0.74, pitch = merlonW + gapW;
+        const merlonH = 0.8, merlonD = Math.min(0.42, thick * 0.44);
+        const merlonZ = thick / 2 - merlonD / 2 + 0.08;
+        const nM = Math.max(1, Math.floor((len - 0.2) / pitch));
+        const span = nM * pitch - gapW;
+        const startX = -span / 2 + merlonW / 2;
+        for (let k = 0; k < nM; k++) {
+          const x = startX + k * pitch;
+          stoneParts.push({ w: merlonW, h: merlonH, d: merlonD, x, y: h + 0.22 + merlonH / 2, z: merlonZ });
+          darkParts.push({ w: merlonW + 0.08, h: 0.12, d: merlonD + 0.08, x, y: h + 0.22 + merlonH + 0.06, z: merlonZ });
+          // Twin machicolation corbel brackets below each merlon
+          darkParts.push({ w: 0.18, h: 0.34, d: 0.24, x: x - merlonW * 0.32, y: h - 0.12, z: thick / 2 + 0.12 });
+          darkParts.push({ w: 0.18, h: 0.34, d: 0.24, x: x + merlonW * 0.32, y: h - 0.12, z: thick / 2 + 0.12 });
+        }
+        addMergedBoxes(sg, stoneParts, stoneM, { cast: true });
+        addMergedBoxes(sg, darkParts, stoneDarkMat, { cast: false });
+        // Inner walkway climb lip (-Z side)
+        const guides = [{ w: len, h: 0.09, d: 0.22, x: 0, y: h + 0.25, z: -thick / 2 + 0.18 }];
+        for (let x = -len / 2 + 1.4, k = 0; x < len / 2 - 1.0; x += 3.4, k++) {
+          const gy = 0.8 + (k % 3) * 0.65;
+          if (gy < h - 0.25) guides.push({ w: 0.4, h: 0.13, d: 0.09, x, y: gy, z: -(thick / 2 + 0.06), rz: -0.18 });
+        }
+        addMergedBoxes(sg, guides, climbGuideMat, { cast: false });
+        ctx.addCollider(mx, mz, len, thick, segBaseY + h + 0.22, segBaseY - skirt, ry);
+      } else if (styleKey === 'palisade') {
+        const n = Math.max(2, Math.floor(len / 0.68));
+        const step = len / n;
+        for (let k = 0; k < n; k++) {
+          const x = -len / 2 + step * (k + 0.5);
+          const isBayPost = k > 0 && k < n - 1 && k % 4 === 0;
+          const lh = h * (isBayPost ? 1.08 : (0.88 + pathHash(mx, mz, k) * 0.16));
+          const rTop = isBayPost ? 0.17 : 0.13;
+          const rBot = isBayPost ? 0.2 : 0.165;
+          const totalL = lh + skirt;
+          addCyl(sg, rTop, rBot, totalL, poleWoodMat, x, lh - totalL / 2, 0, 6);
+          addCone(sg, rBot, isBayPost ? 0.36 : 0.3, poleWoodMat, x, lh + 0.15, 0, 6);
+          // Interior diagonal timber strut brace every modular bay (-Z inside face)
+          if (isBayPost) {
+            addBeam(sg, x, h * 0.62, -thick * 0.32, x, 0.05, -(thick * 0.5 + 0.62), 0.11, darkWoodMat);
+          }
+        }
+        const rails = [
+          { w: len, h: 0.13, d: 0.12, x: 0, y: h * 0.3, z: thick * 0.44 },
+          { w: len, h: 0.13, d: 0.12, x: 0, y: h * 0.3, z: -thick * 0.44 },
+          { w: len, h: 0.11, d: 0.11, x: 0, y: h * 0.72, z: -thick * 0.44 },
+        ];
+        addMergedBoxes(sg, rails, darkWoodMat, { cast: false });
+        addBox(sg, len * 0.94, 0.08, 0.12, climbGuideMat, 0, h + 0.04, 0, { cast: false });
+        ctx.addCollider(mx, mz, len, thick, segBaseY + h + 0.05, segBaseY - skirt, ry);
+      } else if (styleKey === 'ruined') {
+        const segs = Math.max(2, Math.round(len / 1.55));
+        let maxH = 0.7;
+        const blocks = [];
+        const caps = [];
+        for (let k = 0; k < segs; k++) {
+          const sw = len / segs - 0.06;
+          const x = -len / 2 + (k + 0.5) * (len / segs);
+          const r = pathHash(a[0] + b[0], a[1] + b[1], k + si * 37);
+          const isGap = k % 3 === 1 && segs >= 3;
+          const sh = isGap ? h * (0.16 + r * 0.22) : h * (0.44 + r * 0.56);
+          maxH = Math.max(maxH, sh);
+          const bh = sh + skirt;
+          blocks.push({ w: sw, h: bh, d: thick, x, y: sh - bh / 2, z: 0 });
+          caps.push({ w: sw * 0.85, h: 0.13, d: thick + 0.08, x, y: sh + 0.06, z: 0 });
+          // Scattered fallen masonry rubble blocks beside broken gaps
+          if (isGap) {
+            const side = r > 0.5 ? 1 : -1;
+            blocks.push({ w: 0.38, h: 0.24, d: 0.32, x: x + (r - 0.5) * 0.5, y: 0.12, z: side * (thick * 0.68), ry: r * 2.5 });
+            caps.push({ w: 0.28, h: 0.16, d: 0.24, x: x - (r - 0.5) * 0.4, y: 0.08, z: -side * (thick * 0.62), ry: -r * 1.8 });
+          }
+        }
+        addMergedBoxes(sg, blocks, stoneM, { cast: true });
+        addMergedBoxes(sg, caps, stoneDarkMat, { cast: false });
+        ctx.addCollider(mx, mz, len, thick, segBaseY + maxH, segBaseY - skirt, ry);
+      } else if (styleKey === 'quay') {
+        const subDepth = Math.max(2.8, skirt);
+        const bodyH = h + subDepth;
+        const stoneParts = [{ w: len, h: bodyH, d: thick, x: 0, y: h - bodyH / 2, z: 0 }];
+        const darkParts = [
+          { w: len, h: 0.2, d: thick + 0.18, x: 0, y: h + 0.06, z: 0 },
+          // Waterline dressed granite band
+          { w: len, h: 0.35, d: thick + 0.12, x: 0, y: Math.min(h - 0.4, 0.05), z: 0.04 },
+        ];
+        // Repeating vertical timber fenders along outer (+Z water) face + stone buttress ribs
+        const nFenders = Math.max(1, Math.floor(len / 3.4));
+        const fenderSpecs = [];
+        for (let k = 1; k <= nFenders; k++) {
+          const fx = -len / 2 + (k / (nFenders + 1)) * len;
+          fenderSpecs.push({ w: 0.22, h: h + 1.8, d: 0.18, x: fx, y: h - (h + 1.8) / 2, z: thick / 2 + 0.09 });
+        }
+        addMergedBoxes(sg, stoneParts, stoneM, { cast: true });
+        addMergedBoxes(sg, darkParts, stoneDarkMat, { cast: false });
+        if (fenderSpecs.length) addMergedBoxes(sg, fenderSpecs, darkWoodMat, { cast: false });
+        if (o.bollards !== false) {
+          const nB = Math.max(1, Math.floor(len / 6.0) + 1);
+          const bSpecs = [];
+          for (let k = 0; k < nB; k++) {
+            const bx = nB === 1 ? 0 : -len / 2 + 1.0 + (len - 2.0) * (k / (nB - 1));
+            bSpecs.push({ w: 0.34, h: 0.55, d: 0.34, x: bx, y: h + 0.32, z: thick * 0.28 });
+            bSpecs.push({ w: 0.44, h: 0.1, d: 0.44, x: bx, y: h + 0.54, z: thick * 0.28 });
+          }
+          addMergedBoxes(sg, bSpecs, ironMat, { cast: false });
+        }
+        const c = ctx.addCollider(mx, mz, len, thick, segBaseY + h + 0.16, segBaseY - subDepth, ry);
+        c.navFloor = h <= 0.55;
+      } else if (styleKey === 'fence') {
+        const rails = [
+          { w: len, h: 0.07, d: 0.05, x: 0, y: h * 0.54, z: 0 },
+          { w: len, h: 0.07, d: 0.05, x: 0, y: h * 0.86, z: 0 },
+        ];
+        const nBays = Math.max(1, Math.round(len / 2.2));
+        const bayW = len / nBays;
+        for (let k = 1; k < nBays; k++) {
+          const x = -len / 2 + k * bayW;
+          rails.push({ w: 0.12, h: h + 0.06 + skirt, d: 0.12, x, y: h + 0.06 - (h + 0.06 + skirt) / 2, z: 0 });
+        }
+        // Subtle alternating diagonal cross-braces inside modular fence panels
+        for (let k = 0; k < nBays; k++) {
+          const x0 = -len / 2 + k * bayW + 0.1;
+          const x1 = -len / 2 + (k + 1) * bayW - 0.1;
+          if (x1 - x0 > 0.7 && k % 2 === 0) {
+            addBeam(sg, x0, h * 0.2, 0, x1, h * 0.82, 0, 0.045, poleWoodMat);
+          }
+        }
+        addMergedBoxes(sg, rails, darkWoodMat, { cast: false });
+        ctx.addCollider(mx, mz, Math.max(0.2, len), thick, segBaseY + h, segBaseY - skirt, ry);
+      } else if (styleKey === 'barricade') {
+        const nFrames = Math.max(2, Math.round(len / 1.45) + 1);
+        for (let k = 0; k < nFrames; k++) {
+          const sx = nFrames === 1 ? 0 : -len / 2 + 0.22 + (len - 0.44) * (k / (nFrames - 1));
+          addBeam(sg, sx - 0.15, 0.06, -thick * 0.44, sx + 0.15, h * 0.92, thick * 0.44, 0.12, poleWoodMat);
+          addBeam(sg, sx + 0.15, 0.06, -thick * 0.44, sx - 0.15, h * 0.92, thick * 0.44, 0.12, poleWoodMat);
+        }
+        addCyl(sg, 0.15, 0.15, len, poleWoodMat, 0, h * 0.48, 0, 8).rotation.z = Math.PI / 2;
+        addBox(sg, len * 0.95, 0.22, 0.28, darkWoodMat, 0, 0.11, -thick * 0.18, { cast: false });
+        // Outward iron spikes point toward +Z (right-hand side of path direction!)
+        for (let x = -len / 2 + 0.25; x <= len / 2 - 0.2; x += 0.52) {
+          addCone(sg, 0.11, 0.48, ironMat, x, h * 0.72, thick * 0.2, 5).rotation.x = Math.PI / 2;
+        }
+        ctx.addCollider(mx, mz, len, thick, segBaseY + h, segBaseY - skirt, ry);
+      }
+
+      ctx.minimapRects.push({ x: mx, z: mz, w: len, d: Math.max(0.45, thick), ry, color: spec.color });
+    }
+
+    // 2) Build smart corner / end / turret nodes at every vertex
+    for (let vi = 0; vi < pts.length; vi++) {
+      const info = nodeInfos[vi];
+      if (!info) continue;
+      if (!cornerPosts && info.override === 'auto') continue;
+      const [vx, vz] = pts[vi];
+      const vy = vertBaseY[vi];
+      const vg = new THREE.Group();
+      vg.position.set(vx, vy, vz);
+      g.add(vg);
+      const postSkirt = fixedElev !== null ? 0 : 0.45;
+      buildWallPathNode(vg, vx, vz, vy, info, styleKey, h, thick, stoneM, postSkirt, vi);
+    }
+  }
+
   // ---------- civic / market / yard ----------
   function buildMarketCross(o, g) {
     snapQuarter(o, g);
@@ -1611,6 +2287,8 @@ export function createCatalog(ctx) {
     addCone(g, 0.13, 0.42, flameMat, 0, h + 0.42, 0, 6);
     for (let y = 0.65; y < h - 0.3; y += 0.55) addBox(g, 0.18, 0.09, 0.18, climbGuideMat, 0, y, 0, { cast: false });
     ctx.addCircle(o.x, o.z, 0.45, h + 0.3);
+    const cir = ctx.circles[ctx.circles.length - 1];
+    ctx.addPole?.({ x: o.x, z: o.z, baseY: g.position.y || 0, h: h + 0.3, r: 0.24, kind: 'torch', group: g, circle: cir });
   }
 
   function buildSignpost(o, g) {
@@ -1620,6 +2298,8 @@ export function createCatalog(ctx) {
     addBox(g, 0.8, 0.26, 0.08, woodPropMat, 0.3, 1.2, 0.04, { ry: -0.12 });
     addBox(g, 0.25, 0.1, 0.25, ironMat, 0, 2.7, 0, { cast: false });
     ctx.addCircle(o.x, o.z, 0.45, 2.7);
+    const cir = ctx.circles[ctx.circles.length - 1];
+    ctx.addPole?.({ x: o.x, z: o.z, baseY: g.position.y || 0, h: 2.7, r: 0.24, kind: 'sign', group: g, circle: cir });
   }
 
   // ---------- props: containers ----------
@@ -2356,6 +3036,17 @@ export function createCatalog(ctx) {
     structures: {
       label: 'Structures',
       children: {
+        path: {
+          label: 'Linear Paths',
+          children: {
+            wall: leaf(
+              'structures.path.wall',
+              'Wall path (polyline — swap stone / battlement / palisade / quay / fence)',
+              { style: 'stone', points: [[-6, 0], [0, 0], [6, 4]], closed: false, cornerPosts: true },
+              buildWallPath,
+            ),
+          },
+        },
         fortification: {
           label: 'Fortifications',
           children: {

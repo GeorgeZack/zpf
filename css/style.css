@@ -313,11 +313,42 @@ body.debug-open #debugToggleBtn { display: inline-flex; }
 }
 #debugSubMenu.open { display: flex; }
 .dbg-sub {
-  min-width: 62px;
+  min-width: 78px;
   height: 28px;
-  padding: 0 9px;
+  padding: 0 8px;
+  gap: 6px;
+  justify-content: space-between;
   font-size: 10px;
   background: rgba(12, 10, 9, 0.56);
+}
+#debugToggleBtn { gap: 6px; }
+body.touch-ui .dbg-btn .dbg-key { display: none; }
+body.touch-ui .dbg-sub { min-width: 62px; justify-content: center; }
+
+/* Morrowind-style subtle region/cell crossing banner in multi-cell mode */
+#cellBanner {
+  position: fixed;
+  top: max(68px, calc(env(safe-area-inset-top) + 56px));
+  left: 50%;
+  transform: translateX(-50%) translateY(-6px);
+  padding: 6px 16px;
+  border-radius: 3px;
+  background: rgba(14, 12, 10, 0.52);
+  border: 1px solid rgba(235, 218, 178, 0.34);
+  color: rgba(246, 236, 208, 0.96);
+  font: 600 13px/1.25 Georgia, 'Times New Roman', serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-shadow: 0 1px 3px #000;
+  pointer-events: none;
+  z-index: 36;
+  opacity: 0;
+  transition: opacity 0.45s ease, transform 0.45s ease;
+  white-space: nowrap;
+}
+#cellBanner.visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
 }
 
 #swarmDebugBtn {
@@ -352,8 +383,8 @@ body.overlay-open #hitmarker,
 body.overlay-open #damageFlash,
 body.overlay-open #swarmDebugBtn,
 body.overlay-open #touchControls,
-body.overlay-open #topRightControls,
-body.overlay-open #debugPanel { display: none !important; }
+body.overlay-open:not(.debug-open) #topRightControls,
+body.overlay-open:not(.debug-open) #debugPanel { display: none !important; }
 
 /* start / pause / death overlay */
 #overlay, #loadError {

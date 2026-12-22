@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { groundTexture, grassTexture, dirtTexture, mulberry32 } from './textures.js';
 import { createCatalog } from './prefabs.js';
-import { MAPS, getMap } from './map.js';
+import { MAPS, getMap, normalizeMapId } from './map.js';
 import { renderGroundPaint, paintRect } from './ground-paint.js';
 import { pointInCollider } from './collision.js';
 
@@ -37,8 +37,9 @@ export function buildVillage(scene, opts = {}) {
   const mapKey = opts.mapKey ?? (params ? params.get('map') : null);
   const ignoreDraft = !!opts.ignoreDraft || (params ? params.get('source') === '1' : false);
   const preferDraft = !!opts.preferDraft || (params ? params.get('draft') === '1' : false);
-  const map = opts.map || getMap(mapKey, { ignoreDraft, preferDraft });
-  const mapId = opts.mapId || Object.keys(MAPS).find((k) => MAPS[k] === map) || 'village';
+  const multi = opts.multi ?? (params ? (params.get('multi') === '1' || params.get('world') === '1') : false);
+  const map = opts.map || getMap(mapKey, { ignoreDraft, preferDraft, multi });
+  const mapId = opts.mapId || map._primaryMapId || Object.keys(MAPS).find((k) => MAPS[k] === map) || (mapKey ? normalizeMapId(mapKey) : 'village');
   const rand = mulberry32(2026);
   const colliders = [];        // OBBs: {cx,cz,hw,hd,cos,sin,ry,minX..maxX,minZ..maxZ (broadphase),topY,minY}
   const circles = [];          // {x,z,r,topY}
@@ -46,6 +47,7 @@ export function buildVillage(scene, opts = {}) {
   const minimapRects = [];
   const ropes = [];            // tightropes {a,b,length,u}
   const flags = [];            // {x,z,baseY,poleH,anchor,clothPivot,clothMesh,...}
+  const poles = [];            // climbable/toppleable poles {x,z,baseY,h,r,group,collider,circle,flag,...}
   const ledges = [];           // custom climb ledges & no-climb damage blockers
   const pickupsXZ = [];
   const instances = [];        // {prefab, group, options}
@@ -209,7 +211,7 @@ export function buildVillage(scene, opts = {}) {
   const ctx = {
     scene, rand, roots,
     colliders, circles, buildingProfiles, minimapRects, ropes, flags, ledges, pickupsXZ, instances,
-    addCollider, addCircle, surfaceHeightAt,
+    addCollider, addCircle, surfaceHeightAt, terrainHeightAt: rawTerrainHeightAt,
     addTerrainOpening(x, z, w, d, ry = 0) {
       terrainOpenings.push({ cx: x, cz: z, hw: w / 2, hd: d / 2, ry, cos: Math.cos(ry), sin: Math.sin(ry) });
     },
@@ -225,6 +227,15 @@ export function buildVillage(scene, opts = {}) {
       return line;
     },
     addFlag(flag) { flags.push(flag); return flag; },
+    addPole(pole) {
+      const p = {
+        tilt: 0, stress: 0, toppled: false, fallAng: 0, fallVel: 0,
+        fallDirX: 1, fallDirZ: 0, shakeT: 0,
+        ...pole,
+      };
+      poles.push(p);
+      return p;
+    },
     addLedge(ledge) { ledges.push(ledge); return ledge; },
     addPickup(x, z) { pickupsXZ.push({ x, z }); },
   };
@@ -251,7 +262,8 @@ export function buildVillage(scene, opts = {}) {
     const o = { ...def.defaults, ...obj };
     const g = new THREE.Group();
     g.name = obj.prefab;
-    const elevated = cat !== 'traversal' && cat !== 'pickups';
+    const isPolyline = Array.isArray(o.points);
+    const elevated = !isPolyline && cat !== 'traversal' && cat !== 'pickups';
     const elev = elevated
       ? (Number.isFinite(o.elev) ? o.elev : rawTerrainHeightAt(o.x ?? 0, o.z ?? 0))
       : 0;
@@ -260,8 +272,8 @@ export function buildVillage(scene, opts = {}) {
       ? ['all']
       : (Array.isArray(obj.noClimb) && obj.noClimb.length ? obj.noClimb : null);
     const profStart = buildingProfiles.length;
-    g.position.set(o.x ?? 0, elev, o.z ?? 0);
-    g.rotation.y = o.ry ?? 0;
+    g.position.set(isPolyline ? 0 : (o.x ?? 0), elev, isPolyline ? 0 : (o.z ?? 0));
+    g.rotation.y = isPolyline ? 0 : (o.ry ?? 0);
     g.userData = { prefab: obj.prefab, category: cat, options: o, mapIndex: i };
     (roots[cat] || roots.props).add(g);
     def.build(o, g);
@@ -778,6 +790,7 @@ export function buildVillage(scene, opts = {}) {
     pickupsXZ,
     ropes,
     flags,
+    poles,
     ledges,
     instances,
     roots,
@@ -800,6 +813,8 @@ export function buildVillage(scene, opts = {}) {
     fogFar: map.fogFar || null,
     mapName: map.name,
     mapId,
+    cells: map._stitchedCells || null,
+    isMultiCell: !!map._multiCell,
     bounds: map.bounds,
     playerSpawn: map.playerSpawn,
     defaultZombies: map.defaultZombies || 0,

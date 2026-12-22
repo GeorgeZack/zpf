@@ -8,10 +8,13 @@
 
 import * as THREE from 'three';
 import {
-  MAPS, getMap, normalizeMapId, resolveBuiltinMapId,
-  loadDraftMap, saveDraftMap, deleteDraftMap, listDraftMapIds,
+  MAPS, getMap, getSingleMap, normalizeMapId, resolveBuiltinMapId,
+  loadDraftMap, saveDraftMap, deleteDraftMap, listDraftMapIds, listAllMapIds,
+  getCellNeighbors, getConnectedCells, isCompositeMap,
 } from './map.js';
+import { normalizeNeighborEntry } from './stitch.js';
 import { buildVillage } from './world.js';
+import { WALL_PATH_STYLES, WALL_NODE_TYPES, classifyWallPathNodes } from './prefabs.js';
 import { buildClimbTargets } from './ledges.js';
 import { colliderLocalToWorldPoint } from './collision.js';
 import {
@@ -119,6 +122,11 @@ ledgesOverlayGroup.name = 'LedgesOverlay';
 ledgesOverlayGroup.visible = false;
 scene.add(ledgesOverlayGroup);
 let showLedges = false;
+const neighborsOverlayGroup = new THREE.Group();
+neighborsOverlayGroup.name = 'NeighborsOverlay';
+neighborsOverlayGroup.visible = true;
+scene.add(neighborsOverlayGroup);
+let showNeighbors = true;
 const brushGroup = new THREE.Group();
 brushGroup.name = 'BrushRing';
 brushGroup.visible = false;
@@ -129,6 +137,12 @@ scene.add(ghostRoot);
 const drawRoot = new THREE.Group();
 drawRoot.name = 'DrawPreview';
 scene.add(drawRoot);
+const pathDrawRoot = new THREE.Group();
+pathDrawRoot.name = 'PathDrawPreview';
+scene.add(pathDrawRoot);
+const pathHandlesRoot = new THREE.Group();
+pathHandlesRoot.name = 'PathHandles';
+scene.add(pathHandlesRoot);
 const scatterRoot = new THREE.Group();
 scatterRoot.name = 'ScatterPreview';
 scene.add(scatterRoot);
@@ -187,14 +201,17 @@ const TERRAIN_MIN = -8, TERRAIN_MAX = 30;
 // --- expanded map tools state
 let paletteCategoryFilter = 'all';
 let clipboard = null;
-let drawMode = 'wall';
+let drawMode = 'wallpath';
 let drawState = null;
+let pathDrawState = null; // { mode: 'wallpath', style, points: [[x,z],...], extendIdx: null|number, lastClickT, lastClickPt }
+let drawPathStyle = 'stone';
 let scatterPrefab = null;
 let scatterState = null;
 const scatterBrush = { size: 6, density: 0.45, randomRotation: true, randomScale: false };
 let ghost = null;
 let drawPreviewLine = null;
 let playWindow = null;
+let playWindowMulti = false;
 const layerVisibility = { buildings: true, structures: true, tunnels: true, interior: true, props: true, traversal: true, pickups: true };
 
 // shared marker geometries / materials (owned by the editor)
@@ -258,6 +275,14 @@ function ensureMapShape(m) {
   if (!m.playerSpawn) m.playerSpawn = { x: 0, z: 8, yaw: 0 };
   if (!m.groundPaint) m.groundPaint = { strokes: [] };
   if (!Array.isArray(m.groundPaint.strokes)) m.groundPaint.strokes = [];
+  if (m.neighbors != null) {
+    if (Array.isArray(m.neighbors)) {
+      m.neighbors = m.neighbors.map(normalizeNeighborEntry).filter(Boolean);
+      if (!m.neighbors.length) delete m.neighbors;
+    } else {
+      delete m.neighbors;
+    }
+  }
   if (m.terrain && (!Array.isArray(m.terrain.heights) || !(m.terrain.nx > 1) || !(m.terrain.nz > 1))) delete m.terrain;
   return m;
 }
@@ -574,6 +599,7 @@ function rebuildWorld() {
   rebuildHerbMarkers();
   rebuildSpawnMarkers();
   rebuildLedgesOverlay();
+  rebuildNeighborsOverlay();
   buildGrid();
   applyLayerVisibility();
   refreshSelectionOutline();
@@ -661,6 +687,281 @@ function rebuildLedgesOverlay() {
   addLines(blockedPts, 0xff4646, 0.95, 914);
 }
 
+// ---------------------------------------------------------------- multi-cell neighbor helpers & seam overlay
+function getLiveNeighborOpts() {
+  return { preferDraft: true, overrideMaps: map ? { [currentMapId]: map } : undefined };
+}
+
+function setShowNeighbors(on) {
+  showNeighbors = !!on;
+  const el = $('neighborsToggle');
+  if (el) el.checked = showNeighbors;
+  neighborsOverlayGroup.visible = showNeighbors;
+  rebuildNeighborsOverlay();
+  markDirtyRender();
+}
+
+function makeNeighborLabelSprite(title, sub) {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = 'rgba(13, 21, 30, 0.78)';
+  ctx.strokeStyle = 'rgba(99, 210, 255, 0.72)';
+  ctx.lineWidth = 4;
+  ctx.fillRect(6, 6, c.width - 12, c.height - 12);
+  ctx.strokeRect(6, 6, c.width - 12, c.height - 12);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#d8f1ff';
+  ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+  ctx.fillText(title, c.width / 2, 48);
+  ctx.fillStyle = '#8ec5df';
+  ctx.font = '24px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillText(sub, c.width / 2, 90);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+  const sp = new THREE.Sprite(mat);
+  sp.renderOrder = 930;
+  return sp;
+}
+
+function describeNeighborRelation(cb, nb, dx, dz) {
+  const tol = 2.0;
+  const xOverlap = Math.min(cb.maxX, nb.maxX) - Math.max(cb.minX, nb.minX);
+  const zOverlap = Math.min(cb.maxZ, nb.maxZ) - Math.max(cb.minZ, nb.minZ);
+  if (zOverlap > 1 && Math.abs(nb.maxX - cb.minX) <= tol) return `West seam @ x=${round3(cb.minX)}`;
+  if (zOverlap > 1 && Math.abs(nb.minX - cb.maxX) <= tol) return `East seam @ x=${round3(cb.maxX)}`;
+  if (xOverlap > 1 && Math.abs(nb.maxZ - cb.minZ) <= tol) return `North seam @ z=${round3(cb.minZ)}`;
+  if (xOverlap > 1 && Math.abs(nb.minZ - cb.maxZ) <= tol) return `South seam @ z=${round3(cb.maxZ)}`;
+  if (xOverlap > 0 && zOverlap > 0) return `Overlaps (${Math.round(xOverlap)}×${Math.round(zOverlap)} m)`;
+  if (dx || dz) return `Offset (${round3(dx)}, ${round3(dz)})`;
+  return `${Math.round(nb.maxX - nb.minX)}×${Math.round(nb.maxZ - nb.minZ)} m`;
+}
+
+function rebuildNeighborsOverlay() {
+  while (neighborsOverlayGroup.children.length) {
+    const ch = neighborsOverlayGroup.children.pop();
+    disposeTree(ch);
+  }
+  if (!showNeighbors || !map || isCompositeMap(map)) return;
+  const connected = getConnectedCells(currentMapId, getLiveNeighborOpts());
+  if (connected.length <= 1) return;
+
+  const cb = map.bounds;
+  const borderPts = [];
+  const seamPts = [];
+  const footprintPts = [];
+  const roadPts = [];
+  const BORDER_BAND = 52; // metres outside current cell to preview neighbor geometry
+
+  const pushRect = (arr, x0, z0, x1, z1, y) => {
+    arr.push(x0, y, z0, x1, y, z0, x1, y, z0, x1, y, z1, x1, y, z1, x0, y, z1, x0, y, z1, x0, y, z0);
+  };
+  const pushRotRect = (arr, cx, cz, hw, hd, ry, y) => {
+    const c = Math.cos(ry || 0), s = Math.sin(ry || 0);
+    const pt = (lx, lz) => [cx + lx * c + lz * s, cz - lx * s + lz * c];
+    const p0 = pt(-hw, -hd), p1 = pt(hw, -hd), p2 = pt(hw, hd), p3 = pt(-hw, hd);
+    arr.push(
+      p0[0], y, p0[1], p1[0], y, p1[1],
+      p1[0], y, p1[1], p2[0], y, p2[1],
+      p2[0], y, p2[1], p3[0], y, p3[1],
+      p3[0], y, p3[1], p0[0], y, p0[1],
+    );
+  };
+  const nearCurrent = (x, z, pad = BORDER_BAND) => (
+    x >= cb.minX - pad && x <= cb.maxX + pad && z >= cb.minZ - pad && z <= cb.maxZ + pad
+  );
+
+  for (let ci = 1; ci < connected.length; ci++) {
+    const entry = connected[ci];
+    const nm = entry.map;
+    if (!nm?.bounds) continue;
+    const dx = entry.dx || 0, dz = entry.dz || 0;
+    const nb = {
+      minX: nm.bounds.minX + dx,
+      maxX: nm.bounds.maxX + dx,
+      minZ: nm.bounds.minZ + dz,
+      maxZ: nm.bounds.maxZ + dz,
+    };
+    const yBase = 0.35;
+    pushRect(borderPts, nb.minX, nb.minZ, nb.maxX, nb.maxZ, yBase);
+
+    // Highlight shared seam segment(s) with current cell in bright green
+    const tol = 2.0;
+    const x0 = Math.max(cb.minX, nb.minX), x1 = Math.min(cb.maxX, nb.maxX);
+    const z0 = Math.max(cb.minZ, nb.minZ), z1 = Math.min(cb.maxZ, nb.maxZ);
+    let labelX = (nb.minX + nb.maxX) * 0.5;
+    let labelZ = (nb.minZ + nb.maxZ) * 0.5;
+    if (z1 > z0 + 1 && Math.abs(nb.maxX - cb.minX) <= tol) {
+      seamPts.push(cb.minX, yBase + 0.25, z0, cb.minX, yBase + 0.25, z1);
+      labelX = cb.minX - Math.min(28, (nb.maxX - nb.minX) * 0.25);
+      labelZ = (z0 + z1) * 0.5;
+    } else if (z1 > z0 + 1 && Math.abs(nb.minX - cb.maxX) <= tol) {
+      seamPts.push(cb.maxX, yBase + 0.25, z0, cb.maxX, yBase + 0.25, z1);
+      labelX = cb.maxX + Math.min(28, (nb.maxX - nb.minX) * 0.25);
+      labelZ = (z0 + z1) * 0.5;
+    } else if (x1 > x0 + 1 && Math.abs(nb.maxZ - cb.minZ) <= tol) {
+      seamPts.push(x0, yBase + 0.25, cb.minZ, x1, yBase + 0.25, cb.minZ);
+      labelX = (x0 + x1) * 0.5;
+      labelZ = cb.minZ - Math.min(28, (nb.maxZ - nb.minZ) * 0.25);
+    } else if (x1 > x0 + 1 && Math.abs(nb.minZ - cb.maxZ) <= tol) {
+      seamPts.push(x0, yBase + 0.25, cb.maxZ, x1, yBase + 0.25, cb.maxZ);
+      labelX = (x0 + x1) * 0.5;
+      labelZ = cb.maxZ + Math.min(28, (nb.maxZ - nb.minZ) * 0.25);
+    }
+
+    // Label sprite near the shared seam
+    const label = makeNeighborLabelSprite(
+      entry.id,
+      `${Math.round(nb.maxX - nb.minX)}×${Math.round(nb.maxZ - nb.minZ)} m · ${(nm.objects || []).length} obj`
+    );
+    const labelW = clamp(Math.min(nb.maxX - nb.minX, nb.maxZ - nb.minZ) * 0.22, 18, 46);
+    label.scale.set(labelW, labelW * 0.25, 1);
+    label.position.set(labelX, 4.5, labelZ);
+    neighborsOverlayGroup.add(label);
+
+    // Lightweight wireframe footprints of neighbor objects near the shared border
+    for (const o of (nm.objects || [])) {
+      if (Array.isArray(o.points) && o.points.length >= 2) {
+        const segN = (o.closed && o.points.length >= 3) ? o.points.length : o.points.length - 1;
+        for (let si = 0; si < segN; si++) {
+          const pa = o.points[si], pb = o.points[(si + 1) % o.points.length];
+          const ax = pa[0] + dx, az = pa[1] + dz, bx = pb[0] + dx, bz = pb[1] + dz;
+          if (nearCurrent(ax, az) || nearCurrent(bx, bz)) {
+            footprintPts.push(ax, yBase + 0.15, az, bx, yBase + 0.15, bz);
+          }
+        }
+        continue;
+      }
+      if (o.prefab === 'structures.yard.fence') {
+        const ax = (o.x1 ?? 0) + dx, az = (o.z1 ?? 0) + dz;
+        const bx = (o.x2 ?? 0) + dx, bz = (o.z2 ?? 0) + dz;
+        if (nearCurrent(ax, az) || nearCurrent(bx, bz)) {
+          footprintPts.push(ax, yBase + 0.1, az, bx, yBase + 0.1, bz);
+        }
+        continue;
+      }
+      if (o.prefab === 'traversal.tightrope' || o.prefab === 'traversal.ledge') {
+        if (Array.isArray(o.from) && Array.isArray(o.to)) {
+          const ax = o.from[0] + dx, az = o.from[2] + dz;
+          const bx = o.to[0] + dx, bz = o.to[2] + dz;
+          if (nearCurrent(ax, az) || nearCurrent(bx, bz)) {
+            footprintPts.push(ax, o.from[1] || 3, az, bx, o.to[1] || 3, bz);
+          }
+        }
+        continue;
+      }
+      const ox = (o.x ?? 0) + dx, oz = (o.z ?? 0) + dz;
+      if (!nearCurrent(ox, oz)) continue;
+      const cat = o.prefab.split('.')[0];
+      if (cat !== 'buildings' && cat !== 'structures' && cat !== 'tunnels') continue;
+      const def = catalogIndex[o.prefab]?.defaults || {};
+      const w = o.w ?? def.w ?? (o.axis === 'z' ? (o.thick ?? def.thick ?? 1.2) : (o.len ?? def.len ?? 4));
+      const d = o.d ?? def.d ?? (o.axis === 'z' ? (o.len ?? def.len ?? 4) : (o.thick ?? def.thick ?? 1.2));
+      const ry = Number.isFinite(o.ry) ? o.ry : 0;
+      const oy = Number.isFinite(o.elev) ? o.elev + 0.25 : yBase + 0.15;
+      pushRotRect(footprintPts, ox, oz, w * 0.5, d * 0.5, ry, oy);
+    }
+
+    // Neighbor road ribbons near the border (for seamless road alignment!)
+    if (nm.groundShapes?.ribbons) {
+      for (const rib of nm.groundShapes.ribbons) {
+        const pts = rib.pts;
+        if (!Array.isArray(pts) || pts.length < 2) continue;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const ax = pts[i][0] + dx, az = pts[i][1] + dz;
+          const bx = pts[i + 1][0] + dx, bz = pts[i + 1][1] + dz;
+          if (nearCurrent(ax, az, BORDER_BAND + 12) || nearCurrent(bx, bz, BORDER_BAND + 12)) {
+            roadPts.push(ax, yBase + 0.12, az, bx, yBase + 0.12, bz);
+          }
+        }
+      }
+    }
+  }
+
+  const addLines = (pts, color, opacity, order) => {
+    if (!pts.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
+      color, transparent: true, opacity, depthTest: false, depthWrite: false,
+    }));
+    ls.renderOrder = order;
+    neighborsOverlayGroup.add(ls);
+  };
+  addLines(borderPts, 0x63d2ff, 0.72, 902);
+  addLines(footprintPts, 0x8adfff, 0.42, 903);
+  addLines(roadPts, 0xf5c96e, 0.55, 904);
+  addLines(seamPts, 0x52ff9a, 0.96, 906);
+}
+
+function connectNeighborCell(targetId, dx = 0, dz = 0) {
+  const canonical = resolveBuiltinMapId(targetId) || normalizeMapId(targetId);
+  if (!canonical || canonical === currentMapId) return;
+  if (isCompositeMap(canonical)) {
+    showToast('Cannot connect a stitched composite map — connect individual cells instead', true);
+    return;
+  }
+  if (!Array.isArray(map.neighbors)) map.neighbors = [];
+  const nx = Number.isFinite(Number(dx)) ? round3(Number(dx)) : 0;
+  const nz = Number.isFinite(Number(dz)) ? round3(Number(dz)) : 0;
+  const existing = map.neighbors.find((n) => (resolveBuiltinMapId(n.id) || normalizeMapId(n.id)) === canonical);
+  if (existing) {
+    existing.id = canonical; existing.dx = nx; existing.dz = nz;
+  } else {
+    map.neighbors.push({ id: canonical, dx: nx, dz: nz });
+  }
+  if (!showNeighbors) setShowNeighbors(true);
+  else rebuildNeighborsOverlay();
+  refreshInspector();
+  updateTopbar();
+  pushHistory(`Connect cell ${canonical}`);
+  showToast(`Connected cell: ${canonical}`);
+}
+
+function unlinkNeighborCell(targetId) {
+  const canonical = resolveBuiltinMapId(targetId) || normalizeMapId(targetId);
+  let changedSelf = false;
+  if (Array.isArray(map.neighbors)) {
+    const before = map.neighbors.length;
+    map.neighbors = map.neighbors.filter((n) => (resolveBuiltinMapId(n.id) || normalizeMapId(n.id)) !== canonical);
+    if (!map.neighbors.length) delete map.neighbors;
+    changedSelf = (map.neighbors?.length || 0) !== before;
+  }
+  // If the neighbor cell also holds a reciprocal link to currentMapId, remove
+  // it from that cell's draft so the unlink actually disconnects both directions.
+  const other = getSingleMap(canonical, { preferDraft: true });
+  if (other && Array.isArray(other.neighbors)) {
+    const filtered = other.neighbors
+      .map(normalizeNeighborEntry)
+      .filter((n) => n && (resolveBuiltinMapId(n.id) || normalizeMapId(n.id)) !== currentMapId);
+    if (filtered.length !== other.neighbors.length) {
+      const updated = clone(other);
+      if (filtered.length) updated.neighbors = filtered;
+      else delete updated.neighbors;
+      const otherBuiltin = resolveBuiltinMapId(canonical);
+      updated._baseRevision = otherBuiltin ? MAPS[otherBuiltin].revision : undefined;
+      saveDraftMap(canonical, updated);
+    }
+  }
+  rebuildNeighborsOverlay();
+  refreshInspector();
+  updateTopbar();
+  if (changedSelf) pushHistory(`Unlink cell ${canonical}`);
+  showToast(`Disconnected cell: ${canonical}`);
+}
+
+function jumpToNeighborCell(targetId) {
+  const canonical = resolveBuiltinMapId(targetId) || normalizeMapId(targetId);
+  if (!canonical || canonical === currentMapId) return;
+  if (dirty) {
+    if (!confirm(`Save changes to "${currentMapId}" and switch to "${canonical}"?`)) return;
+    if (!saveCurrent()) return;
+  }
+  loadMap(canonical);
+}
+
 function applyLayerVisibility() {
   if (!map) return;
   map.objects.forEach((o, i) => {
@@ -709,6 +1010,126 @@ function refreshSelectionOutline() {
     ring.renderOrder = 995;
     selectionRoot.add(ring);
   }
+  rebuildPathHandles();
+}
+
+// ---------------------------------------------------------------- polyline path handles (SVG-style nodes)
+const pathNodeGeo = new THREE.SphereGeometry(0.45, 10, 8);
+const pathMidGeo = new THREE.OctahedronGeometry(0.32, 0);
+const pathHandleMats = {
+  start: new THREE.MeshBasicMaterial({ color: 0x52ff9a, depthTest: false, transparent: true, opacity: 0.96 }),
+  node: new THREE.MeshBasicMaterial({ color: 0xffd24a, depthTest: false, transparent: true, opacity: 0.95 }),
+  inner: new THREE.MeshBasicMaterial({ color: 0xff9154, depthTest: false, transparent: true, opacity: 0.95 }),
+  tower: new THREE.MeshBasicMaterial({ color: 0xc078ff, depthTest: false, transparent: true, opacity: 0.96 }),
+  straight: new THREE.MeshBasicMaterial({ color: 0xb8d8ff, depthTest: false, transparent: true, opacity: 0.92 }),
+  mid: new THREE.MeshBasicMaterial({ color: 0x38f2ff, depthTest: false, transparent: true, opacity: 0.92 }),
+  line: new THREE.LineBasicMaterial({ color: 0xffd24a, depthTest: false, transparent: true, opacity: 0.95 }),
+  dir: new THREE.LineBasicMaterial({ color: 0x52ff9a, depthTest: false, transparent: true, opacity: 0.92 }),
+};
+
+function isPolylineObj(o) {
+  return !!(o && Array.isArray(o.points));
+}
+
+function pathNodeScale() {
+  return clamp(camDist * 0.014, 0.55, 2.8);
+}
+
+function scalePathHandles() {
+  if (!pathHandlesRoot.children.length) return;
+  const s = pathNodeScale();
+  for (const ch of pathHandlesRoot.children) {
+    if (ch.userData?.isPathHandleMesh) ch.scale.setScalar(s);
+  }
+}
+
+function rebuildPathHandles() {
+  while (pathHandlesRoot.children.length) {
+    const ch = pathHandlesRoot.children.pop();
+    if (ch.isLine || ch.isLineSegments) ch.geometry?.dispose?.();
+  }
+  if (!map || selection.size !== 1 || selectedHandle) return;
+  const idx = [...selection][0];
+  const o = map.objects[idx];
+  if (!isPolylineObj(o) || o.points.length < 2) return;
+
+  const pts = o.points;
+  const closed = !!o.closed && pts.length >= 3;
+  const styleSpec = WALL_PATH_STYLES[o.style] || WALL_PATH_STYLES.stone;
+  const yOff = (Number.isFinite(o.h) ? o.h : styleSpec.h) + 0.45;
+  const fixedElev = Number.isFinite(o.elev) ? o.elev : null;
+  const yAt = (x, z) => (fixedElev !== null ? fixedElev : rawTerrainH(x, z)) + yOff;
+  const s = pathNodeScale();
+
+  // Centerline + direction arrows & right-hand (+Z outward face) ticks
+  const segCount = closed ? pts.length : pts.length - 1;
+  const linePos = [];
+  const dirPos = [];
+  for (let i = 0; i < segCount; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const ay = yAt(a[0], a[1]), by = yAt(b[0], b[1]);
+    linePos.push(a[0], ay, a[1], b[0], by, b[1]);
+    const dx = b[0] - a[0], dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len > 0.6) {
+      const ux = dx / len, uz = dz / len;
+      // Right-hand side of travel (+Z in local segment coords) = (-uz, ux)
+      const rx = -uz, rz = ux;
+      const mx = (a[0] + b[0]) * 0.5, mz = (a[1] + b[1]) * 0.5;
+      const my = (ay + by) * 0.5 + 0.06;
+      const aw = Math.min(0.65, len * 0.16);
+      // Forward arrowhead chevron
+      const tipX = mx + ux * aw * 0.6, tipZ = mz + uz * aw * 0.6;
+      const backX = mx - ux * aw * 0.4, backZ = mz - uz * aw * 0.4;
+      dirPos.push(
+        tipX, my, tipZ, backX + rx * aw * 0.48, my, backZ + rz * aw * 0.48,
+        tipX, my, tipZ, backX - rx * aw * 0.48, my, backZ - rz * aw * 0.48,
+      );
+      // Short outward-facing normal tick on right (+Z) side
+      dirPos.push(mx, my, mz, mx + rx * (aw * 0.9), my, mz + rz * (aw * 0.9));
+
+      // Midpoint '+' insert handle
+      const midMesh = new THREE.Mesh(pathMidGeo, pathHandleMats.mid);
+      midMesh.position.set(mx, my, mz);
+      midMesh.scale.setScalar(s);
+      midMesh.renderOrder = 996;
+      midMesh.userData = { isPathHandleMesh: true, handle: { kind: 'pathMid', mapIndex: idx, afterIndex: i } };
+      pathHandlesRoot.add(midMesh);
+    }
+  }
+  if (linePos.length) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(linePos, 3));
+    const ls = new THREE.LineSegments(geo, pathHandleMats.line);
+    ls.renderOrder = 994;
+    pathHandlesRoot.add(ls);
+  }
+  if (dirPos.length) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(dirPos, 3));
+    const ls = new THREE.LineSegments(geo, pathHandleMats.dir);
+    ls.renderOrder = 995;
+    pathHandlesRoot.add(ls);
+  }
+
+  // Vertex node handles (color-coded by smart node role: end / outer / inner / tower / straight)
+  const nodeInfos = classifyWallPathNodes(pts, closed);
+  for (let vi = 0; vi < pts.length; vi++) {
+    const [vx, vz] = pts[vi];
+    const info = nodeInfos[vi];
+    const kind = info?.kind || 'outer';
+    const mat = kind === 'end' ? pathHandleMats.start
+      : kind === 'inner' ? pathHandleMats.inner
+      : kind === 'tower' ? pathHandleMats.tower
+      : (kind === 'straight' || kind === 'flush') ? pathHandleMats.straight
+      : pathHandleMats.node;
+    const m = new THREE.Mesh(pathNodeGeo, mat);
+    m.position.set(vx, yAt(vx, vz) + 0.08, vz);
+    m.scale.setScalar(kind === 'tower' ? s * 1.25 : s);
+    m.renderOrder = 998;
+    m.userData = { isPathHandleMesh: true, handle: { kind: 'pathNode', mapIndex: idx, nodeIndex: vi } };
+    pathHandlesRoot.add(m);
+  }
 }
 
 // ---------------------------------------------------------------- history / save
@@ -740,12 +1161,31 @@ function resetHistory() {
   updateTopbar();
 }
 
+function restoreSelectionAfterHistory(prevSel) {
+  const next = new Set();
+  for (const [idx, prefab] of prevSel) {
+    if (map.objects[idx] && map.objects[idx].prefab === prefab) next.add(idx);
+  }
+  selection = next;
+  selectedHandle = null;
+}
+
 function undo() {
+  if (pathDrawState) {
+    if (pathDrawState.points.length > 1) {
+      pathDrawState.points.pop();
+      updatePathDrawPreview(pointerWorld, shiftHeld);
+    } else {
+      cancelPathDraw();
+    }
+    return;
+  }
   if (historyIdx <= 0) return;
   if (paintState) return;
+  const prevSel = [...selection].map((i) => [i, map.objects[i]?.prefab]);
   historyIdx--;
   map = ensureMapShape(clone(history[historyIdx]));
-  selection.clear(); selectedHandle = null;
+  restoreSelectionAfterHistory(prevSel);
   rebuildWorld();
   refreshInspector();
   markDirtyFromSnapshot();
@@ -754,11 +1194,13 @@ function undo() {
 }
 
 function redo() {
+  if (pathDrawState) return;
   if (historyIdx >= history.length - 1) return;
   if (paintState) return;
+  const prevSel = [...selection].map((i) => [i, map.objects[i]?.prefab]);
   historyIdx++;
   map = ensureMapShape(clone(history[historyIdx]));
-  selection.clear(); selectedHandle = null;
+  restoreSelectionAfterHistory(prevSel);
   rebuildWorld();
   refreshInspector();
   markDirtyFromSnapshot();
@@ -769,6 +1211,16 @@ function redo() {
 function updateTopbar() {
   $('undoBtn').disabled = historyIdx <= 0;
   $('redoBtn').disabled = historyIdx >= history.length - 1;
+  const pwBtn = $('playWorldBtn');
+  if (pwBtn && map) {
+    const connected = getConnectedCells(currentMapId, getLiveNeighborOpts());
+    const n = connected.length;
+    pwBtn.textContent = n > 1 ? `Play World (${n})` : 'Play World';
+    pwBtn.classList.toggle('has-neighbors', n > 1);
+    pwBtn.title = n > 1
+      ? `Save draft and play ${n} connected cells together: ${connected.map((c) => c.id).join(', ')}`
+      : 'Save draft and play in multi-cell mode (connect neighbors in the Map Inspector)';
+  }
   updateSaveState();
 }
 
@@ -837,6 +1289,7 @@ function refreshMapSelect() {
 
 function loadMap(id, opts = {}) {
   if (interiorFocus) exitInteriorFocus(true);
+  if (pathDrawState) { pathDrawState = null; clearPathDrawPreview(); }
   const key = normalizeMapId(id);
   const builtin = resolveBuiltinMapId(key);
   const canonical = builtin || key;
@@ -886,7 +1339,8 @@ function saveCurrent() {
     updateTopbar();
     refreshMapSelect();
     if (playWindow && !playWindow.closed) {
-      try { playWindow.location.href = `./?map=${encodeURIComponent(currentMapId)}&draft=1&t=${Date.now()}`; } catch { /* ignore */ }
+      const multiQ = playWindowMulti ? '&multi=1' : '';
+      try { playWindow.location.href = `./?map=${encodeURIComponent(currentMapId)}&draft=1${multiQ}&t=${Date.now()}`; } catch { /* ignore */ }
     }
     showToast(`Saved draft: ${currentMapId}`);
     return true;
@@ -949,8 +1403,23 @@ function importText(text, filename) {
 }
 
 function playMap() {
+  playWindowMulti = false;
   if (!saveCurrent()) return;
   const url = `./?map=${encodeURIComponent(currentMapId)}&draft=1&t=${Date.now()}`;
+  if (playWindow && !playWindow.closed) {
+    try { playWindow.location.href = url; playWindow.focus(); return; } catch { /* reopen below */ }
+  }
+  playWindow = window.open(url, '_blank');
+}
+
+function playWorld() {
+  playWindowMulti = true;
+  if (!saveCurrent()) return;
+  const connected = getConnectedCells(currentMapId, getLiveNeighborOpts());
+  if (connected.length <= 1) {
+    showToast('No neighbor cells linked yet — launching single cell (connect neighbors in Map Inspector)');
+  }
+  const url = `./?map=${encodeURIComponent(currentMapId)}&draft=1&multi=1&t=${Date.now()}`;
   if (playWindow && !playWindow.closed) {
     try { playWindow.location.href = url; playWindow.focus(); return; } catch { /* reopen below */ }
   }
@@ -1011,6 +1480,7 @@ function revertMap() {
 
 // ---------------------------------------------------------------- object helpers
 function rotationRule(prefab) {
+  if (prefab === 'structures.path.wall') return 'polyline';
   if (prefab.startsWith('buildings.')) return 'fine';
   if (prefab.startsWith('interior.')) return 'fine';
   if (prefab.startsWith('tunnels.')) return 'fine';
@@ -1035,6 +1505,11 @@ function rotationRule(prefab) {
 }
 
 function objectCenter(o) {
+  if (Array.isArray(o.points) && o.points.length) {
+    let sx = 0, sz = 0;
+    for (const p of o.points) { sx += p[0]; sz += p[1]; }
+    return { x: sx / o.points.length, z: sz / o.points.length };
+  }
   if (o.prefab === 'structures.yard.fence') {
     return { x: ((o.x1 ?? 0) + (o.x2 ?? 0)) / 2, z: ((o.z1 ?? 0) + (o.z2 ?? 0)) / 2 };
   }
@@ -1046,7 +1521,9 @@ function objectCenter(o) {
 
 function translateObject(o, dx, dz) {
   if (dx === 0 && dz === 0) return;
-  if (o.prefab === 'structures.yard.fence') {
+  if (Array.isArray(o.points)) {
+    o.points = o.points.map((p) => [round3(p[0] + dx), round3(p[1] + dz), ...p.slice(2)]);
+  } else if (o.prefab === 'structures.yard.fence') {
     o.x1 = round3((o.x1 ?? 0) + dx); o.z1 = round3((o.z1 ?? 0) + dz);
     o.x2 = round3((o.x2 ?? 0) + dx); o.z2 = round3((o.z2 ?? 0) + dz);
   } else if ((o.prefab === 'traversal.tightrope' || o.prefab === 'traversal.ledge') && Array.isArray(o.from) && Array.isArray(o.to)) {
@@ -1077,6 +1554,15 @@ function rotateObject(o, direction) {
     const a = rotatePointAround(o.x1 ?? 0, o.z1 ?? 0, cx, cz, direction * Math.PI / 2);
     const b = rotatePointAround(o.x2 ?? 0, o.z2 ?? 0, cx, cz, direction * Math.PI / 2);
     o.x1 = round3(a.x); o.z1 = round3(a.z); o.x2 = round3(b.x); o.z2 = round3(b.z);
+    return true;
+  }
+  if (rule === 'polyline' && Array.isArray(o.points) && o.points.length) {
+    const c = objectCenter(o);
+    const angle = direction * rad(rotSnapDeg);
+    o.points = o.points.map((p) => {
+      const r = rotatePointAround(p[0], p[1], c.x, c.z, angle);
+      return [round3(r.x), round3(r.z), ...p.slice(2)];
+    });
     return true;
   }
   if (rule === 'points' && Array.isArray(o.from) && Array.isArray(o.to)) {
@@ -1121,7 +1607,13 @@ function createObjectAt(prefabId, x, z, alreadySnapped = false) {
   const def = clone(meta.defaults || {});
   const p = alreadySnapped ? { x, z } : clampToBounds(snapValue(x), snapValue(z));
   const o = { prefab: prefabId };
-  if (prefabId === 'structures.yard.fence') {
+  if (prefabId === 'structures.path.wall') {
+    const basePts = Array.isArray(def.points) ? def.points : [[-6, 0], [0, 0], [6, 4]];
+    o.style = def.style || drawPathStyle || 'stone';
+    o.points = basePts.map((pt) => [round3(p.x + pt[0]), round3(p.z + pt[1])]);
+    o.closed = !!def.closed;
+    o.cornerPosts = def.cornerPosts !== false;
+  } else if (prefabId === 'structures.yard.fence') {
     const cx = ((def.x1 ?? 0) + (def.x2 ?? 4)) / 2;
     const cz = ((def.z1 ?? 0) + (def.z2 ?? 0)) / 2;
     o.x1 = round3(p.x + (def.x1 ?? 0) - cx);
@@ -1398,6 +1890,52 @@ function renderMapInspector() {
   const snaps = loadSnaps();
   const views = loadViews();
   const layerKeys = ['buildings', 'structures', 'tunnels', 'interior', 'props', 'traversal', 'pickups'];
+  const composite = isCompositeMap(map);
+  const directNeighbors = composite ? [] : getCellNeighbors(currentMapId, getLiveNeighborOpts());
+  const connectedCells = getConnectedCells(currentMapId, getLiveNeighborOpts());
+  const linkedIds = new Set([currentMapId, ...directNeighbors.map((n) => n.id)]);
+  const availableToLink = listAllMapIds()
+    .map((id) => resolveBuiltinMapId(id) || normalizeMapId(id))
+    .filter((id, idx, arr) => arr.indexOf(id) === idx && !linkedIds.has(id) && !isCompositeMap(id));
+  const neighborsSectionHtml = composite
+    ? `
+    <div class="insp-section">
+      <div class="insp-section-title">Composite World Cells (${(map.cells || []).length})</div>
+      <div class="field-note" style="margin-top:0;margin-bottom:6px">This is a stitched world map. Edit its individual cells for fast laptop editing — your drafts auto-stitch into this map and into Play World.</div>
+      <div class="snapshot-list">
+        ${(map.cells || []).map((cid) => {
+          const cm = getSingleMap(cid, { preferDraft: true });
+          return `<div class="neighbor-row"><div class="neighbor-info"><span class="neighbor-id">${escapeHtml(cid)}</span><span class="neighbor-meta">${escapeHtml(cm?.name || cid)}</span></div><button data-action="open-neighbor" data-cell-id="${escapeHtml(cid)}">Edit cell</button></div>`;
+        }).join('')}
+      </div>
+    </div>`
+    : `
+    <div class="insp-section">
+      <div class="insp-section-title">Connected Cells (World · ${connectedCells.length})</div>
+      <div class="snapshot-list">
+        ${directNeighbors.length ? directNeighbors.map((nb) => {
+          const nm = getSingleMap(nb.id, { preferDraft: true });
+          const nbBounds = nm?.bounds ? {
+            minX: nm.bounds.minX + nb.dx, maxX: nm.bounds.maxX + nb.dx,
+            minZ: nm.bounds.minZ + nb.dz, maxZ: nm.bounds.maxZ + nb.dz,
+          } : null;
+          const rel = nbBounds ? describeNeighborRelation(b, nbBounds, nb.dx, nb.dz) : '';
+          const tag = nb.implicit ? ' · linked from neighbor' : '';
+          return `<div class="neighbor-row"><div class="neighbor-info"><span class="neighbor-id" title="${escapeHtml(nm?.name || nb.id)}">${escapeHtml(nb.id)}</span><span class="neighbor-meta">${escapeHtml(rel + tag)}</span></div><button data-action="open-neighbor" data-cell-id="${escapeHtml(nb.id)}" title="Save &amp; switch editor to this cell">Open</button><button data-action="unlink-neighbor" data-cell-id="${escapeHtml(nb.id)}" class="danger-ghost" title="Disconnect cell">✕</button></div>`;
+        }).join('') : '<span class="lint-empty">No connected neighbor cells yet.</span>'}
+      </div>
+      ${availableToLink.length ? `
+      <div class="neighbor-add-grid">
+        <div class="field wide"><label>Add neighbor cell</label><select id="neighborAddSelect">${availableToLink.map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`).join('')}</select></div>
+        <div class="field"><label>Offset X (m)</label><input id="neighborAddDx" type="number" step="1" value="0"></div>
+        <div class="field"><label>Offset Z (m)</label><input id="neighborAddDz" type="number" step="1" value="0"></div>
+      </div>
+      <div class="insp-actions" style="margin-top:6px">
+        <button data-action="connect-neighbor">+ Connect cell</button>
+        ${connectedCells.length > 1 ? `<button data-action="play-world">Play World (${connectedCells.length})</button>` : ''}
+      </div>` : (connectedCells.length > 1 ? `<div class="insp-actions" style="margin-top:6px"><button data-action="play-world">Play World (${connectedCells.length})</button></div>` : '')}
+      <div class="field-note">Edit one cell at a time, then click <b>Play World</b> to walk seamlessly across connected cells using each cell's latest draft. Leave offsets at 0 when cells share world metres.</div>
+    </div>`;
   inspectorEl.innerHTML = `
     <div class="insp-section">
       <div class="insp-pill">Map</div>
@@ -1417,6 +1955,7 @@ function renderMapInspector() {
       </div>
       <div class="field-note">Changing bounds resizes the editable ground paint canvas. Existing strokes stay in world space.</div>
     </div>
+    ${neighborsSectionHtml}
     <div class="insp-section">
       <div class="insp-section-title">Player spawn</div>
       <div class="field-grid">
@@ -1486,6 +2025,10 @@ function optionKeysFor(o) {
   keys.delete('x1'); keys.delete('z1'); keys.delete('x2'); keys.delete('z2');
   keys.delete('axis'); keys.delete('elev');
   keys.delete('noClimb'); keys.delete('climbable');
+  if (o.prefab === 'structures.path.wall') {
+    keys.delete('points'); keys.delete('style'); keys.delete('closed');
+    keys.delete('cornerPosts'); keys.delete('h'); keys.delete('thick');
+  }
   if (o.prefab === 'traversal.ledge') {
     keys.delete('flip'); keys.delete('mantle'); keys.delete('block'); keys.delete('visible');
   }
@@ -1502,7 +2045,16 @@ function renderObjectInspector(idx) {
   const def = meta.defaults || {};
   const rule = rotationRule(o.prefab);
   const cat = o.prefab.split('.')[0];
-  const hasXY = !['structures.yard.fence', 'traversal.tightrope', 'traversal.ledge'].includes(o.prefab);
+  const hasXY = !['structures.yard.fence', 'structures.path.wall', 'traversal.tightrope', 'traversal.ledge'].includes(o.prefab);
+  const LEGACY_WALL_STYLE_MAP = {
+    'structures.fortification.wall': 'stone',
+    'structures.fortification.palisadeWall': 'palisade',
+    'structures.fortification.ruinedWall': 'ruined',
+    'structures.fortification.quayWall': 'quay',
+    'structures.fortification.barricade': 'barricade',
+    'structures.yard.fence': 'fence',
+  };
+  const canConvertToPath = !!LEGACY_WALL_STYLE_MAP[o.prefab];
   let html = `
     <div class="insp-section">
       <div class="insp-pill">${escapeHtml(cat)}</div>
@@ -1514,6 +2066,7 @@ function renderObjectInspector(idx) {
         <button data-action="rotate-right" title="E">Rotate R</button>
         <button data-action="delete" class="danger-ghost" title="Delete">Delete</button>
       </div>
+      ${canConvertToPath ? `<div class="insp-actions" style="margin-top:6px"><button data-action="convert-to-wall-path" title="Convert this segment into an editable SVG-style polyline wall">Convert to Wall Path</button></div>` : ''}
     </div>
     <div class="insp-section">
       <div class="insp-section-title">Transform</div>
@@ -1524,6 +2077,9 @@ function renderObjectInspector(idx) {
     html += fieldNumber('Z', 'z', o.z ?? 0, { step: 0.5 });
     const elevVal = Number.isFinite(o.elev) ? round3(o.elev) : '';
     html += `<div class="field wide"><label>Elevation (m, blank = terrain)</label><input type="number" step="0.5" data-prop="elev" data-type="elev" value="${elevVal}"></div>`;
+  } else if (o.prefab === 'structures.path.wall') {
+    const elevVal = Number.isFinite(o.elev) ? round3(o.elev) : '';
+    html += `<div class="field wide"><label>Elevation (m, blank = follow terrain)</label><input type="number" step="0.5" data-prop="elev" data-type="elev" value="${elevVal}"></div>`;
   } else if (o.prefab === 'structures.yard.fence') {
     html += fieldNumber('X1', 'x1', o.x1 ?? 0, { step: 0.5 });
     html += fieldNumber('Z1', 'z1', o.z1 ?? 0, { step: 0.5 });
@@ -1554,12 +2110,67 @@ function renderObjectInspector(idx) {
     html += `<div class="field-note">Rotates in 90° steps so the footprint collider stays aligned with the visual geometry.</div>`;
   } else if (rule === 'fence') {
     html += `<div class="field-note">Fence runs rotate in 90° steps around their midpoint so colliders stay axis-aligned.</div>`;
+  } else if (rule === 'polyline') {
+    html += `<div class="field-note">Drag gold node handles to reshape, drag cyan midpoint handles to insert bends, Alt-click a node to delete it. Green arrows show path direction &amp; outer face.</div>`;
   } else if (rule === 'points') {
     html += `<div class="field-note">Tightrope endpoints rotate around their midpoint in ${rotSnapDeg}° steps. Y heights are preserved.</div>`;
   } else if (rule === 'none') {
     html += `<div class="field-note">This prefab has no rotation.</div>`;
   }
   html += `</div>`;
+
+  if (o.prefab === 'structures.path.wall') {
+    const styleKey = WALL_PATH_STYLES[o.style] ? o.style : 'stone';
+    const spec = WALL_PATH_STYLES[styleKey];
+    const pts = Array.isArray(o.points) ? o.points : [];
+    const curH = Number.isFinite(o.h) ? round3(o.h) : spec.h;
+    const curThick = Number.isFinite(o.thick) ? round3(o.thick) : spec.thick;
+    let totalLen = 0;
+    const segN = (o.closed && pts.length >= 3) ? pts.length : Math.max(0, pts.length - 1);
+    for (let si = 0; si < segN; si++) {
+      const pa = pts[si], pb = pts[(si + 1) % pts.length];
+      totalLen += Math.hypot(pb[0] - pa[0], pb[1] - pa[1]);
+    }
+    const nodeInfos = classifyWallPathNodes(pts, !!o.closed);
+    const shortAutoLabel = (k) => ({ end: 'End', outer: 'Outer', inner: 'Inner', straight: 'Flat' }[k] || k);
+    html += `<div class="insp-section">
+      <div class="insp-section-title">Linear Wall Path (${pts.length} nodes · ${totalLen.toFixed(1)} m)</div>
+      <div class="field-grid">
+        <div class="field wide">
+          <label>Pattern / Structure</label>
+          <select data-path-style="1">
+            ${Object.entries(WALL_PATH_STYLES).map(([k, v]) => `<option value="${escapeHtml(k)}"${k === styleKey ? ' selected' : ''}>${escapeHtml(v.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label>Height (m)</label><input type="number" step="0.1" data-prop="h" data-type="number" value="${curH}"></div>
+        <div class="field"><label>Thickness (m)</label><input type="number" step="0.05" data-prop="thick" data-type="number" value="${curThick}"></div>
+        <div class="field"><label><input type="checkbox" data-prop="closed" data-type="bool" ${o.closed ? 'checked' : ''}> Closed loop</label></div>
+        <div class="field"><label><input type="checkbox" data-prop="cornerPosts" data-type="bool" ${o.cornerPosts !== false ? 'checked' : ''}> Smart corners/ends</label></div>
+      </div>
+      <div class="insp-actions" style="margin-top:6px">
+        <button data-action="path-extend" title="Continue clicking to append nodes onto the end of this wall">Extend path</button>
+        <button data-action="path-reverse" title="Flip start→end direction (reverses outer/inner corners, battlements &amp; spikes)">Reverse dir</button>
+        <button data-action="path-add-node" title="Append a new node past the end">+ Node</button>
+      </div>
+      <div class="path-node-list">
+        ${pts.map((p, vi) => {
+          const ni = nodeInfos[vi];
+          const curOv = ni?.override || 'auto';
+          const autoTag = shortAutoLabel(ni?.autoKind || 'end');
+          return `<div class="path-node-row">
+          <span class="path-node-idx" title="Node #${vi + 1} (${escapeHtml(ni?.kind || 'end')})">${vi + 1}</span>
+          <input type="number" step="0.5" data-path-node="${vi}" data-axis="0" value="${round3(p[0])}" title="Node #${vi + 1} X">
+          <input type="number" step="0.5" data-path-node="${vi}" data-axis="1" value="${round3(p[1])}" title="Node #${vi + 1} Z">
+          <select data-path-node-type="${vi}" title="Corner / end cap type for node #${vi + 1}">
+            ${Object.entries(WALL_NODE_TYPES).map(([tk, tv]) => `<option value="${escapeHtml(tk)}"${tk === curOv ? ' selected' : ''}>${escapeHtml(tk === 'auto' ? `Auto (${autoTag})` : tv)}</option>`).join('')}
+          </select>
+          <button data-action="path-del-node" data-node-idx="${vi}" class="danger-ghost" title="Delete node"${pts.length <= 2 ? ' disabled' : ''}>✕</button>
+        </div>`;
+        }).join('')}
+      </div>
+      <div class="field-note">Handles: green = end cap, gold = outer corner, orange = inner corner, purple = corner turret, sky = straight seam.</div>
+    </div>`;
+  }
 
   if (o.prefab === 'traversal.ledge') {
     const ly = Array.isArray(o.from) && Number.isFinite(o.from[1]) ? o.from[1] : 3.2;
@@ -1845,6 +2456,51 @@ inspectorEl.addEventListener('change', (e) => {
     rebuildWorld(); refreshInspector(); pushHistory('Edit spawn');
     return;
   }
+  if (el.dataset.pathStyle && selection.size === 1 && !selectedHandle) {
+    const targetObj = map.objects[[...selection][0]];
+    if (!targetObj || targetObj.prefab !== 'structures.path.wall') return;
+    const prevSpec = WALL_PATH_STYLES[targetObj.style] || WALL_PATH_STYLES.stone;
+    const nextKey = WALL_PATH_STYLES[el.value] ? el.value : 'stone';
+    const nextSpec = WALL_PATH_STYLES[nextKey];
+    const hWasDefault = !Number.isFinite(targetObj.h) || Math.abs(targetObj.h - prevSpec.h) < 1e-3;
+    const tWasDefault = !Number.isFinite(targetObj.thick) || Math.abs(targetObj.thick - prevSpec.thick) < 1e-3;
+    targetObj.style = nextKey;
+    if (hWasDefault) delete targetObj.h;
+    if (tWasDefault) delete targetObj.thick;
+    drawPathStyle = nextKey;
+    const ds = $('drawPathStyle'); if (ds) ds.value = nextKey;
+    el.blur();
+    rebuildWorld();
+    refreshInspector();
+    pushHistory(`Change wall style to ${nextSpec.label}`);
+    return;
+  }
+  if (el.dataset.pathNodeType !== undefined && selection.size === 1 && !selectedHandle) {
+    const targetObj = map.objects[[...selection][0]];
+    const vi = parseInt(el.dataset.pathNodeType, 10);
+    if (!targetObj || !Array.isArray(targetObj.points) || !targetObj.points[vi]) return;
+    const nextType = WALL_NODE_TYPES[el.value] ? el.value : 'auto';
+    const cur = targetObj.points[vi];
+    targetObj.points[vi] = nextType === 'auto' ? [cur[0], cur[1]] : [cur[0], cur[1], nextType];
+    el.blur();
+    rebuildWorld();
+    refreshInspector();
+    pushHistory(`Set node #${vi + 1} type to ${WALL_NODE_TYPES[nextType]}`);
+    return;
+  }
+  if (el.dataset.pathNode !== undefined && selection.size === 1 && !selectedHandle) {
+    const targetObj = map.objects[[...selection][0]];
+    const vi = parseInt(el.dataset.pathNode, 10);
+    const axis = parseInt(el.dataset.axis, 10);
+    const v = parseFloat(el.value);
+    if (!targetObj || !Array.isArray(targetObj.points) || !targetObj.points[vi] || !Number.isFinite(v)) return;
+    const b = map.bounds;
+    targetObj.points[vi][axis] = round3(axis === 0 ? clamp(v, b.minX, b.maxX) : clamp(v, b.minZ, b.maxZ));
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Edit path node');
+    return;
+  }
   if (el.dataset.noclmb && selection.size === 1 && !selectedHandle) {
     const targetObj = map.objects[[...selection][0]];
     if (!targetObj) return;
@@ -1976,6 +2632,46 @@ inspectorEl.addEventListener('click', (e) => {
     selectedHandle = { kind: 'zombie', index: map.zombieSpawns.length - 1 };
     selection.clear();
     rebuildWorld(); refreshInspector(); pushHistory('Add zombie spawn');
+  } else if (action === 'connect-neighbor') {
+    const sel = $('neighborAddSelect');
+    const dx = parseFloat($('neighborAddDx')?.value || '0') || 0;
+    const dz = parseFloat($('neighborAddDz')?.value || '0') || 0;
+    if (sel?.value) connectNeighborCell(sel.value, dx, dz);
+  } else if (action === 'unlink-neighbor') {
+    if (btn.dataset.cellId) unlinkNeighborCell(btn.dataset.cellId);
+  } else if (action === 'open-neighbor') {
+    if (btn.dataset.cellId) jumpToNeighborCell(btn.dataset.cellId);
+  } else if (action === 'play-world') {
+    playWorld();
+  } else if (action === 'convert-to-wall-path' && selection.size === 1) {
+    convertSelectedToWallPath();
+  } else if (action === 'path-reverse' && selection.size === 1) {
+    const o = map.objects[[...selection][0]];
+    if (o && Array.isArray(o.points) && o.points.length >= 2) {
+      o.points = o.points.slice().reverse();
+      rebuildWorld(); refreshInspector(); pushHistory('Reverse wall path direction');
+      showToast('Reversed path direction');
+    }
+  } else if (action === 'path-add-node' && selection.size === 1) {
+    const o = map.objects[[...selection][0]];
+    if (o && Array.isArray(o.points) && o.points.length >= 2) {
+      const a = o.points[o.points.length - 2], b = o.points[o.points.length - 1];
+      const dx = b[0] - a[0], dz = b[1] - a[1];
+      const len = Math.hypot(dx, dz) || 1;
+      const np = clampToBounds(snapValue(b[0] + (dx / len) * 6), snapValue(b[1] + (dz / len) * 6));
+      o.points.push([np.x, np.z]);
+      rebuildWorld(); refreshInspector(); pushHistory('Append wall path node');
+    }
+  } else if (action === 'path-del-node' && selection.size === 1) {
+    const o = map.objects[[...selection][0]];
+    const vi = parseInt(btn.dataset.nodeIdx, 10);
+    if (o && Array.isArray(o.points) && o.points.length > 2 && vi >= 0 && vi < o.points.length) {
+      o.points.splice(vi, 1);
+      if (o.points.length < 3) o.closed = false;
+      rebuildWorld(); refreshInspector(); pushHistory('Delete wall path node');
+    }
+  } else if (action === 'path-extend' && selection.size === 1) {
+    startExtendWallPath([...selection][0]);
   }
 });
 
@@ -1999,6 +2695,7 @@ function updateCamera() {
   camera.lookAt(panX, camTargetY, panZ);
   camera.updateMatrixWorld();
   updateEditorLod();
+  scalePathHandles();
   updateZoomLabel();
   markDirtyRender();
 }
@@ -2391,6 +3088,14 @@ const _pickPt = new THREE.Vector3();
 function pickAt(e) {
   eventNDC(e);
   raycaster.setFromCamera(pointerNDC, camera);
+  // 0) Active polyline vertex & midpoint handles always win priority
+  if (pathHandlesRoot.children.length) {
+    const pHits = raycaster.intersectObjects(pathHandlesRoot.children, false);
+    for (const h of pHits) {
+      const handle = h.object?.userData?.handle;
+      if (handle) return { handle };
+    }
+  }
   // 1) Lightweight editor markers & herb markers first
   const mHits = raycaster.intersectObjects([markersRoot, herbRoot], true);
   for (const h of mHits) {
@@ -2411,7 +3116,17 @@ function pickAt(e) {
       if (!g || !g.visible || !isVisibleChain(g)) continue;
       const o = inst.options;
       let cx, cy, cz, rad;
-      if (o.from && o.to) {
+      if (Array.isArray(o.points) && o.points.length) {
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (const p of o.points) {
+          if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+          if (p[1] < minZ) minZ = p[1]; if (p[1] > maxZ) maxZ = p[1];
+        }
+        cx = (minX + maxX) * 0.5;
+        cz = (minZ + maxZ) * 0.5;
+        cy = rawTerrainH(cx, cz) + (o.h ? o.h * 0.5 : 1.5);
+        rad = Math.hypot(maxX - minX, maxZ - minZ) * 0.5 + 4.0;
+      } else if (o.from && o.to) {
         cx = (o.from[0] + o.to[0]) * 0.5;
         cy = (o.from[1] + o.to[1]) * 0.5;
         cz = (o.from[2] + o.to[2]) * 0.5;
@@ -2461,7 +3176,55 @@ function startObjectDrag(e) {
   };
 }
 
+function snapPathPoint(pt, anchor, useAngleSnap) {
+  const b = map.bounds;
+  let x = clamp(snapValue(pt.x), b.minX, b.maxX);
+  let z = clamp(snapValue(pt.z), b.minZ, b.maxZ);
+  if (useAngleSnap && anchor) {
+    const dx = pt.x - anchor[0], dz = pt.z - anchor[1];
+    const dist = Math.hypot(dx, dz);
+    if (dist > 0.1) {
+      const ang = Math.round(Math.atan2(dz, dx) / (Math.PI / 4)) * (Math.PI / 4);
+      const sd = snapToGrid ? Math.max(gridSize, Math.round(dist / gridSize) * gridSize) : dist;
+      x = clamp(round3(anchor[0] + Math.cos(ang) * sd), b.minX, b.maxX);
+      z = clamp(round3(anchor[1] + Math.sin(ang) * sd), b.minZ, b.maxZ);
+    }
+  }
+  return [round3(x), round3(z)];
+}
+
+function startPathNodeDrag(e, handle) {
+  const o = map.objects[handle.mapIndex];
+  if (!o || !Array.isArray(o.points)) return;
+  let nodeIdx = handle.nodeIndex;
+  let inserted = false;
+  if (handle.kind === 'pathMid') {
+    const a = o.points[handle.afterIndex];
+    const b = o.points[(handle.afterIndex + 1) % o.points.length];
+    const mx = round3((a[0] + b[0]) * 0.5);
+    const mz = round3((a[1] + b[1]) * 0.5);
+    nodeIdx = handle.afterIndex + 1;
+    o.points.splice(nodeIdx, 0, [mx, mz]);
+    inserted = true;
+    rebuildPathHandles();
+  }
+  const orig = o.points[nodeIdx];
+  if (!orig) return;
+  dragState = {
+    kind: 'pathNode',
+    mapIndex: handle.mapIndex,
+    nodeIndex: nodeIdx,
+    inserted,
+    startPt: [orig[0], orig[1]],
+    moved: inserted,
+  };
+}
+
 function startHandleDrag(e, handle) {
+  if (handle.kind === 'pathNode' || handle.kind === 'pathMid') {
+    startPathNodeDrag(e, handle);
+    return;
+  }
   const world0 = eventWorld(e);
   const mg = selectedMarkerGroup();
   dragState = {
@@ -2483,6 +3246,22 @@ function updateDrag(e) {
   const rawDx = w.x - dragState.startWorld.x;
   const rawDz = w.z - dragState.startWorld.z;
   let dx = rawDx, dz = rawDz;
+  if (dragState.kind === 'pathNode') {
+    const o = map.objects[dragState.mapIndex];
+    if (!o || !Array.isArray(o.points) || !o.points[dragState.nodeIndex]) return;
+    const prevIdx = dragState.nodeIndex > 0 ? dragState.nodeIndex - 1 : (o.closed ? o.points.length - 1 : -1);
+    const anchor = prevIdx >= 0 ? o.points[prevIdx] : null;
+    const np = snapPathPoint(w, anchor, !!e.shiftKey);
+    const cur = o.points[dragState.nodeIndex];
+    if (Math.abs(np[0] - cur[0]) > 1e-4 || Math.abs(np[1] - cur[1]) > 1e-4) {
+      o.points[dragState.nodeIndex] = cur.length >= 3 ? [np[0], np[1], cur[2]] : np;
+      dragState.moved = true;
+      rebuildPathHandles();
+      markDirtyRender();
+    }
+    statusCursor.textContent = `node #${dragState.nodeIndex + 1}: x ${np[0].toFixed(2)} · z ${np[1].toFixed(2)}`;
+    return;
+  }
   if (dragState.kind === 'objects') {
     const tx = dragState.initialCenter.x + rawDx;
     const tz = dragState.initialCenter.z + rawDz;
@@ -2515,6 +3294,12 @@ function endDrag() {
   const d = dragState;
   dragState = null;
   if (!d.moved) { refreshSelectionOutline(); return; }
+  if (d.kind === 'pathNode') {
+    rebuildWorld();
+    refreshInspector();
+    pushHistory(d.inserted ? 'Insert wall path node' : 'Move wall path node');
+    return;
+  }
   if (d.kind === 'objects') {
     for (const i of selection) translateObject(map.objects[i], d.dx, d.dz);
     rebuildWorld();
@@ -2974,6 +3759,232 @@ function finishDraw() {
   showToast(`${label.replace('Draw ', '')} ${dist.toFixed(1)} m`);
 }
 
+// ---------------------------------------------------------------- polyline wall path drawing & conversion
+const pathDrawLineMat = new THREE.LineBasicMaterial({ color: 0xffd24a, transparent: true, opacity: 0.96, depthTest: false });
+const pathDrawRubberMat = new THREE.LineBasicMaterial({ color: 0x38f2ff, transparent: true, opacity: 0.9, depthTest: false });
+const pathDrawCloseMat = new THREE.MeshBasicMaterial({ color: 0x52ff9a, depthTest: false });
+
+function clearPathDrawPreview() {
+  while (pathDrawRoot.children.length) {
+    const ch = pathDrawRoot.children.pop();
+    if (ch.isLine || ch.isLineSegments) ch.geometry?.dispose?.();
+  }
+  pathDrawRoot.visible = false;
+  markDirtyRender();
+}
+
+function updatePathDrawPreview(curWorld, shiftSnap = false) {
+  clearPathDrawPreview();
+  if (!pathDrawState || !pathDrawState.points.length) return;
+  const pts = pathDrawState.points;
+  const last = pts[pts.length - 1];
+  const nextPt = curWorld ? snapPathPoint(curWorld, last, shiftSnap) : null;
+  const closeThreshold = clamp(camDist * 0.025, 1.0, 4.5);
+  const canClose = !!(nextPt && pts.length >= 3 && Math.hypot(nextPt[0] - pts[0][0], nextPt[1] - pts[0][1]) <= closeThreshold);
+  pathDrawState.hoverClose = canClose;
+  pathDrawState.curPt = canClose ? [pts[0][0], pts[0][1]] : nextPt;
+
+  const yAt = (x, z) => rawTerrainH(x, z) + 0.55;
+  const s = pathNodeScale();
+
+  // Placed segments
+  if (pts.length >= 2) {
+    const arr = [];
+    for (let i = 0; i < pts.length; i++) arr.push(pts[i][0], yAt(pts[i][0], pts[i][1]), pts[i][1]);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
+    const ln = new THREE.Line(geo, pathDrawLineMat);
+    ln.renderOrder = 950;
+    pathDrawRoot.add(ln);
+  }
+  // Rubber-band preview from last placed node to cursor
+  if (pathDrawState.curPt) {
+    const cp = pathDrawState.curPt;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute([
+      last[0], yAt(last[0], last[1]), last[1],
+      cp[0], yAt(cp[0], cp[1]), cp[1],
+    ], 3));
+    const rln = new THREE.Line(geo, canClose ? pathHandleMats.dir : pathDrawRubberMat);
+    rln.renderOrder = 951;
+    pathDrawRoot.add(rln);
+  }
+  // Node dots
+  for (let i = 0; i < pts.length; i++) {
+    const m = new THREE.Mesh(pathNodeGeo, i === 0 ? (canClose ? pathDrawCloseMat : pathHandleMats.start) : pathHandleMats.node);
+    m.position.set(pts[i][0], yAt(pts[i][0], pts[i][1]) + 0.06, pts[i][1]);
+    m.scale.setScalar(i === 0 && canClose ? s * 1.35 : s * 0.9);
+    m.renderOrder = 952;
+    pathDrawRoot.add(m);
+  }
+  pathDrawRoot.visible = true;
+  markDirtyRender();
+}
+
+function commitPathDraw(closed = false) {
+  if (!pathDrawState) return;
+  const st = pathDrawState;
+  pathDrawState = null;
+  clearPathDrawPreview();
+  if (st.points.length < 2) return;
+  if (st.extendIdx !== null && map.objects[st.extendIdx]?.prefab === 'structures.path.wall') {
+    const o = map.objects[st.extendIdx];
+    o.points = st.points.map((p) => (p.length >= 3 ? [round3(p[0]), round3(p[1]), p[2]] : [round3(p[0]), round3(p[1])]));
+    if (closed && o.points.length >= 3) o.closed = true;
+    selection = new Set([st.extendIdx]);
+    selectedHandle = null;
+    rebuildWorld();
+    refreshInspector();
+    pushHistory('Extend wall path');
+    showToast(`Extended wall path (${o.points.length} nodes)`);
+    setTool('select');
+    return;
+  }
+  const styleKey = WALL_PATH_STYLES[st.style] ? st.style : 'stone';
+  const o = {
+    prefab: 'structures.path.wall',
+    style: styleKey,
+    points: st.points.map((p) => [round3(p[0]), round3(p[1])]),
+    closed: !!(closed && st.points.length >= 3),
+    cornerPosts: true,
+  };
+  map.objects.push(o);
+  const idx = map.objects.length - 1;
+  selection = new Set([idx]);
+  selectedHandle = null;
+  rebuildWorld();
+  refreshInspector();
+  pushHistory(`Draw ${WALL_PATH_STYLES[styleKey].label.toLowerCase()} path`);
+  showToast(`Created ${WALL_PATH_STYLES[styleKey].label} (${o.points.length} nodes${o.closed ? ', closed' : ''})`);
+}
+
+function cancelPathDraw() {
+  if (!pathDrawState) return;
+  pathDrawState = null;
+  clearPathDrawPreview();
+  showToast('Cancelled wall path');
+}
+
+function handlePathDrawClick(w, shiftSnap = false) {
+  const now = performance.now();
+  if (!pathDrawState) {
+    const p0 = snapPathPoint(w, null, false);
+    pathDrawState = {
+      mode: 'wallpath',
+      style: drawPathStyle,
+      points: [p0],
+      extendIdx: null,
+      lastClickT: now,
+      lastClickPt: p0,
+      hoverClose: false,
+      curPt: p0,
+    };
+    updatePathDrawPreview(w, shiftSnap);
+    return;
+  }
+  const pts = pathDrawState.points;
+  const last = pts[pts.length - 1];
+  const np = snapPathPoint(w, last, shiftSnap);
+  // Double-click near last node finishes open path
+  const closeToLast = Math.hypot(np[0] - last[0], np[1] - last[1]) < Math.max(0.6, gridSize * 1.1);
+  if (pts.length >= 2 && closeToLast && now - pathDrawState.lastClickT < 420) {
+    commitPathDraw(false);
+    return;
+  }
+  // Clicking back on start node closes the loop
+  const closeThreshold = clamp(camDist * 0.025, 1.0, 4.5);
+  if (pts.length >= 3 && Math.hypot(np[0] - pts[0][0], np[1] - pts[0][1]) <= closeThreshold) {
+    commitPathDraw(true);
+    return;
+  }
+  if (!closeToLast) {
+    pts.push(np);
+  }
+  pathDrawState.lastClickT = now;
+  pathDrawState.lastClickPt = np;
+  updatePathDrawPreview(w, shiftSnap);
+}
+
+function startExtendWallPath(idx) {
+  const o = map.objects[idx];
+  if (!o || o.prefab !== 'structures.path.wall' || !Array.isArray(o.points) || !o.points.length) return;
+  drawMode = 'wallpath';
+  for (const k of DRAW_MODES) $('draw_' + k)?.classList.toggle('active', k === 'wallpath');
+  setTool('draw');
+  updateDrawPanelUI();
+  pathDrawState = {
+    mode: 'wallpath',
+    style: o.style || 'stone',
+    points: o.points.map((p) => (p.length >= 3 ? [p[0], p[1], p[2]] : [p[0], p[1]])),
+    extendIdx: idx,
+    lastClickT: 0,
+    lastClickPt: o.points[o.points.length - 1],
+    hoverClose: false,
+    curPt: null,
+  };
+  updatePathDrawPreview(pointerWorld, false);
+  showToast('Click to append nodes · Enter or double-click to finish');
+}
+
+function convertSelectedToWallPath() {
+  if (selection.size !== 1) return;
+  const idx = [...selection][0];
+  const o = map.objects[idx];
+  if (!o) return;
+  const STYLE_BY_PREFAB = {
+    'structures.fortification.wall': 'stone',
+    'structures.fortification.palisadeWall': 'palisade',
+    'structures.fortification.ruinedWall': 'ruined',
+    'structures.fortification.quayWall': 'quay',
+    'structures.fortification.barricade': 'barricade',
+    'structures.yard.fence': 'fence',
+  };
+  const styleKey = STYLE_BY_PREFAB[o.prefab];
+  if (!styleKey) return;
+  let p0, p1;
+  if (o.prefab === 'structures.yard.fence') {
+    p0 = [round3(o.x1 ?? 0), round3(o.z1 ?? 0)];
+    p1 = [round3(o.x2 ?? 4), round3(o.z2 ?? 0)];
+  } else {
+    const def = catalogIndex[o.prefab]?.defaults || {};
+    const len = o.len ?? def.len ?? 10;
+    const ry = Number.isFinite(o.ry) ? o.ry : (o.axis === 'z' ? Math.PI / 2 : 0);
+    const ux = Math.cos(ry), uz = -Math.sin(ry);
+    const cx = o.x ?? 0, cz = o.z ?? 0;
+    p0 = [round3(cx - ux * len * 0.5), round3(cz - uz * len * 0.5)];
+    p1 = [round3(cx + ux * len * 0.5), round3(cz + uz * len * 0.5)];
+  }
+  const converted = {
+    prefab: 'structures.path.wall',
+    style: styleKey,
+    points: [p0, p1],
+    closed: false,
+    cornerPosts: true,
+  };
+  if (Number.isFinite(o.h)) converted.h = o.h;
+  if (Number.isFinite(o.thick)) converted.thick = o.thick;
+  if (Number.isFinite(o.elev)) converted.elev = o.elev;
+  if (Array.isArray(o.noClimb)) converted.noClimb = [...o.noClimb];
+  if (o.climbable === false) converted.climbable = false;
+  map.objects[idx] = converted;
+  rebuildWorld();
+  refreshInspector();
+  pushHistory('Convert to wall path');
+  showToast(`Converted to editable ${WALL_PATH_STYLES[styleKey].label} path`);
+}
+
+function updateDrawPanelUI() {
+  const isPath = drawMode === 'wallpath';
+  const wrap = $('drawPathStyleWrap');
+  if (wrap) wrap.classList.toggle('hidden', !isPath);
+  const hint = $('drawHint');
+  if (hint) {
+    hint.textContent = isPath
+      ? 'Wall Path: click to drop nodes (Shift = 45°/90° snap) · click start node to close loop · double-click or Enter to finish · Backspace removes last node.'
+      : 'Left-drag start → end. Wall/fence snap to axis; tightrope & ledge/no-climb snap to the surface height below; toggle Ledges (L) to inspect climbable edges (cyan) and blocked faces (red).';
+  }
+}
+
 // ---------------------------------------------------------------- scatter brush
 function setScatterPrefab(prefabId) {
   scatterPrefab = prefabId && catalogIndex[prefabId] ? prefabId : null;
@@ -3326,6 +4337,9 @@ function openTerrainEditor() {
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 canvas.addEventListener('pointerdown', (e) => {
+  if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === 'function') {
+    document.activeElement.blur();
+  }
   canvas.setPointerCapture(e.pointerId);
   if (e.button === 2 && !e.shiftKey) {
     orbitState = { lastX: e.clientX, lastY: e.clientY };
@@ -3343,6 +4357,11 @@ canvas.addEventListener('pointerdown', (e) => {
   if (tool === 'draw') {
     const w = eventWorld(e);
     pointerWorld = w;
+    if (drawMode === 'wallpath') {
+      handlePathDrawClick(w, !!e.shiftKey);
+      e.preventDefault();
+      return;
+    }
     const sx = clamp(snapValue(w.x), map.bounds.minX, map.bounds.maxX);
     const sz = clamp(snapValue(w.z), map.bounds.minZ, map.bounds.maxZ);
     drawState = { mode: drawMode, start: { x: sx, z: sz, y: w.y ?? 0 }, cur: w, end: null };
@@ -3379,6 +4398,28 @@ canvas.addEventListener('pointerdown', (e) => {
     return;
   }
   const hit = pickAt(e);
+  if (hit?.handle && (hit.handle.kind === 'pathNode' || hit.handle.kind === 'pathMid')) {
+    if (hit.handle.kind === 'pathNode' && e.altKey) {
+      const o = map.objects[hit.handle.mapIndex];
+      if (o && Array.isArray(o.points) && o.points.length > 2) {
+        o.points.splice(hit.handle.nodeIndex, 1);
+        if (o.points.length < 3) o.closed = false;
+        rebuildWorld();
+        refreshInspector();
+        pushHistory('Delete wall path node');
+        showToast('Removed path node');
+      } else {
+        showToast('A wall path needs at least 2 nodes', true);
+      }
+      e.preventDefault();
+      return;
+    }
+    selection = new Set([hit.handle.mapIndex]);
+    selectedHandle = null;
+    startPathNodeDrag(e, hit.handle);
+    e.preventDefault();
+    return;
+  }
   if (hit?.handle) {
     selection.clear();
     selectedHandle = hit.handle;
@@ -3456,6 +4497,11 @@ canvas.addEventListener('pointermove', (e) => {
     } else {
       statusCursor.textContent = 'outside map bounds';
     }
+  }
+  if (pathDrawState) {
+    updatePathDrawPreview(w, !!e.shiftKey);
+    updateCursorStatusExt(w);
+    return;
   }
   if (drawState) {
     drawState.cur = w;
@@ -3575,9 +4621,26 @@ viewport.addEventListener('drop', (e) => {
 });
 
 // ---------------------------------------------------------------- keyboard
+function isTypingTarget(el) {
+  if (!el || !el.tagName) return false;
+  const tag = el.tagName;
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const t = (el.type || 'text').toLowerCase();
+    return !['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'color', 'file'].includes(t);
+  }
+  return false;
+}
+function wasdKeyFromEvent(e) {
+  if (e.code === 'KeyW') return 'w';
+  if (e.code === 'KeyA') return 'a';
+  if (e.code === 'KeyS') return 's';
+  if (e.code === 'KeyD') return 'd';
+  const k = (e.key || '').toLowerCase();
+  return ['w', 'a', 's', 'd'].includes(k) ? k : null;
+}
 window.addEventListener('keydown', (e) => {
-  const tag = (e.target && e.target.tagName) || '';
-  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const typing = isTypingTarget(e.target);
   if (e.code === 'Space' && !typing) {
     spaceHeld = true;
     e.preventDefault();
@@ -3586,7 +4649,8 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!$('helpModal').classList.contains('hidden')) { $('helpModal').classList.add('hidden'); return; }
     if (!$('lintModal').classList.contains('hidden')) { $('lintModal').classList.add('hidden'); return; }
-    if (typing) { e.target.blur(); return; }
+    if (typing || (e.target && e.target.tagName === 'SELECT')) { e.target.blur(); return; }
+    if (pathDrawState) { cancelPathDraw(); return; }
     if (drawState) { drawState = null; drawRoot.visible = false; return; }
     if (scatterState) { finishScatter(); return; }
     if (interiorFocus) { exitInteriorFocus(); return; }
@@ -3595,7 +4659,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (typing) return;
-  if (e.key === 'Shift') shiftHeld = true;
+  shiftHeld = !!e.shiftKey;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveCurrent(); return; }
   if (mod && e.key.toLowerCase() === 'z') {
@@ -3614,9 +4678,27 @@ window.addEventListener('keydown', (e) => {
     refreshSelectionOutline(); refreshInspector(); updateStatus();
     return;
   }
+  if (e.key === 'Enter' && pathDrawState) {
+    e.preventDefault();
+    if (pathDrawState.points.length >= 2) commitPathDraw(false);
+    else cancelPathDraw();
+    return;
+  }
+  if (e.key === 'Backspace' && pathDrawState) {
+    e.preventDefault();
+    if (pathDrawState.points.length > 1) {
+      pathDrawState.points.pop();
+      updatePathDrawPreview(pointerWorld, shiftHeld);
+    } else {
+      cancelPathDraw();
+    }
+    return;
+  }
   if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelection(); return; }
-  if (!mod && ['w', 'a', 's', 'd'].includes(e.key.toLowerCase())) {
-    moveKeys.add(e.key.toLowerCase());
+  const wasd = !mod ? wasdKeyFromEvent(e) : null;
+  if (wasd) {
+    if (e.target && e.target.tagName === 'SELECT') e.target.blur();
+    moveKeys.add(wasd);
     e.preventDefault();
     return;
   }
@@ -3689,7 +4771,9 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('keyup', (e) => {
   if (e.code === 'Space') spaceHeld = false;
-  if (e.key === 'Shift') shiftHeld = false;
+  shiftHeld = !!e.shiftKey;
+  const wasd = wasdKeyFromEvent(e);
+  if (wasd) moveKeys.delete(wasd);
   moveKeys.delete((e.key || '').toLowerCase());
 });
 window.addEventListener('blur', () => { spaceHeld = false; shiftHeld = false; moveKeys.clear(); });
@@ -3709,7 +4793,13 @@ function setTool(next) {
   canvas.classList.toggle('tool-paint', tool === 'paint');
   canvas.classList.toggle('tool-terrain', tool === 'terrain');
   canvas.classList.toggle('tool-scatter', tool === 'scatter');
+  if (pathDrawState) {
+    if (pathDrawState.points.length >= 2) commitPathDraw(false);
+    else clearPathDrawPreview();
+    pathDrawState = null;
+  }
   if (drawState) { drawState = null; if (drawRoot) drawRoot.visible = false; }
+  if (tool === 'draw') updateDrawPanelUI();
   if (scatterState) finishScatter();
   if (tool !== 'paint' && tool !== 'terrain' && tool !== 'scatter') brushGroup.visible = false;
   else updateBrushRing(pointerWorld);
@@ -3720,15 +4810,26 @@ $('toolDraw').addEventListener('click', () => setTool('draw'));
 $('toolScatter').addEventListener('click', () => setTool('scatter'));
 $('toolPaint').addEventListener('click', () => setTool('paint'));
 $('toolTerrain').addEventListener('click', () => setTool('terrain'));
-const DRAW_MODES = ['wall', 'fence', 'tightrope', 'ledge', 'noclmb', 'paintline'];
+const DRAW_MODES = ['wallpath', 'wall', 'fence', 'tightrope', 'ledge', 'noclmb', 'paintline'];
 for (const m of DRAW_MODES) {
   $('draw_' + m).addEventListener('click', () => {
+    if (pathDrawState) {
+      if (pathDrawState.points.length >= 2) commitPathDraw(false);
+      else clearPathDrawPreview();
+      pathDrawState = null;
+    }
     drawMode = m;
     for (const k of DRAW_MODES) $('draw_' + k).classList.toggle('active', k === m);
+    updateDrawPanelUI();
     if ((m === 'ledge' || m === 'noclmb') && !showLedges) setShowLedges(true);
-    showToast(`Draw mode: ${m === 'noclmb' ? 'no-climb' : m}`);
+    showToast(`Draw mode: ${m === 'noclmb' ? 'no-climb' : m === 'wallpath' ? 'wall path' : m}`);
   });
 }
+$('drawPathStyle')?.addEventListener('change', (e) => {
+  drawPathStyle = WALL_PATH_STYLES[e.target.value] ? e.target.value : 'stone';
+  if (pathDrawState) pathDrawState.style = drawPathStyle;
+  e.target.blur();
+});
 $('scatterUseSelected').addEventListener('click', () => {
   if (selection.size === 1) {
     const o = map.objects[[...selection][0]];
@@ -3802,6 +4903,9 @@ $('gridToggle').addEventListener('change', (e) => {
 $('ledgesToggle').addEventListener('change', (e) => {
   setShowLedges(e.target.checked);
 });
+$('neighborsToggle').addEventListener('change', (e) => {
+  setShowNeighbors(e.target.checked);
+});
 $('snapToggle').addEventListener('change', (e) => { snapToGrid = e.target.checked; });
 $('gridSizeSelect').addEventListener('change', (e) => {
   gridSize = parseFloat(e.target.value) || 0.5;
@@ -3822,6 +4926,7 @@ $('clearPaintBtn').addEventListener('click', clearGroundPaint);
 
 $('mapSelect').addEventListener('change', (e) => {
   const next = e.target.value;
+  e.target.blur();
   if (dirty && !confirm(`Discard unsaved edits to "${currentMapId}" and load "${next}"?`)) {
     refreshMapSelect();
     return;
@@ -3844,6 +4949,7 @@ $('importFile').addEventListener('change', (e) => {
   e.target.value = '';
 });
 $('playBtn').addEventListener('click', playMap);
+$('playWorldBtn').addEventListener('click', playWorld);
 
 $('helpBtn').addEventListener('click', () => $('helpModal').classList.remove('hidden'));
 $('helpCloseBtn').addEventListener('click', () => $('helpModal').classList.add('hidden'));
@@ -3927,6 +5033,9 @@ window.__editor = {
   get historyInfo() { return { index: historyIdx, length: history.length, dirty }; },
   addPrefabAt, rotateSelection, translateObject, rotateObject, objectCenter,
   undo, redo, saveCurrent, loadMap, setTool, rebuildWorld, refreshInspector,
+  playMap, playWorld, connectNeighborCell, unlinkNeighborCell, jumpToNeighborCell,
+  rebuildNeighborsOverlay, setShowNeighbors, convertSelectedToWallPath, startExtendWallPath,
+  rebuildPathHandles, commitPathDraw, cancelPathDraw,
   fitView, exportJs, exportJson, importText, clearGroundPaint,
   copySelection, pasteClipboard, rotateSelectionAroundPivot, runMapLint, openLint,
   setScatterPrefab, setDrawMode: (m) => { drawMode = m; }, drawModeGet: () => drawMode,

@@ -39,7 +39,8 @@
       <button id="importBtn" title="Import a map JSON or module file">Import</button>
       <input type="file" id="importFile" accept=".json,.js,application/json,text/javascript" hidden>
       <button id="terrainEditorBtn" title="Open the dedicated heightmap / terrain editor">Heightmap →</button>
-      <button id="playBtn" title="Save draft and open/reload in the game">Play</button>
+      <button id="playBtn" title="Save draft and open/reload this single cell in the game">Play</button>
+      <button id="playWorldBtn" title="Save draft and play this cell stitched with all connected neighbor cells">Play World</button>
     </div>
     <div class="tb-spacer"></div>
     <div id="saveState" class="save-state saved">Saved</div>
@@ -78,6 +79,7 @@
         <span class="bar-sep"></span>
         <label class="toggle" title="Show grid (G)"><input type="checkbox" id="gridToggle" checked><span>Grid</span></label>
         <label class="toggle" title="Show climbable ledges &amp; restricted faces (L)"><input type="checkbox" id="ledgesToggle"><span>Ledges</span></label>
+        <label class="toggle" title="Show connected neighbor cell bounds, seams &amp; border footprints"><input type="checkbox" id="neighborsToggle" checked><span>Neighbors</span></label>
         <label class="toggle" title="Snap moves to grid"><input type="checkbox" id="snapToggle" checked><span>Snap</span></label>
         <select id="gridSizeSelect" title="Grid size">
           <option value="0.25">0.25 m</option>
@@ -99,14 +101,27 @@
       <div id="drawPanel" class="floating-panel hidden draw-panel">
         <div class="panel-title">Draw tool</div>
         <div class="terrain-modes">
-          <button id="draw_wall" class="tool active" data-draw="wall" title="Axis-aligned climbable wall run">Wall</button>
+          <button id="draw_wallpath" class="tool active" data-draw="wallpath" title="Click-to-place SVG polyline wall (swap stone, battlement, palisade, quay, fence, barricade)">Wall Path</button>
+          <button id="draw_wall" class="tool" data-draw="wall" title="Single axis-aligned stone wall run">Wall</button>
           <button id="draw_fence" class="tool" data-draw="fence" title="Axis-aligned fence run">Fence</button>
           <button id="draw_tightrope" class="tool" data-draw="tightrope" title="Tightrope between two surfaces">Tightrope</button>
           <button id="draw_ledge" class="tool" data-draw="ledge" title="Draw a custom climbable ledge / handhold">Ledge</button>
           <button id="draw_noclmb" class="tool" data-draw="noclmb" title="Draw a red damaged / no-climb strip that disables climbing on walls or eaves">No-Climb</button>
           <button id="draw_paintline" class="tool" data-draw="paintline" title="Straight textured road/strip using the paint brush">Paint road</button>
         </div>
-        <div class="hint">Left-drag start → end. Wall/fence snap to axis; tightrope &amp; ledge/no-climb snap to the surface height below; toggle Ledges (L) to inspect climbable edges (cyan) and blocked faces (red).</div>
+        <div id="drawPathStyleWrap" class="draw-style-row">
+          <label for="drawPathStyle">Pattern</label>
+          <select id="drawPathStyle">
+            <option value="stone">Stone wall</option>
+            <option value="battlement">Castle battlement</option>
+            <option value="palisade">Palisade wall</option>
+            <option value="ruined">Ruined stone wall</option>
+            <option value="quay">Harbor / canal quay</option>
+            <option value="fence">Wooden fence</option>
+            <option value="barricade">Barricade (spikes)</option>
+          </select>
+        </div>
+        <div id="drawHint" class="hint">Wall Path: click to drop nodes (Shift = 45°/90° snap) · click start node to close loop · double-click or Enter to finish · Backspace removes last node.</div>
       </div>
 
       <div id="scatterPanel" class="floating-panel hidden scatter-panel">

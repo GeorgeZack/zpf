@@ -55,16 +55,17 @@
 <div id="topRightControls">
   <div id="topRightRow">
     <button id="testSpeedBtn" class="dbg-btn" type="button" title="Cycle simulation speed (1x / 2x / 4x / 10x)">1×</button>
-    <button id="debugToggleBtn" class="dbg-btn" type="button" aria-pressed="false" title="Toggle debug stats &amp; tools (F1)">STATS</button>
+    <button id="debugToggleBtn" class="dbg-btn" type="button" aria-pressed="false" title="Toggle debug stats &amp; tools (F1)"><span>STATS</span><span class="dbg-key">F1</span></button>
   </div>
   <div id="debugSubMenu" aria-hidden="true">
-    <button id="btnDbgGrid" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle sector grid outlines (V)">GRID</button>
-    <button id="btnDbgBoxes" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle collision boxes (B)">BOXES</button>
-    <button id="btnDbgSight" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle zombie sightlines (K)">SIGHT</button>
-    <button id="btnDbgCam" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle 1st / 3rd person camera (T)">1ST</button>
+    <button id="btnDbgGrid" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle sector grid outlines (V)"><span>GRID</span><span class="dbg-key">V</span></button>
+    <button id="btnDbgBoxes" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle collision boxes (B)"><span>BOXES</span><span class="dbg-key">B</span></button>
+    <button id="btnDbgSight" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle zombie sightlines (K)"><span>SIGHT</span><span class="dbg-key">K</span></button>
+    <button id="btnDbgCam" class="dbg-btn dbg-sub" type="button" aria-pressed="false" title="Toggle 1st / 3rd person camera (T)"><span class="dbg-lbl">1ST</span><span class="dbg-key">T</span></button>
   </div>
 </div>
 <div id="testHud"></div>
+<div id="cellBanner" aria-live="polite"></div>
 <button id="swarmDebugBtn" type="button" title="Debug: add 100 more flow-field zombies (H) — press repeatedly to stack">Swarm +100</button>
 
 <div id="touchControls">

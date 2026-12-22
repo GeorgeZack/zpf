@@ -66,6 +66,7 @@ const TOKEN_TAGS = {
   palaceWing: ['palace', 'citadel', 'governor', 'copper', 'renaissance', 'baltic'],
   onionChapel: ['chapel', 'russian', 'orthodox', 'onion', 'dome', 'baltic', 'church'],
   quayWall: ['quay', 'harbor', 'canal', 'seawall', 'embankment', 'stone', 'wall'],
+  path: ['path', 'polyline', 'linear', 'line', 'svg', 'node', 'wall', 'spline'],
   wall: ['wall', 'fortification', 'climb', 'barrier'],
   gate: ['gate', 'entrance', 'arch'],
   palisadeWall: ['palisade', 'wood', 'wall', 'fortification'],

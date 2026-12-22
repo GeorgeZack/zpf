@@ -13,6 +13,7 @@
 
 import { MARKET_TOWN } from './maps/market-town.js';
 import { GHOST_COAST, GHOST_COAST_PORT, GHOST_COAST_CASTLE } from './maps/ghost-coast/index.js';
+import { normalizeNeighborEntry, stitchMapCells } from './stitch.js';
 
 const VILLAGE = {
   name: 'Zombie Power Fantasy village',
@@ -187,21 +188,190 @@ export function listDraftMapIds() {
   return out;
 }
 
-export function getMap(name, opts = {}) {
+export function listAllMapIds() {
+  const seen = new Set(Object.keys(MAPS));
+  for (const id of listDraftMapIds()) seen.add(id);
+  return [...seen];
+}
+
+export function isCompositeMap(idOrMap) {
+  const m = typeof idOrMap === 'string' ? MAPS[resolveBuiltinMapId(idOrMap) || normalizeMapId(idOrMap)] : idOrMap;
+  return !!(m && Array.isArray(m.cells) && m.cells.length > 0);
+}
+
+function hasUsableDraft(id, opts = {}) {
+  if (opts.ignoreDraft) return false;
+  const canonical = resolveBuiltinMapId(id) || normalizeMapId(id);
+  const draft = loadDraftMap(canonical);
+  if (!draft) return false;
+  const builtin = MAPS[canonical];
+  if (!builtin) return true;
+  return !!(opts.preferDraft || draft._baseRevision === builtin.revision);
+}
+
+export function getSingleMap(name, opts = {}) {
   if (!name) name = 'village';
   const key = normalizeMapId(name);
   const canonical = resolveBuiltinMapId(key) || key;
+  if (opts.overrideMaps && opts.overrideMaps[canonical]) return opts.overrideMaps[canonical];
   const builtin = MAPS[canonical];
-  // Custom maps have no built-in source, so their draft is always the map.
   if (!opts.ignoreDraft) {
     const draft = loadDraftMap(canonical);
     if (draft) {
       if (!builtin) return draft;
-      // Built-in maps ignore stale drafts saved against an older source
-      // revision, unless the caller explicitly asks for the draft (?draft=1).
       if (opts.preferDraft || draft._baseRevision === builtin.revision) return draft;
     }
   }
+  if (builtin) return builtin;
+  return null;
+}
+
+// Resolve direct neighbors of `mapId`, combining explicit `map.neighbors`
+// entries with reverse links from any other built-in or draft map that lists
+// `mapId` as a neighbor (with negated dx/dz).
+export function getCellNeighbors(mapId, opts = {}) {
+  const canonical = resolveBuiltinMapId(mapId) || normalizeMapId(mapId);
+  const selfMap = getSingleMap(canonical, opts);
+  if (!selfMap || isCompositeMap(selfMap)) return [];
+
+  const byId = new Map();
+  if (Array.isArray(selfMap.neighbors)) {
+    for (const raw of selfMap.neighbors) {
+      const n = normalizeNeighborEntry(raw);
+      if (!n) continue;
+      const nid = resolveBuiltinMapId(n.id) || normalizeMapId(n.id);
+      if (nid === canonical || isCompositeMap(nid)) continue;
+      if (!getSingleMap(nid, opts)) continue;
+      byId.set(nid, { id: nid, dx: n.dx, dz: n.dz, implicit: false });
+    }
+  }
+
+  for (const otherId of listAllMapIds()) {
+    const oCanon = resolveBuiltinMapId(otherId) || normalizeMapId(otherId);
+    if (oCanon === canonical || byId.has(oCanon) || isCompositeMap(oCanon)) continue;
+    const otherMap = getSingleMap(oCanon, opts);
+    if (!otherMap || !Array.isArray(otherMap.neighbors)) continue;
+    for (const raw of otherMap.neighbors) {
+      const n = normalizeNeighborEntry(raw);
+      if (!n) continue;
+      const targetId = resolveBuiltinMapId(n.id) || normalizeMapId(n.id);
+      if (targetId === canonical) {
+        byId.set(oCanon, { id: oCanon, dx: -n.dx, dz: -n.dz, implicit: true });
+        break;
+      }
+    }
+  }
+
+  return [...byId.values()];
+}
+
+// Walk the connected cell graph starting from `startId` (BFS) and return
+// [{ id, map, dx, dz }] with `startId` first at (0, 0).
+export function getConnectedCells(startId, opts = {}) {
+  const canonical = resolveBuiltinMapId(startId) || normalizeMapId(startId);
+  const maxCells = opts.maxCells ?? 16;
+  const startMap = getSingleMap(canonical, opts);
+  if (!startMap) return [];
+
+  // If the starting map is a composite map (e.g. ghost-coast), expand its cells.
+  if (Array.isArray(startMap.cells) && startMap.cells.length) {
+    const out = [];
+    for (const cid of startMap.cells) {
+      const cCanon = resolveBuiltinMapId(cid) || normalizeMapId(cid);
+      const cm = getSingleMap(cCanon, opts);
+      if (cm) out.push({ id: cCanon, map: cm, dx: 0, dz: 0 });
+    }
+    return out;
+  }
+
+  const visited = new Map();
+  const order = [];
+  const queue = [{ id: canonical, map: startMap, dx: 0, dz: 0 }];
+  visited.set(canonical, { dx: 0, dz: 0 });
+
+  while (queue.length && order.length < maxCells) {
+    const cur = queue.shift();
+    order.push(cur);
+    const neighbors = getCellNeighbors(cur.id, opts);
+    for (const nb of neighbors) {
+      if (visited.has(nb.id)) continue;
+      const nm = getSingleMap(nb.id, opts);
+      if (!nm) continue;
+      const dx = cur.dx + nb.dx;
+      const dz = cur.dz + nb.dz;
+      visited.set(nb.id, { dx, dz });
+      queue.push({ id: nb.id, map: nm, dx, dz });
+    }
+  }
+  return order;
+}
+
+export function getConnectedMap(startId, opts = {}) {
+  const canonical = resolveBuiltinMapId(startId) || normalizeMapId(startId);
+  const entries = getConnectedCells(canonical, opts);
+  if (!entries.length) return VILLAGE;
+  if (entries.length === 1) {
+    const only = entries[0];
+    return {
+      ...only.map,
+      _stitchedCells: [{ id: only.id, name: only.map.name || only.id, bounds: only.map.bounds, dx: 0, dz: 0 }],
+      _multiCell: false,
+      _primaryMapId: only.id,
+    };
+  }
+  return stitchMapCells(entries, opts);
+}
+
+export function getMap(name, opts = {}) {
+  if (!name) name = 'village';
+  const key = normalizeMapId(name);
+  const canonical = resolveBuiltinMapId(key) || key;
+
+  // Multi-cell world mode (`?multi=1`): stitch starting cell + all connected
+  // neighbor cells live, pulling each cell's latest saved draft.
+  if (opts.multi) {
+    return getConnectedMap(canonical, opts);
+  }
+
+  const builtin = MAPS[canonical];
+
+  // Direct draft on this map takes precedence when valid or explicitly preferred.
+  if (!opts.ignoreDraft) {
+    const draft = loadDraftMap(canonical);
+    if (draft) {
+      if (!builtin) return draft;
+      if (opts.preferDraft || draft._baseRevision === builtin.revision) return draft;
+    }
+  }
+
+  // Composite built-in maps (e.g. `ghost-coast`) dynamically re-stitch from
+  // their child cells whenever any child cell has a usable local draft.
+  if (builtin && Array.isArray(builtin.cells) && builtin.cells.length && !opts.ignoreDraft) {
+    const anyChildDraft = builtin.cells.some((cid) => hasUsableDraft(cid, opts));
+    if (anyChildDraft) {
+      const entries = [];
+      for (const cid of builtin.cells) {
+        const cCanon = resolveBuiltinMapId(cid) || normalizeMapId(cid);
+        const cm = getSingleMap(cCanon, opts);
+        if (cm) entries.push({ id: cCanon, map: cm, dx: 0, dz: 0 });
+      }
+      if (entries.length) {
+        const primaryEntry = entries.find((e) => e.id === builtin.primaryCell) || entries[0];
+        return stitchMapCells(entries, {
+          name: builtin.name,
+          revision: builtin.revision,
+          fogFar: builtin.fogFar,
+          playerSpawn: primaryEntry.map.playerSpawn || builtin.playerSpawn,
+          defaultZombies: builtin.defaultZombies,
+          water: builtin.water,
+          terrainCell: builtin.terrain?.cell || 4,
+          cells: builtin.cells,
+          primaryCell: builtin.primaryCell,
+        });
+      }
+    }
+  }
+
   if (builtin) return builtin;
   return VILLAGE;
 }
